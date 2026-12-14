@@ -7,6 +7,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -19,6 +20,8 @@ class KeyboardView(context: Context) : ViewGroup(context) {
         fun onKey(key: Key)
         fun onLongPress(key: Key)
         fun onLongPressEnd(key: Key)
+        /** Horizontal page swipe: -1 previous page, +1 next page. */
+        fun onPageSwipe(delta: Int) {}
     }
 
     var listener: Listener? = null
@@ -46,6 +49,16 @@ class KeyboardView(context: Context) : ViewGroup(context) {
             requestLayout()
         }
 
+    /** Horizontal swipes flip pages only on paged layouts (symbols, emoji). */
+    var pagingEnabled: Boolean = false
+        set(value) {
+            field = value
+            if (!value) {
+                swipeTriggered = false
+                swipeDirection = 0
+            }
+        }
+
     private var activeView: KeyView? = null
     private var longPressFired = false
     private var repeatActive = false
@@ -53,6 +66,9 @@ class KeyboardView(context: Context) : ViewGroup(context) {
     private var downX = 0f
     private var downY = 0f
     private val touchSlop = 12f * density
+    private val swipeThreshold = 36f * density
+    private var swipeTriggered = false
+    private var swipeDirection = 0
 
     private val longPressRunnable = Runnable { startLongPress() }
     private val repeatRunnable = object : Runnable {
@@ -153,6 +169,8 @@ class KeyboardView(context: Context) : ViewGroup(context) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x
                 downY = event.y
+                swipeTriggered = false
+                swipeDirection = 0
                 val view = keyAt(event.x, event.y) ?: return true
                 beginPress(view)
                 return true
@@ -162,6 +180,16 @@ class KeyboardView(context: Context) : ViewGroup(context) {
                 if (voiceCaptured) return true
                 val view = activeView ?: return true
                 if (repeatActive) return true
+                if (!swipeTriggered) {
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    if (pagingEnabled && abs(dx) > swipeThreshold && abs(dx) > abs(dy) * 1.4f) {
+                        cancelPress()
+                        swipeTriggered = true
+                        swipeDirection = if (dx < 0f) 1 else -1
+                        return true
+                    }
+                }
                 if (event.x >= view.left && event.x < view.right &&
                     event.y >= view.top && event.y < view.bottom
                 ) return true
@@ -181,6 +209,20 @@ class KeyboardView(context: Context) : ViewGroup(context) {
             }
 
             MotionEvent.ACTION_UP -> {
+                if (!swipeTriggered && !voiceCaptured && !repeatActive) {
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    if (pagingEnabled && abs(dx) > swipeThreshold && abs(dx) > abs(dy) * 1.4f) {
+                        swipeTriggered = true
+                        swipeDirection = if (dx < 0f) 1 else -1
+                    }
+                }
+                if (swipeTriggered) {
+                    val delta = swipeDirection
+                    resetState()
+                    if (delta != 0) listener?.onPageSwipe(delta)
+                    return true
+                }
                 val upView = keyAt(event.x, event.y)
                 finishPress(upView)
                 performClick()
@@ -262,6 +304,8 @@ class KeyboardView(context: Context) : ViewGroup(context) {
         longPressFired = false
         repeatActive = false
         voiceCaptured = false
+        swipeTriggered = false
+        swipeDirection = 0
     }
 
     override fun onDetachedFromWindow() {

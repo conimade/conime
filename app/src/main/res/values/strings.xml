@@ -7,7 +7,8 @@
 
     <string name="hint_zhuyin">长按空格键说中文</string>
     <string name="hint_english">Hold space to talk</string>
-    <string name="symbol_page_hint">%1$s %2$d/%3$d · 点分类切换，箭头翻页</string>
+    <string name="symbol_page_hint">%1$s %2$d/%3$d · 左右滑动翻页</string>
+    <string name="symbol_page_hint_single">%1$s %2$d/%3$d · 点上方分类切换</string>
     <string name="switch_language">切换语言</string>
     <string name="voice_input">语音输入</string>
 

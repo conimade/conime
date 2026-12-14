@@ -317,6 +317,19 @@ class ConimeImeService : InputMethodService(),
         }
     }
 
+    override fun onPageSwipe(delta: Int) {
+        if (voiceBusy) return
+        when (mode) {
+            Mode.SYMBOLS -> changeSymbolPage(delta)
+            Mode.EMOJI -> {
+                emojiPage =
+                    (emojiPage + delta + KeyLayouts.EMOJI_PAGE_COUNT) % KeyLayouts.EMOJI_PAGE_COUNT
+                updateKeyboard()
+            }
+            else -> Unit
+        }
+    }
+
     override fun onVoiceHoldStart() {
         beginVoice()
     }
@@ -569,7 +582,7 @@ class ConimeImeService : InputMethodService(),
             )
             Mode.EMOJI -> KeyLayouts.emoji(emojiPage, enterIcon)
         }
-        host.setLayout(layout)
+        host.setLayout(layout, mode == Mode.SYMBOLS || mode == Mode.EMOJI)
         host.setModeLabel(
             when (mode) {
                 Mode.ZHUYIN -> "注音"
@@ -605,7 +618,7 @@ class ConimeImeService : InputMethodService(),
             val pages = KeyLayouts.symbolPageCount(category)
             val page = symbolPage.coerceIn(0, pages - 1)
             getString(
-                R.string.symbol_page_hint,
+                if (pages > 1) R.string.symbol_page_hint else R.string.symbol_page_hint_single,
                 KeyLayouts.symbolCategoryLabel(category),
                 page + 1,
                 pages

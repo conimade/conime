@@ -40,6 +40,7 @@ class KeyboardHost(
         fun onKey(key: Key)
         fun onLongPress(key: Key)
         fun onLongPressEnd(key: Key)
+        fun onPageSwipe(delta: Int)
         fun onCandidate(index: Int)
         fun onModeChipTap()
         fun onVoiceHoldStart()
@@ -175,6 +176,7 @@ class KeyboardHost(
             override fun onKey(key: Key) = listener.onKey(key)
             override fun onLongPress(key: Key) = listener.onLongPress(key)
             override fun onLongPressEnd(key: Key) = listener.onLongPressEnd(key)
+            override fun onPageSwipe(delta: Int) = listener.onPageSwipe(delta)
         }
         column.addView(keyboard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -190,7 +192,8 @@ class KeyboardHost(
         applyMetrics()
     }
 
-    fun setLayout(layout: KeyboardLayout) {
+    fun setLayout(layout: KeyboardLayout, paging: Boolean = false) {
+        keyboard.pagingEnabled = paging
         keyboard.setLayout(layout)
     }
 
