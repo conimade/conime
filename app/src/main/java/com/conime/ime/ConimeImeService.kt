@@ -2,6 +2,7 @@ package com.conime.ime
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.media.AudioManager
@@ -35,6 +36,16 @@ class ConimeImeService : InputMethodService(),
     private lateinit var host: KeyboardHost
     private lateinit var voice: VoiceInputController
     private val handler = Handler(Looper.getMainLooper())
+    private val settingsPrefs by lazy {
+        getSharedPreferences(KeyboardHost.PREFS, Context.MODE_PRIVATE)
+    }
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == KeyboardHost.PREF_HEIGHT && ::host.isInitialized) {
+            handler.post {
+                if (::host.isInitialized) host.applyMetrics()
+            }
+        }
+    }
 
     private val tcEngine by lazy { ZhuyinEngine(this, "zhuyin_tc.txt") }
     private val scEngine by lazy { ZhuyinEngine(this, "zhuyin_sc.txt") }
@@ -77,6 +88,7 @@ class ConimeImeService : InputMethodService(),
         voice = VoiceInputController(this, this)
         voice.warmUp()
         readScript()
+        settingsPrefs.registerOnSharedPreferenceChangeListener(settingsListener)
     }
 
     override fun onCreateInputView(): View {
@@ -127,6 +139,7 @@ class ConimeImeService : InputMethodService(),
     }
 
     override fun onDestroy() {
+        settingsPrefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
         handler.removeCallbacksAndMessages(null)
         voice.destroy()
         super.onDestroy()

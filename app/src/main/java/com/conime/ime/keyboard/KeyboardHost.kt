@@ -239,14 +239,23 @@ class KeyboardHost(
 
     fun applyMetrics() {
         val config = resources.configuration
-        val rowDp = when {
-            config.orientation == Configuration.ORIENTATION_LANDSCAPE -> 42f
+        val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val baseDp = when {
+            landscape -> 42f
             config.screenHeightDp < 620 -> 47f
             config.screenHeightDp < 720 -> 51f
             else -> 56f
         }
+        val scale = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getFloat(PREF_HEIGHT, 1f)
+            .coerceIn(HEIGHT_MIN, HEIGHT_MAX)
+        val barDp = if (landscape) 42 else 46
+        // Keep five rows plus the toolbar on screen even at the maximum height.
+        val maxTotalDp = config.screenHeightDp * (if (landscape) 0.86f else 0.58f)
+        val maxRowDp = ((maxTotalDp - barDp - ROW_GAP_DP * 4 - KEY_PADDING_DP * 2) / 5f)
+            .coerceAtLeast(baseDp * HEIGHT_MIN)
+        val rowDp = (baseDp * scale).coerceIn(baseDp * HEIGHT_MIN, maxRowDp)
         keyboard.rowHeight = rowDp * density
-        val barDp = if (config.orientation == Configuration.ORIENTATION_LANDSCAPE) 42 else 46
         toolbar.layoutParams = (toolbar.layoutParams as LinearLayout.LayoutParams).apply {
             height = dp(barDp)
         }
@@ -254,6 +263,26 @@ class KeyboardHost(
             topMargin = dp(barDp)
         }
         requestLayout()
+    }
+
+    /**
+     * The keyboard height must not depend on whether the candidate panel is
+     * visible. A MATCH_PARENT overlay would otherwise stretch the input view to
+     * the whole screen, and the editor would hide the soft keyboard.
+     */
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        column.measure(
+            MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        )
+        val height = column.measuredHeight
+        val top = (panel.layoutParams as LayoutParams).topMargin
+        panel.measure(
+            MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec((height - top).coerceAtLeast(0), MeasureSpec.EXACTLY)
+        )
+        setMeasuredDimension(width, height)
     }
 
     private fun renderCandidates() {
@@ -442,4 +471,13 @@ class KeyboardHost(
         }
 
     private fun dp(value: Int): Int = (value * density).roundToInt()
+
+    companion object {
+        const val PREFS = "conime_settings"
+        const val PREF_HEIGHT = "keyboard_height"
+        const val HEIGHT_MIN = 0.7f
+        const val HEIGHT_MAX = 1.4f
+        private const val ROW_GAP_DP = 5f
+        private const val KEY_PADDING_DP = 4f
+    }
 }

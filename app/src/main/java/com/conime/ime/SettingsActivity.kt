@@ -25,9 +25,11 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.conime.ime.keyboard.KeyboardHost
 import kotlin.math.roundToInt
 
 /** Launcher / setup screen: enable the IME, pick it, grant the mic, choose script. */
@@ -151,7 +153,79 @@ class SettingsActivity : Activity() {
         scriptCard.addView(toggleRow, marginParams(top = 12))
         root.addView(scriptCard, marginParams(top = 14))
 
-        // 5. Frequently used characters float to the front.
+        // 5. Keyboard height.
+        val heightCard = card(
+            title = getString(R.string.settings_height_title),
+            description = getString(R.string.settings_height_desc)
+        )
+        val heightPrefs = getSharedPreferences(KeyboardHost.PREFS, MODE_PRIVATE)
+        val heightValue = TextView(this).apply {
+            setTextColor(color(R.color.settings_accent))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.END
+        }
+        val heightSteps = ((KeyboardHost.HEIGHT_MAX - KeyboardHost.HEIGHT_MIN) * 100f)
+            .roundToInt()
+        val heightBar = SeekBar(this).apply {
+            max = heightSteps
+            progress = (
+                (heightPrefs.getFloat(KeyboardHost.PREF_HEIGHT, 1f) -
+                    KeyboardHost.HEIGHT_MIN) * 100f
+                ).roundToInt().coerceIn(0, heightSteps)
+            progressTintList = ColorStateList.valueOf(color(R.color.settings_accent))
+            thumbTintList = ColorStateList.valueOf(color(R.color.settings_accent))
+            setPadding(0, dp(10), 0, 0)
+        }
+        fun heightPercent(): Float = KeyboardHost.HEIGHT_MIN + heightBar.progress / 100f
+        fun renderHeight() {
+            heightValue.text = getString(
+                R.string.settings_height_value,
+                (heightPercent() * 100f).roundToInt()
+            )
+        }
+        renderHeight()
+        heightBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                renderHeight()
+                heightPrefs.edit()
+                    .putFloat(KeyboardHost.PREF_HEIGHT, heightPercent())
+                    .apply()
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+        val heightRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        heightRow.addView(heightBar, LinearLayout.LayoutParams(0, dp(44), 1f))
+        heightRow.addView(heightValue, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(10) })
+        heightCard.addView(heightRow, marginParams(top = 8))
+
+        val heightScale = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(2), 0, dp(2), 0)
+        }
+        heightScale.addView(TextView(this).apply {
+            text = getString(R.string.settings_height_short)
+            setTextColor(color(R.color.settings_subtext))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        })
+        heightScale.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        heightScale.addView(TextView(this).apply {
+            text = getString(R.string.settings_height_tall)
+            setTextColor(color(R.color.settings_subtext))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        })
+        heightCard.addView(heightScale)
+        root.addView(heightCard, marginParams(top = 14))
+
+        // 6. Frequently used characters float to the front.
         val learningCard = card(
             title = getString(R.string.settings_learning_title),
             description = getString(R.string.settings_learning_desc)
@@ -182,7 +256,7 @@ class SettingsActivity : Activity() {
         learningCard.addView(learningSwitch)
         root.addView(learningCard, marginParams(top = 14))
 
-        // 6. Voice info.
+        // 7. Voice info.
         root.addView(
             card(
                 title = getString(R.string.settings_voice_title),
@@ -191,7 +265,7 @@ class SettingsActivity : Activity() {
             marginParams(top = 14)
         )
 
-        // 7. Try the keyboard.
+        // 8. Try the keyboard.
         val testCard = card(
             title = getString(R.string.settings_test_title),
             description = getString(R.string.hint_zhuyin)
