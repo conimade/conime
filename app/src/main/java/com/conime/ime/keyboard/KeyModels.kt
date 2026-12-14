@@ -13,6 +13,7 @@ enum class KeyAction {
     ENTER,
     SHIFT,
     SYMBOLS,
+    SYMBOL_CATEGORY,
     LETTERS,
     EMOJI,
     LANGUAGE,

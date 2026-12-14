@@ -189,45 +189,184 @@ object KeyLayouts {
         return KeyboardLayout(rows)
     }
 
-    fun symbols(enterIcon: Int, comma: String = "，"): KeyboardLayout {
-        fun sym(label: String, text: String = label, weight: Float = 1f, size: Float = 20f) =
-            insert("sym_$label", label, text = text, weight = weight, size = size)
+    private val SYMBOL_CATEGORY_LABELS = listOf("常用", "中文", "英文", "数学", "希腊", "其他")
 
-        val rows = listOf(
-            KeyRow(listOf(
-                sym("1"), sym("2"), sym("3"), sym("4"), sym("5"),
-                sym("6"), sym("7"), sym("8"), sym("9"), sym("0")
-            )),
-            KeyRow(listOf(
-                sym("@"), sym("#"), sym("$"), sym("%"), sym("&"),
-                sym("-"), sym("+"), sym("("), sym(")"), sym("/")
-            )),
-            KeyRow(listOf(
-                sym("*"), sym("\""), sym("'"), sym(":"), sym(";"),
-                sym("!"), sym("?"),
-                backspaceKey(1.6f)
-            )),
-            KeyRow(listOf(
-                Key(
-                    id = "letters", action = KeyAction.LETTERS, label = "ABC",
-                    labelSizeSp = 15f, weight = 1.35f, style = KeyStyle.SPECIAL
+    /**
+     * Symbol pages per category: category -> page -> row -> glyphs.
+     * Three content rows keep the symbol layout the same height as the letter
+     * keyboards; pages expose the rest without making the keyboard taller.
+     */
+    private val SYMBOL_CATEGORIES: List<List<List<List<String>>>> = listOf(
+        // 0. 常用：数字与最常用的 ASCII 符号。
+        listOf(
+            listOf(
+                listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+                listOf("@", "#", "$", "%", "&", "-", "+", "(", ")", "/"),
+                listOf("*", "\"", "'", ":", ";", "!", "?", ",", ".", "~")
+            )
+        ),
+        // 1. 中文标点：常用全角标点与引号、书名号、括号。
+        listOf(
+            listOf(
+                listOf("，", "。", "、", "；", "：", "？", "！", "「", "」", "『"),
+                listOf("』", "（", "）", "【", "】", "《", "》", "〈", "〉", "…"),
+                listOf("—", "～", "·", "｜", "＠", "＃", "＄", "％", "＆", "＊")
+            ),
+            listOf(
+                listOf("＋", "－", "＝", "／", "＼", "＜", "＞", "＾", "＿", "｀"),
+                listOf("＂", "＇", "﹁", "﹂", "﹃", "﹄", "〔", "〕", "〖", "〗"),
+                listOf("〘", "〙", "〚", "〛", "｛", "｝", "｟", "｠", "　", "・")
+            )
+        ),
+        // 2. 英文标点：完整 ASCII 标点。
+        listOf(
+            listOf(
+                listOf(
+                    "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+"
                 ),
-                punctuation(",", if (comma == "，") "，" else ",", if (comma == "，") "。" else ".")
-                    .copy(weight = 0.8f),
-                Key(
-                    id = "space", action = KeyAction.SPACE, label = "",
-                    weight = 3.3f, longPress = LongPressAction.VOICE
+                listOf(
+                    ",", "-", ".", "/", ":", ";", "<", "=", ">", "?", "@"
                 ),
-                punctuation(".", if (comma == "，") "。" else ".", if (comma == "，") "，" else ",")
-                    .copy(weight = 0.8f),
-                Key(
-                    id = "emoji", action = KeyAction.EMOJI, iconRes = R.drawable.ic_emoji,
-                    weight = 0.9f, style = KeyStyle.SPECIAL
-                ),
-                enterKey(enterIcon)
-            ), heightFactor = 1.06f)
+                listOf("[", "\\", "]", "^", "_", "`", "{", "|", "}", "~")
+            )
+        ),
+        // 3. 数学与科学计算。
+        listOf(
+            listOf(
+                listOf("+", "−", "×", "÷", "±", "∓", "=", "≠", "≈", "≡"),
+                listOf("<", ">", "≤", "≥", "≪", "≫", "∝", "∞", "√", "∛"),
+                listOf("∑", "∏", "∫", "∬", "∮", "∂", "∇", "∆", "°", "′")
+            ),
+            listOf(
+                listOf("∈", "∉", "∋", "∌", "⊂", "⊃", "⊆", "⊇", "⊄", "⊅"),
+                listOf("∪", "∩", "∅", "∧", "∨", "¬", "∀", "∃", "∄", "∵"),
+                listOf("∴", "⊕", "⊗", "⊙", "⊥", "∥", "∠", "∟", "⊿", "⌒")
+            ),
+            listOf(
+                listOf("⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"),
+                listOf("⁺", "⁻", "⁼", "⁽", "⁾", "ⁿ", "₀", "₁", "₂", "₃"),
+                listOf("₄", "₅", "₆", "₇", "₈", "₉", "₊", "₋", "₌", "₎")
+            ),
+            listOf(
+                listOf("½", "⅓", "⅔", "¼", "¾", "⅕", "⅖", "⅗", "⅘", "⅙"),
+                listOf("⅚", "⅛", "⅜", "⅝", "⅞", "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ"),
+                listOf("Ⅵ", "Ⅶ", "Ⅷ", "Ⅸ", "Ⅹ", "Ⅺ", "Ⅻ", "ℏ", "ℓ", "℮")
+            )
+        ),
+        // 4. 希腊字母：小写（含变体）与大写分页。
+        listOf(
+            listOf(
+                listOf("α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι"),
+                listOf("κ", "λ", "μ", "ν", "ξ", "ο", "π", "ρ", "σ"),
+                listOf("ς", "τ", "υ", "φ", "χ", "ψ", "ω", "ϕ", "ϑ")
+            ),
+            listOf(
+                listOf("Α", "Β", "Γ", "Δ", "Ε", "Ζ", "Η", "Θ"),
+                listOf("Ι", "Κ", "Λ", "Μ", "Ν", "Ξ", "Ο", "Π"),
+                listOf("Ρ", "Σ", "Τ", "Υ", "Φ", "Χ", "Ψ", "Ω")
+            )
+        ),
+        // 5. 其他：箭头、货币、符号、装饰。
+        listOf(
+            listOf(
+                listOf("←", "↑", "→", "↓", "↔", "↕", "⇐", "⇑", "⇒", "⇓"),
+                listOf("⇔", "⇕", "↖", "↗", "↘", "↙", "↺", "↻", "⟲", "⟳"),
+                listOf("€", "£", "¥", "₩", "₽", "₹", "₺", "₴", "₫", "₪")
+            ),
+            listOf(
+                listOf("₱", "₡", "₦", "₨", "฿", "¢", "¤", "©", "®", "™"),
+                listOf("§", "¶", "†", "‡", "•", "◦", "‣", "⁃", "℠", "℗"),
+                listOf("♪", "♫", "♬", "♭", "♮", "♯", "♠", "♣", "♥", "♦")
+            ),
+            listOf(
+                listOf("✓", "✔", "✕", "✖", "☐", "☑", "☒", "☀", "☁", "☂"),
+                listOf("☃", "☎", "☏", "☕", "♀", "♂", "⚑", "⚐", "⚠", "⌘"),
+                listOf("⌥", "⇧", "⌫", "⌦", "⏎", "⌚", "⌛", "⏰", "⏳", "★")
+            ),
+            listOf(
+                listOf("☆", "✦", "✧", "✩", "✪", "✫", "✬", "✭", "✮", "✯"),
+                listOf("✰", "✱", "✲", "✳", "✴", "✵", "✶", "✷", "✸", "✹"),
+                listOf("✺", "✻", "✼", "✽", "✾", "✿", "❀", "❁", "❂", "❃")
+            )
         )
-        return KeyboardLayout(rows)
+    )
+
+    val SYMBOL_CATEGORY_COUNT: Int get() = SYMBOL_CATEGORY_LABELS.size
+
+    fun symbolCategoryLabel(category: Int): String =
+        SYMBOL_CATEGORY_LABELS[category.coerceIn(0, SYMBOL_CATEGORY_LABELS.lastIndex)]
+
+    fun symbolPageCount(category: Int): Int =
+        SYMBOL_CATEGORIES[category.coerceIn(0, SYMBOL_CATEGORIES.lastIndex)].size
+
+    fun symbols(
+        enterIcon: Int,
+        comma: String = "，",
+        category: Int = 0,
+        page: Int = 0
+    ): KeyboardLayout {
+        val cat = category.coerceIn(0, SYMBOL_CATEGORY_LABELS.lastIndex)
+        val pages = SYMBOL_CATEGORIES[cat]
+        val current = page.coerceIn(0, pages.lastIndex)
+        val pageCount = pages.size
+
+        val tabs = ArrayList<Key>(SYMBOL_CATEGORY_LABELS.size + 2)
+        tabs.add(Key(
+            id = "sym_prev", action = KeyAction.PAGE_PREV, label = "◀",
+            labelSizeSp = 13f, weight = 0.85f, style = KeyStyle.SPECIAL,
+            enabled = pageCount > 1
+        ))
+        SYMBOL_CATEGORY_LABELS.forEachIndexed { index, label ->
+            tabs.add(Key(
+                id = "sym_cat_$index",
+                action = KeyAction.SYMBOL_CATEGORY,
+                text = index.toString(),
+                label = label,
+                labelSizeSp = 12f,
+                weight = 1f,
+                style = if (index == cat) KeyStyle.ACCENT else KeyStyle.SPECIAL
+            ))
+        }
+        tabs.add(Key(
+            id = "sym_next", action = KeyAction.PAGE_NEXT, label = "▶",
+            labelSizeSp = 13f, weight = 0.85f, style = KeyStyle.SPECIAL,
+            enabled = pageCount > 1
+        ))
+
+        val content = pages[current].mapIndexed { rowIndex, symbols ->
+            KeyRow(symbols.mapIndexed { index, text ->
+                insert(
+                    id = "sym_${cat}_${current}_${rowIndex}_$index",
+                    label = text,
+                    text = text,
+                    size = 20f
+                )
+            })
+        }
+
+        val bottom = KeyRow(listOf(
+            Key(
+                id = "letters", action = KeyAction.LETTERS, label = "ABC",
+                labelSizeSp = 15f, weight = 1.2f, style = KeyStyle.SPECIAL
+            ),
+            punctuation(",", comma, if (comma == "，") "。" else ".").copy(weight = 0.75f),
+            Key(
+                id = "space", action = KeyAction.SPACE, label = "",
+                weight = 2.7f, longPress = LongPressAction.VOICE
+            ),
+            punctuation(".", if (comma == "，") "。" else ".", if (comma == "，") "，" else ",")
+                .copy(weight = 0.75f),
+            Key(
+                id = "emoji", action = KeyAction.EMOJI, iconRes = R.drawable.ic_emoji,
+                weight = 0.85f, style = KeyStyle.SPECIAL
+            ),
+            backspaceKey(1.1f),
+            enterKey(enterIcon)
+        ), heightFactor = 1.06f)
+
+        return KeyboardLayout(
+            listOf(KeyRow(tabs, heightFactor = 0.75f)) + content + bottom
+        )
     }
 
     private val EMOJI_FACES = listOf(

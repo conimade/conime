@@ -63,6 +63,8 @@ class ConimeImeService : InputMethodService(),
     private var englishWord = ""
     private var candidates: List<String> = emptyList()
     private var emojiPage = 0
+    private var symbolCategory = 0
+    private var symbolPage = 0
     private var lastInputType = InputType.TYPE_CLASS_TEXT
     private var privateField = false
 
@@ -225,16 +227,38 @@ class ConimeImeService : InputMethodService(),
             KeyAction.ENTER -> handleEnter()
             KeyAction.SHIFT -> toggleShift()
             KeyAction.SYMBOLS -> switchMode(Mode.SYMBOLS)
+            KeyAction.SYMBOL_CATEGORY -> {
+                if (mode == Mode.SYMBOLS) {
+                    val index = key.text.toIntOrNull() ?: return
+                    if (index != symbolCategory &&
+                        index in 0 until KeyLayouts.SYMBOL_CATEGORY_COUNT
+                    ) {
+                        symbolCategory = index
+                        symbolPage = 0
+                        updateKeyboard()
+                        refreshCandidateBar()
+                    }
+                }
+            }
             KeyAction.LETTERS -> switchMode(returnMode)
             KeyAction.EMOJI -> switchMode(Mode.EMOJI)
             KeyAction.LANGUAGE -> toggleLanguage()
             KeyAction.PAGE_PREV -> {
-                emojiPage = (emojiPage - 1 + KeyLayouts.EMOJI_PAGE_COUNT) % KeyLayouts.EMOJI_PAGE_COUNT
-                updateKeyboard()
+                if (mode == Mode.SYMBOLS) {
+                    changeSymbolPage(-1)
+                } else {
+                    emojiPage =
+                        (emojiPage - 1 + KeyLayouts.EMOJI_PAGE_COUNT) % KeyLayouts.EMOJI_PAGE_COUNT
+                    updateKeyboard()
+                }
             }
             KeyAction.PAGE_NEXT -> {
-                emojiPage = (emojiPage + 1) % KeyLayouts.EMOJI_PAGE_COUNT
-                updateKeyboard()
+                if (mode == Mode.SYMBOLS) {
+                    changeSymbolPage(1)
+                } else {
+                    emojiPage = (emojiPage + 1) % KeyLayouts.EMOJI_PAGE_COUNT
+                    updateKeyboard()
+                }
             }
             KeyAction.NONE -> Unit
         }
@@ -482,10 +506,23 @@ class ConimeImeService : InputMethodService(),
 
     // ------------------------------------------------------------------ modes
 
+    private fun changeSymbolPage(delta: Int) {
+        val pages = KeyLayouts.symbolPageCount(symbolCategory)
+        if (pages <= 1) return
+        val current = symbolPage.coerceIn(0, pages - 1)
+        symbolPage = (current + delta + pages) % pages
+        updateKeyboard()
+        refreshCandidateBar()
+    }
+
     private fun switchMode(next: Mode) {
         if (next == mode) return
         finalizePendingInput()
         if (mode == Mode.ZHUYIN || mode == Mode.ENGLISH) returnMode = mode
+        if (next == Mode.SYMBOLS) {
+            symbolCategory = 0
+            symbolPage = 0
+        }
         mode = next
         shift = false
         capsLock = false
@@ -524,7 +561,12 @@ class ConimeImeService : InputMethodService(),
         val layout = when (mode) {
             Mode.ZHUYIN -> KeyLayouts.zhuyin(enterIcon)
             Mode.ENGLISH -> KeyLayouts.english(shift, enterIcon)
-            Mode.SYMBOLS -> KeyLayouts.symbols(enterIcon, if (returnMode == Mode.ZHUYIN) "，" else ",")
+            Mode.SYMBOLS -> KeyLayouts.symbols(
+                enterIcon,
+                if (returnMode == Mode.ZHUYIN) "，" else ",",
+                symbolCategory,
+                symbolPage
+            )
             Mode.EMOJI -> KeyLayouts.emoji(emojiPage, enterIcon)
         }
         host.setLayout(layout)
@@ -549,7 +591,7 @@ class ConimeImeService : InputMethodService(),
         val idle = when (mode) {
             Mode.ZHUYIN -> zhuyinBuffer.isEmpty()
             Mode.ENGLISH -> englishWord.isEmpty()
-            else -> false
+            else -> true
         }
         host.setHint(if (idle) hintForMode() else "")
         host.setCandidates(candidates)
@@ -558,6 +600,17 @@ class ConimeImeService : InputMethodService(),
     private fun hintForMode(): String = when (mode) {
         Mode.ZHUYIN -> getString(R.string.hint_zhuyin)
         Mode.ENGLISH -> getString(R.string.hint_english)
+        Mode.SYMBOLS -> {
+            val category = symbolCategory.coerceIn(0, KeyLayouts.SYMBOL_CATEGORY_COUNT - 1)
+            val pages = KeyLayouts.symbolPageCount(category)
+            val page = symbolPage.coerceIn(0, pages - 1)
+            getString(
+                R.string.symbol_page_hint,
+                KeyLayouts.symbolCategoryLabel(category),
+                page + 1,
+                pages
+            )
+        }
         else -> ""
     }
 
@@ -605,6 +658,10 @@ class ConimeImeService : InputMethodService(),
             else -> return
         }
         mode = next
+        if (next == Mode.SYMBOLS) {
+            symbolCategory = 0
+            symbolPage = 0
+        }
         returnMode = if (next == Mode.SYMBOLS || next == Mode.EMOJI) Mode.ENGLISH else next
     }
 
