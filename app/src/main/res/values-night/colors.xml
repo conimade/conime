@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="kb_background">#151A21</color>
+    <color name="kb_panel">#1B212A</color>
+    <color name="key_background">#262E39</color>
+    <color name="key_special">#1D242D</color>
+    <color name="key_pressed">#3E4C5E</color>
+    <color name="key_longpress">#4A5A6E</color>
+    <color name="text_primary">#ECF1F8</color>
+    <color name="text_hint">#94A7BC</color>
+    <color name="accent">#89B4FF</color>
+    <color name="accent_soft">#22334F</color>
+    <color name="candidate_text">#E9EFF7</color>
+    <color name="candidate_first">#A8C8FF</color>
+    <color name="divider">#2C3542</color>
+
+    <color name="voice_panel">#0B111B</color>
+    <color name="voice_text">#EAF2FF</color>
+    <color name="voice_accent">#7FB2FF</color>
+    <color name="voice_bar">#5DA0FF</color>
+
+    <color name="settings_background">#0F1319</color>
+    <color name="settings_card">#1A2028</color>
+    <color name="settings_text">#E8EEF6</color>
+    <color name="settings_subtext">#96A8BC</color>
+    <color name="settings_accent">#8AB4FF</color>
+    <color name="settings_accent_soft">#1E2A3E</color>
+</resources>

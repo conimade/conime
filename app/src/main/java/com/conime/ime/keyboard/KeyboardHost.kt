@@ -1,0 +1,445 @@
+package com.conime.ime.keyboard
+
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.conime.ime.R
+import com.conime.ime.voice.VoicePanel
+import kotlin.math.roundToInt
+
+sealed interface VoiceUiState {
+    data object Idle : VoiceUiState
+    data class Listening(val level: Float, val partial: String) : VoiceUiState
+    data class Processing(val partial: String) : VoiceUiState
+    data class Message(val text: String) : VoiceUiState
+}
+
+/**
+ * The whole input view: candidate strip on top, keyboard below, and an
+ * expandable candidate panel that overlays the keyboard when requested.
+ */
+class KeyboardHost(
+    context: Context,
+    private val listener: Listener
+) : FrameLayout(context) {
+
+    interface Listener {
+        fun onKey(key: Key)
+        fun onLongPress(key: Key)
+        fun onLongPressEnd(key: Key)
+        fun onCandidate(index: Int)
+        fun onModeChipTap()
+        fun onVoiceHoldStart()
+        fun onVoiceHoldEnd()
+    }
+
+    private val column: LinearLayout
+    private val toolbar: FrameLayout
+    private val modeChip: TextView
+    private val candidateScroll: HorizontalScrollView
+    private val candidateRow: LinearLayout
+    private val expandButton: ImageView
+    private val micButton: ImageView
+    private val voicePanel: VoicePanel
+    private val divider: View
+
+    private val panel: LinearLayout
+    private lateinit var panelList: LinearLayout
+    private lateinit var panelCount: TextView
+
+    private var palette = KeyboardPalette(context.resources)
+    private var candidates: List<String> = emptyList()
+    private var hintText: String = ""
+    private var modeLabel: String = "注音"
+    private var panelOpen = false
+    var voiceState: VoiceUiState = VoiceUiState.Idle
+        private set
+
+    private val keyboard = KeyboardView(context)
+    private val density = resources.displayMetrics.density
+
+    init {
+        setBackgroundColor(palette.background)
+
+        column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        toolbar = FrameLayout(context)
+        val bar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), 0, dp(2), 0)
+        }
+
+        modeChip = TextView(context).apply {
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            isClickable = true
+            isFocusable = true
+            contentDescription = context.getString(R.string.switch_language)
+            setOnClickListener { listener.onModeChipTap() }
+        }
+        bar.addView(modeChip, LinearLayout.LayoutParams(dp(42), dp(30)).apply {
+            marginEnd = dp(2)
+        })
+        modeChip.text = modeLabel
+
+        candidateScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = OVER_SCROLL_NEVER
+            isFillViewport = false
+        }
+        candidateRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        candidateScroll.addView(candidateRow, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        bar.addView(candidateScroll, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+            marginStart = dp(4)
+        })
+
+        expandButton = ImageView(context).apply {
+            setImageResource(R.drawable.ic_expand_more)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(7), dp(13), dp(7), dp(13))
+            isClickable = true
+            contentDescription = context.getString(R.string.expand_candidates)
+            visibility = GONE
+            setOnClickListener { togglePanel(!panelOpen) }
+        }
+        bar.addView(expandButton, LinearLayout.LayoutParams(dp(34), dp(44)))
+
+        micButton = ImageView(context).apply {
+            setImageResource(R.drawable.ic_mic)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            isClickable = true
+            contentDescription = context.getString(R.string.voice_input)
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.isPressed = true
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        listener.onVoiceHoldStart()
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.isPressed = false
+                        listener.onVoiceHoldEnd()
+                        true
+                    }
+                    else -> true
+                }
+            }
+        }
+        bar.addView(micButton, LinearLayout.LayoutParams(dp(40), dp(44)))
+
+        toolbar.addView(bar, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        divider = View(context)
+        toolbar.addView(divider, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, dp(1), Gravity.BOTTOM
+        ))
+
+        voicePanel = VoicePanel(context)
+        toolbar.addView(voicePanel, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ).apply {
+            setMargins(dp(3), dp(2), dp(3), dp(2))
+        })
+
+        column.addView(toolbar, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
+        ))
+
+        keyboard.listener = object : KeyboardView.Listener {
+            override fun onKey(key: Key) = listener.onKey(key)
+            override fun onLongPress(key: Key) = listener.onLongPress(key)
+            override fun onLongPressEnd(key: Key) = listener.onLongPressEnd(key)
+        }
+        column.addView(keyboard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+
+        panel = buildPanel()
+        addView(column, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(panel, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT).apply {
+            topMargin = dp(46)
+        })
+
+        applyTheme()
+        applyMetrics()
+    }
+
+    fun setLayout(layout: KeyboardLayout) {
+        keyboard.setLayout(layout)
+    }
+
+    fun setCandidates(items: List<String>) {
+        candidates = items
+        if (panelOpen && items.isEmpty()) togglePanel(false)
+        renderCandidates()
+        if (panelOpen) renderPanel()
+    }
+
+    fun setHint(text: String) {
+        hintText = text
+        if (candidates.isEmpty()) renderCandidates()
+    }
+
+    fun setModeLabel(label: String) {
+        if (modeLabel == label) return
+        modeLabel = label
+        modeChip.text = label
+    }
+
+    fun setVoiceState(state: VoiceUiState) {
+        voiceState = state
+        when (state) {
+            VoiceUiState.Idle -> voicePanel.hide()
+            is VoiceUiState.Listening -> voicePanel.showListening(state.level, state.partial)
+            is VoiceUiState.Processing -> voicePanel.showProcessing(state.partial)
+            is VoiceUiState.Message -> voicePanel.showMessage(state.text)
+        }
+    }
+
+    fun applyTheme() {
+        palette = KeyboardPalette(resources)
+        setBackgroundColor(palette.background)
+        toolbar.setBackgroundColor(palette.panel)
+        divider.setBackgroundColor(palette.divider)
+        modeChip.setTextColor(palette.accent)
+        modeChip.background = rounded(palette.accentSoft, 14f)
+        micButton.setColorFilter(palette.hint)
+        expandButton.setColorFilter(palette.hint)
+        keyboard.palette = palette
+        panel.background = panelBackground()
+        renderCandidates()
+        if (panelOpen) renderPanel()
+    }
+
+    fun applyMetrics() {
+        val config = resources.configuration
+        val rowDp = when {
+            config.orientation == Configuration.ORIENTATION_LANDSCAPE -> 42f
+            config.screenHeightDp < 620 -> 47f
+            config.screenHeightDp < 720 -> 51f
+            else -> 56f
+        }
+        keyboard.rowHeight = rowDp * density
+        val barDp = if (config.orientation == Configuration.ORIENTATION_LANDSCAPE) 42 else 46
+        toolbar.layoutParams = (toolbar.layoutParams as LinearLayout.LayoutParams).apply {
+            height = dp(barDp)
+        }
+        panel.layoutParams = (panel.layoutParams as LayoutParams).apply {
+            topMargin = dp(barDp)
+        }
+        requestLayout()
+    }
+
+    private fun renderCandidates() {
+        candidateRow.removeAllViews()
+        expandButton.visibility = if (candidates.isNotEmpty()) VISIBLE else GONE
+        if (candidates.isEmpty()) {
+            if (hintText.isNotEmpty()) {
+                val hint = TextView(context).apply {
+                    text = hintText
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(palette.hint)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(dp(6), 0, dp(6), 0)
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                candidateRow.addView(hint, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
+                ))
+            }
+        } else {
+            candidates.forEachIndexed { index, text ->
+                val item = TextView(context).apply {
+                    this.text = text
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                    setTextColor(if (index == 0) palette.candidateFirst else palette.candidateText)
+                    maxLines = 1
+                    gravity = Gravity.CENTER
+                    setPadding(dp(13), 0, dp(13), 0)
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { listener.onCandidate(index) }
+                }
+                candidateRow.addView(item, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
+                ))
+            }
+        }
+        candidateScroll.post { candidateScroll.scrollTo(0, 0) }
+    }
+
+    private fun buildPanel(): LinearLayout {
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = panelBackground()
+            setPadding(dp(8), dp(6), dp(8), dp(8))
+            visibility = GONE
+            isClickable = true
+            elevation = dp(4).toFloat()
+        }
+
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), 0, dp(6), 0)
+        }
+        val title = TextView(context).apply {
+            text = context.getString(R.string.candidate_panel_title)
+            setTextColor(palette.accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        panelCount = TextView(context).apply {
+            setTextColor(palette.hint)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        }
+        val close = TextView(context).apply {
+            text = context.getString(R.string.candidate_panel_close)
+            setTextColor(palette.accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            background = rounded(palette.accentSoft, 12f)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { togglePanel(false) }
+        }
+        header.addView(title)
+        header.addView(panelCount, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(8) })
+        header.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+        header.addView(close, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        root.addView(header, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
+        ))
+
+        panelList = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        val scroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = true
+            overScrollMode = OVER_SCROLL_IF_CONTENT_SCROLLS
+        }
+        scroll.addView(panelList, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
+        ))
+        root.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+        return root
+    }
+
+    private fun renderPanel() {
+        panelList.removeAllViews()
+        panelCount.text = context.getString(R.string.candidate_panel_count, candidates.size)
+        if (candidates.isEmpty()) return
+
+        val columns = if (candidates.all { it.length <= 2 }) 6 else 4
+        var index = 0
+        while (index < candidates.size) {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            for (column in 0 until columns) {
+                if (index >= candidates.size) {
+                    row.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+                    continue
+                }
+                val candidateIndex = index
+                val text = candidates[candidateIndex]
+                val chip = TextView(context).apply {
+                    this.text = text
+                    gravity = Gravity.CENTER
+                    setTextSize(
+                        TypedValue.COMPLEX_UNIT_SP,
+                        if (text.length <= 2) 20f else 15f
+                    )
+                    setTextColor(
+                        if (candidateIndex == 0) palette.candidateFirst else palette.candidateText
+                    )
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(dp(4), 0, dp(4), 0)
+                    background = rounded(
+                        if (candidateIndex == 0) palette.accentSoft else palette.key,
+                        10f
+                    )
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        togglePanel(false)
+                        listener.onCandidate(candidateIndex)
+                    }
+                }
+                row.addView(chip, LinearLayout.LayoutParams(0, dp(50), 1f).apply {
+                    setMargins(dp(4), dp(4), dp(4), dp(4))
+                })
+                index++
+            }
+            panelList.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+        }
+    }
+
+    private fun togglePanel(open: Boolean) {
+        if (panelOpen == open) return
+        panelOpen = open
+        if (open) {
+            renderPanel()
+            panel.visibility = VISIBLE
+            panel.alpha = 0f
+            panel.animate().alpha(1f).setDuration(120L).start()
+            keyboard.visibility = VISIBLE
+        } else {
+            panel.visibility = GONE
+        }
+    }
+
+    private fun panelBackground(): GradientDrawable {
+        val radius = 18f * density
+        return GradientDrawable().apply {
+            setColor(palette.panel)
+            cornerRadii = floatArrayOf(radius, radius, radius, radius, 0f, 0f, 0f, 0f)
+        }
+    }
+
+    private fun rounded(color: Int, radiusDp: Float): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = radiusDp * density
+        }
+
+    private fun dp(value: Int): Int = (value * density).roundToInt()
+}

@@ -1,0 +1,445 @@
+package com.conime.ime
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import kotlin.math.roundToInt
+
+/** Launcher / setup screen: enable the IME, pick it, grant the mic, choose script. */
+class SettingsActivity : Activity() {
+
+    private lateinit var enableStatus: TextView
+    private lateinit var micStatus: TextView
+    private lateinit var micButton: TextView
+    private lateinit var traditionalButton: TextView
+    private lateinit var simplifiedButton: TextView
+
+    private val density get() = resources.displayMetrics.density
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        buildUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshStatus()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_MIC) return
+        val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+        Toast.makeText(
+            this,
+            if (granted) R.string.mic_permission_granted else R.string.mic_permission_denied,
+            Toast.LENGTH_SHORT
+        ).show()
+        refreshStatus()
+    }
+
+    private fun buildUi() {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(color(R.color.settings_background))
+            isFillViewport = true
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(22), dp(20), dp(30))
+        }
+        scroll.addView(root)
+        setContentView(scroll)
+
+        root.addView(TextView(this).apply {
+            text = getString(R.string.settings_title)
+            setTextColor(color(R.color.settings_text))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 29f)
+            typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        })
+        root.addView(TextView(this).apply {
+            text = getString(R.string.settings_subtitle)
+            setTextColor(color(R.color.settings_subtext))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(6), 0, 0)
+        }, marginParams(top = 0))
+
+        // 1. Enable the IME.
+        val enableCard = card(
+            title = getString(R.string.settings_enable_title),
+            description = getString(R.string.settings_enable_desc)
+        )
+        enableStatus = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, dp(8), 0, 0)
+        }
+        enableCard.addView(enableStatus)
+        enableCard.addView(
+            actionButton(getString(R.string.settings_enable_button)) { openImeSettings() },
+            marginParams(top = 12)
+        )
+        root.addView(enableCard, marginParams(top = 22))
+
+        // 2. Choose this IME.
+        val switchCard = card(
+            title = getString(R.string.settings_switch_title),
+            description = getString(R.string.settings_switch_desc)
+        )
+        switchCard.addView(
+            actionButton(getString(R.string.settings_switch_button)) { showImePicker() },
+            marginParams(top = 12)
+        )
+        root.addView(switchCard, marginParams(top = 14))
+
+        // 3. Microphone permission.
+        val micCard = card(
+            title = getString(R.string.settings_mic_title),
+            description = getString(R.string.settings_mic_denied)
+        )
+        micStatus = micCard.getChildAt(1) as TextView
+        micButton = actionButton(getString(R.string.settings_mic_button)) { requestMic() }
+        micCard.addView(micButton, marginParams(top = 12))
+        root.addView(micCard, marginParams(top = 14))
+
+        // 4. Chinese script.
+        val scriptCard = card(
+            title = getString(R.string.settings_script_title),
+            description = getString(R.string.settings_script_desc)
+        )
+        val toggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(color(R.color.settings_background), 13f)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        traditionalButton = scriptButton(getString(R.string.settings_script_tc), "tc")
+        simplifiedButton = scriptButton(getString(R.string.settings_script_sc), "sc")
+        toggleRow.addView(traditionalButton, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+            marginEnd = dp(3)
+        })
+        toggleRow.addView(simplifiedButton, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+            marginStart = dp(3)
+        })
+        scriptCard.addView(toggleRow, marginParams(top = 12))
+        root.addView(scriptCard, marginParams(top = 14))
+
+        // 5. Frequently used characters float to the front.
+        val learningCard = card(
+            title = getString(R.string.settings_learning_title),
+            description = getString(R.string.settings_learning_desc)
+        )
+        val learningSwitch = Switch(this).apply {
+            text = getString(R.string.settings_learning_toggle)
+            setTextColor(color(R.color.settings_text))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            isChecked = getSharedPreferences("conime_settings", MODE_PRIVATE)
+                .getBoolean("zhuyin_learning", true)
+            setPadding(0, dp(10), 0, dp(2))
+            thumbTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(color(R.color.settings_accent), color(R.color.settings_subtext))
+            )
+            trackTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(
+                    blend(Color.WHITE, color(R.color.settings_accent), 0.32f),
+                    color(R.color.divider)
+                )
+            )
+            setOnCheckedChangeListener { _, checked ->
+                getSharedPreferences("conime_settings", MODE_PRIVATE).edit()
+                    .putBoolean("zhuyin_learning", checked).apply()
+            }
+        }
+        learningCard.addView(learningSwitch)
+        root.addView(learningCard, marginParams(top = 14))
+
+        // 6. Voice info.
+        root.addView(
+            card(
+                title = getString(R.string.settings_voice_title),
+                description = getString(R.string.settings_voice_desc)
+            ),
+            marginParams(top = 14)
+        )
+
+        // 7. Try the keyboard.
+        val testCard = card(
+            title = getString(R.string.settings_test_title),
+            description = getString(R.string.hint_zhuyin)
+        )
+        val testField = EditText(this).apply {
+            hint = getString(R.string.settings_test_hint)
+            setTextColor(color(R.color.settings_text))
+            setHintTextColor(color(R.color.settings_subtext))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            minLines = 3
+            gravity = Gravity.TOP
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = roundedWithStroke(
+                color(R.color.settings_card), color(R.color.divider), 12f
+            )
+        }
+        testCard.addView(testField, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(96)
+        ).apply { topMargin = dp(12) })
+        root.addView(testCard, marginParams(top = 14))
+
+        // Footer.
+        root.addView(TextView(this).apply {
+            text = getString(R.string.settings_footer)
+            setTextColor(color(R.color.settings_subtext))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(24), 0, dp(6))
+        })
+        root.addView(TextView(this).apply {
+            text = getString(R.string.settings_version, versionName())
+            setTextColor(color(R.color.settings_subtext))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+        })
+
+        updateScriptButtons()
+        refreshStatus()
+    }
+
+    private fun refreshStatus() {
+        val service = "$packageName/${ConimeImeService::class.java.name}"
+        val enabled = Settings.Secure.getString(
+            contentResolver, Settings.Secure.ENABLED_INPUT_METHODS
+        ).orEmpty()
+        val current = Settings.Secure.getString(
+            contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD
+        ).orEmpty()
+        val isEnabled = enabled.split(':').any { it.startsWith("$packageName/") }
+        val isCurrent = current.startsWith("$packageName/") && current.contains("ConimeImeService")
+        enableStatus.text = when {
+            isCurrent -> getString(R.string.settings_status_current)
+            isEnabled -> getString(R.string.settings_status_enabled)
+            else -> getString(R.string.settings_status_disabled)
+        }
+        enableStatus.setTextColor(
+            if (isEnabled) color(R.color.settings_accent) else color(R.color.settings_subtext)
+        )
+
+        val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        micStatus.text = getString(
+            if (granted) R.string.settings_mic_granted else R.string.settings_mic_denied
+        )
+        micStatus.setTextColor(
+            if (granted) color(R.color.settings_accent) else color(R.color.settings_subtext)
+        )
+        micButton.visibility = if (granted) View.GONE else View.VISIBLE
+    }
+
+    private fun updateScriptButtons() {
+        val traditional = getSharedPreferences("conime_settings", MODE_PRIVATE)
+            .getString("script", "tc") != "sc"
+        styleScriptButton(traditionalButton, traditional)
+        styleScriptButton(simplifiedButton, !traditional)
+    }
+
+    private fun styleScriptButton(button: TextView, selected: Boolean) {
+        if (selected) {
+            button.background = rounded(color(R.color.settings_accent), 10f)
+            button.setTextColor(onColor(color(R.color.settings_accent)))
+            button.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        } else {
+            button.background = rounded(Color.TRANSPARENT, 10f)
+            button.setTextColor(color(R.color.settings_subtext))
+            button.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        }
+    }
+
+    private fun scriptButton(label: String, value: String): TextView =
+        TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                getSharedPreferences("conime_settings", MODE_PRIVATE).edit()
+                    .putString("script", value).apply()
+                updateScriptButtons()
+                Toast.makeText(this@SettingsActivity, R.string.settings_script_applied, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+    private fun card(title: String, description: String): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(color(R.color.settings_card), 18f)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            elevation = dp(1).toFloat()
+        }
+        card.addView(TextView(this).apply {
+            text = title
+            setTextColor(color(R.color.settings_text))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        card.addView(TextView(this).apply {
+            text = description
+            setTextColor(color(R.color.settings_subtext))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, dp(4), 0, 0)
+            setLineSpacing(0f, 1.15f)
+        })
+        return card
+    }
+
+    private fun actionButton(label: String, action: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(color(R.color.settings_accent))
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = stateBackground(
+                color(R.color.settings_accent_soft),
+                blend(color(R.color.settings_accent_soft), color(R.color.settings_accent), 0.14f),
+                12f
+            )
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { action() }
+        }
+
+    private fun openImeSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+        } catch (_: Exception) {
+            runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+        }
+    }
+
+    private fun showImePicker() {
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        imm.showInputMethodPicker()
+    }
+
+    private fun requestMic() {
+        val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) return
+        val asked = getSharedPreferences("conime_settings", MODE_PRIVATE)
+            .getBoolean("mic_requested", false)
+        val rationale = Build.VERSION.SDK_INT < 23 ||
+            shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+        if (asked && !rationale) {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.mic_permission_title)
+                .setMessage(R.string.mic_permission_settings_hint)
+                .setPositiveButton(R.string.open_settings) { _, _ -> openAppSettings() }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+            return
+        }
+        getSharedPreferences("conime_settings", MODE_PRIVATE).edit()
+            .putBoolean("mic_requested", true).apply()
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MIC)
+    }
+
+    private fun openAppSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", packageName, null)
+            })
+        } catch (_: Exception) {
+            // Ignore.
+        }
+    }
+
+    private fun versionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0"
+    } catch (_: Exception) {
+        "1.0"
+    }
+
+    private fun isNight(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
+    private fun onColor(background: Int): Int {
+        val luminance = (0.299 * Color.red(background) + 0.587 * Color.green(background) +
+            0.114 * Color.blue(background)) / 255.0
+        return if (luminance > 0.62) Color.BLACK else Color.WHITE
+    }
+
+    private fun blend(base: Int, overlay: Int, fraction: Float): Int {
+        val inv = 1f - fraction
+        return Color.rgb(
+            (Color.red(base) * inv + Color.red(overlay) * fraction).roundToInt(),
+            (Color.green(base) * inv + Color.green(overlay) * fraction).roundToInt(),
+            (Color.blue(base) * inv + Color.blue(overlay) * fraction).roundToInt()
+        )
+    }
+
+    private fun rounded(color: Int, radiusDp: Float): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = radiusDp * density
+        }
+
+    private fun roundedWithStroke(fill: Int, stroke: Int, radiusDp: Float): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fill)
+            setStroke(dp(1f).toInt(), stroke)
+            cornerRadius = radiusDp * density
+        }
+
+    private fun stateBackground(normal: Int, pressed: Int, radiusDp: Float): StateListDrawable =
+        StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), rounded(pressed, radiusDp))
+            addState(intArrayOf(), rounded(normal, radiusDp))
+        }
+
+    private fun marginParams(top: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(top.toFloat()) }
+
+    private fun color(id: Int): Int = getColor(id)
+
+    private fun dp(value: Float): Int = (value * density).roundToInt()
+    private fun dp(value: Int): Int = (value * density).roundToInt()
+
+    companion object {
+        private const val REQUEST_MIC = 4202
+    }
+}

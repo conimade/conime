@@ -1,0 +1,810 @@
+package com.conime.ime
+
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
+import android.inputmethodservice.InputMethodService
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.text.InputType
+import android.view.KeyEvent
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodSubtype
+import com.conime.ime.input.EnglishEngine
+import com.conime.ime.input.ZhuyinEngine
+import com.conime.ime.keyboard.Key
+import com.conime.ime.keyboard.KeyAction
+import com.conime.ime.keyboard.KeyLayouts
+import com.conime.ime.keyboard.KeyboardHost
+import com.conime.ime.keyboard.LongPressAction
+import com.conime.ime.keyboard.VoiceUiState
+import com.conime.ime.voice.VoiceInputController
+
+class ConimeImeService : InputMethodService(),
+    KeyboardHost.Listener,
+    VoiceInputController.Listener {
+
+    private enum class Mode { ZHUYIN, ENGLISH, SYMBOLS, EMOJI }
+
+    private lateinit var host: KeyboardHost
+    private lateinit var voice: VoiceInputController
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val tcEngine by lazy { ZhuyinEngine(this, "zhuyin_tc.txt") }
+    private val scEngine by lazy { ZhuyinEngine(this, "zhuyin_sc.txt") }
+    private val english by lazy { EnglishEngine(this) }
+
+    private var mode = Mode.ZHUYIN
+    private var returnMode = Mode.ZHUYIN
+    private var scriptTraditional = true
+    private var enterIcon = R.drawable.ic_enter
+
+    private var shift = false
+    private var capsLock = false
+
+    private var zhuyinBuffer = ""
+    private var englishWord = ""
+    private var candidates: List<String> = emptyList()
+    private var emojiPage = 0
+    private var lastInputType = InputType.TYPE_CLASS_TEXT
+    private var privateField = false
+
+    private var voiceBusy = false
+    private var voiceListening = false
+    private var voiceStartTime = 0L
+    private var voiceLevel = 0f
+    private var voicePartial = ""
+    private var voiceComposing = false
+
+    private val releaseVoiceEngines = Runnable {
+        if (!voiceBusy && !voiceListening) voice.releaseEngines()
+    }
+
+    private val zhuyinEngine: ZhuyinEngine
+        get() = if (scriptTraditional) tcEngine else scEngine
+
+    private val ic: InputConnection?
+        get() = currentInputConnection
+
+    override fun onCreate() {
+        super.onCreate()
+        voice = VoiceInputController(this, this)
+        voice.warmUp()
+        readScript()
+    }
+
+    override fun onCreateInputView(): View {
+        host = KeyboardHost(this, this)
+        updateKeyboard()
+        refreshCandidateBar()
+        return host
+    }
+
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        readScript()
+        enterIcon = resolveEnterIcon(attribute)
+        resetComposingState()
+        if (::host.isInitialized) {
+            updateKeyboard()
+            refreshCandidateBar()
+        }
+    }
+
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        if (!::host.isInitialized) return
+        handler.removeCallbacks(releaseVoiceEngines)
+        voice.warmUp()
+        readScript()
+        enterIcon = resolveEnterIcon(info)
+        resetComposingState()
+        lastInputType = info?.inputType ?: InputType.TYPE_CLASS_TEXT
+        applyModeForInputType(lastInputType)
+        host.applyTheme()
+        host.applyMetrics()
+        updateKeyboard()
+        refreshCandidateBar()
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        cancelVoiceSession()
+        resetComposingState()
+        handler.postDelayed(releaseVoiceEngines, VOICE_IDLE_RELEASE_MS)
+        super.onFinishInputView(finishingInput)
+    }
+
+    override fun onFinishInput() {
+        cancelVoiceSession()
+        resetComposingState()
+        super.onFinishInput()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        voice.destroy()
+        super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!::host.isInitialized) return
+        host.applyTheme()
+        host.applyMetrics()
+        updateKeyboard()
+        refreshCandidateBar()
+    }
+
+    override fun onCurrentInputMethodSubtypeChanged(newSubtype: InputMethodSubtype) {
+        super.onCurrentInputMethodSubtypeChanged(newSubtype)
+        val locale = if (Build.VERSION.SDK_INT >= 24) newSubtype.locale else null
+        val next = when {
+            locale == null -> return
+            locale.startsWith("en") -> Mode.ENGLISH
+            locale.startsWith("zh") -> Mode.ZHUYIN
+            else -> return
+        }
+        if (next == mode) return
+        if (mode == Mode.SYMBOLS || mode == Mode.EMOJI) return
+        finalizePendingInput()
+        mode = next
+        returnMode = next
+        shift = false
+        capsLock = false
+        if (::host.isInitialized) {
+            updateKeyboard()
+            refreshCandidateBar()
+        }
+    }
+
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
+    /** Route hardware/Bluetooth keys through the same composing logic as the on-screen keys. */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        when (keyCode) {
+            KeyEvent.KEYCODE_DEL -> {
+                if (!voiceBusy) handleBackspace()
+                return true
+            }
+
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> return true
+            KeyEvent.KEYCODE_SPACE -> return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        when (keyCode) {
+            KeyEvent.KEYCODE_DEL -> return true
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                if (!voiceBusy) handleEnter()
+                return true
+            }
+
+            KeyEvent.KEYCODE_SPACE -> {
+                if (!voiceBusy) handleSpace()
+                return true
+            }
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    // ------------------------------------------------------------------ input
+
+    override fun onKey(key: Key) {
+        if (voiceBusy || key.action == KeyAction.NONE) return
+        playClick()
+        when (key.action) {
+            KeyAction.INSERT -> when (mode) {
+                Mode.ZHUYIN -> handleZhuyinSymbol(key.text)
+                Mode.ENGLISH -> handleEnglishLetter(key.text)
+                else -> commitDirect(key.text)
+            }
+
+            KeyAction.SPACE -> handleSpace()
+            KeyAction.BACKSPACE -> handleBackspace()
+            KeyAction.ENTER -> handleEnter()
+            KeyAction.SHIFT -> toggleShift()
+            KeyAction.SYMBOLS -> switchMode(Mode.SYMBOLS)
+            KeyAction.LETTERS -> switchMode(returnMode)
+            KeyAction.EMOJI -> switchMode(Mode.EMOJI)
+            KeyAction.LANGUAGE -> toggleLanguage()
+            KeyAction.PAGE_PREV -> {
+                emojiPage = (emojiPage - 1 + KeyLayouts.EMOJI_PAGE_COUNT) % KeyLayouts.EMOJI_PAGE_COUNT
+                updateKeyboard()
+            }
+            KeyAction.PAGE_NEXT -> {
+                emojiPage = (emojiPage + 1) % KeyLayouts.EMOJI_PAGE_COUNT
+                updateKeyboard()
+            }
+            KeyAction.NONE -> Unit
+        }
+    }
+
+    override fun onLongPress(key: Key) {
+        if (voiceBusy) return
+        when (key.longPress) {
+            LongPressAction.VOICE -> beginVoice()
+            LongPressAction.ALT_INSERT -> {
+                finalizePendingInput()
+                commitDirect(key.longPressText)
+            }
+            LongPressAction.CAPS -> {
+                capsLock = true
+                shift = true
+                scheduleLayoutUpdate()
+            }
+            LongPressAction.NONE -> Unit
+        }
+    }
+
+    override fun onLongPressEnd(key: Key) {
+        if (key.longPress == LongPressAction.VOICE) endVoice()
+    }
+
+    override fun onCandidate(index: Int) {
+        if (voiceBusy) return
+        val text = candidates.getOrNull(index) ?: return
+        when (mode) {
+            Mode.ZHUYIN -> {
+                ic?.commitText(text, 1)
+                if (!privateField) zhuyinEngine.learn(zhuyinBuffer, text)
+                zhuyinBuffer = ""
+                refreshCandidateBar()
+            }
+            Mode.ENGLISH -> {
+                val cased = english.matchCase(text, englishWord)
+                ic?.commitText(cased, 1)
+                if (!privateField) english.learn(cased)
+                ic?.commitText(" ", 1)
+                englishWord = ""
+                shift = false
+                scheduleLayoutUpdate()
+            }
+            else -> Unit
+        }
+    }
+
+    override fun onModeChipTap() {
+        if (voiceBusy) return
+        when (mode) {
+            Mode.ZHUYIN -> switchMode(Mode.ENGLISH)
+            Mode.ENGLISH -> switchMode(Mode.ZHUYIN)
+            Mode.SYMBOLS, Mode.EMOJI -> switchMode(returnMode)
+        }
+    }
+
+    override fun onVoiceHoldStart() {
+        beginVoice()
+    }
+
+    override fun onVoiceHoldEnd() {
+        endVoice()
+    }
+
+    // ---------------------------------------------------------------- zhuyin
+
+    private fun handleZhuyinSymbol(symbol: String) {
+        if (symbol.isEmpty()) return
+        val buffer = zhuyinBuffer
+        val isTone = KeyLayouts.isTone(symbol)
+
+        if (buffer.isEmpty()) {
+            if (isTone) return
+            setZhuyinBuffer(symbol)
+            return
+        }
+
+        val lastIsTone = KeyLayouts.isTone(buffer.last().toString())
+        if (lastIsTone) {
+            if (isTone) {
+                setZhuyinBuffer(buffer.dropLast(1) + symbol)
+                return
+            }
+            finalizeZhuyinSyllable()
+            setZhuyinBuffer(symbol)
+            return
+        }
+
+        if (isTone) {
+            val next = buffer + symbol
+            if (zhuyinEngine.candidates(next).isNotEmpty()) setZhuyinBuffer(next)
+            return
+        }
+
+        if (KeyLayouts.isInitial(symbol)) {
+            finalizeZhuyinSyllable()
+            setZhuyinBuffer(symbol)
+            return
+        }
+
+        val next = buffer + symbol
+        if (zhuyinEngine.isPrefix(next)) {
+            setZhuyinBuffer(next)
+        } else {
+            finalizeZhuyinSyllable()
+            if (zhuyinEngine.isPrefix(symbol)) setZhuyinBuffer(symbol)
+        }
+    }
+
+    private fun setZhuyinBuffer(buffer: String) {
+        zhuyinBuffer = buffer
+        if (buffer.isEmpty()) {
+            ic?.finishComposingText()
+        } else {
+            ic?.setComposingText(buffer, 1)
+        }
+        refreshCandidateBar()
+    }
+
+    private fun finalizeZhuyinSyllable() {
+        if (zhuyinBuffer.isEmpty()) return
+        val top = candidates.firstOrNull()
+        if (top != null) {
+            ic?.commitText(top, 1)
+            if (!privateField) zhuyinEngine.learn(zhuyinBuffer, top)
+        } else {
+            ic?.finishComposingText()
+        }
+        zhuyinBuffer = ""
+        candidates = emptyList()
+        refreshCandidateBar()
+    }
+
+    // --------------------------------------------------------------- english
+
+    private fun handleEnglishLetter(letter: String) {
+        englishWord += letter
+        ic?.setComposingText(englishWord, 1)
+        if (shift && !capsLock) {
+            shift = false
+            scheduleLayoutUpdate()
+        }
+        refreshCandidateBar()
+    }
+
+    private fun commitEnglishWord(appendSpace: Boolean = false, commitTyped: Boolean = true) {
+        val word = englishWord
+        if (word.isNotEmpty()) {
+            if (commitTyped) {
+                ic?.commitText(word, 1)
+                if (!privateField) english.learn(word)
+            } else {
+                ic?.finishComposingText()
+            }
+            englishWord = ""
+        }
+        if (appendSpace) ic?.commitText(" ", 1)
+        refreshCandidateBar()
+    }
+
+    private fun deleteOne() {
+        val connection = ic ?: return
+        val deleted = connection.deleteSurroundingTextInCodePoints(1, 0)
+        if (!deleted) connection.deleteSurroundingText(1, 0)
+    }
+
+    private fun handleBackspace() {
+        when (mode) {
+            Mode.ZHUYIN -> {
+                if (zhuyinBuffer.isNotEmpty()) {
+                    val next = zhuyinBuffer.dropLast(1)
+                    if (next.isEmpty()) {
+                        zhuyinBuffer = ""
+                        ic?.finishComposingText()
+                    } else {
+                        zhuyinBuffer = next
+                        ic?.setComposingText(next, 1)
+                    }
+                    refreshCandidateBar()
+                } else {
+                    deleteOne()
+                }
+            }
+
+            Mode.ENGLISH -> {
+                if (englishWord.isNotEmpty()) {
+                    val next = englishWord.dropLast(1)
+                    englishWord = next
+                    if (next.isEmpty()) ic?.finishComposingText() else ic?.setComposingText(next, 1)
+                    refreshCandidateBar()
+                } else {
+                    deleteOne()
+                }
+            }
+
+            else -> deleteOne()
+        }
+    }
+
+    private fun handleSpace() {
+        when (mode) {
+            Mode.ZHUYIN -> {
+                if (zhuyinBuffer.isNotEmpty()) {
+                    finalizeZhuyinSyllable()
+                } else {
+                    ic?.commitText(" ", 1)
+                }
+            }
+
+            Mode.ENGLISH -> {
+                if (englishWord.isNotEmpty()) commitEnglishWord(appendSpace = true)
+                else ic?.commitText(" ", 1)
+            }
+
+            else -> ic?.commitText(" ", 1)
+        }
+    }
+
+    private fun handleEnter() {
+        finalizePendingInput()
+        if (!sendDefaultEditorAction(true)) {
+            ic?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+            ic?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        }
+        shift = false
+        capsLock = false
+        scheduleLayoutUpdate()
+    }
+
+    private fun commitDirect(text: String) {
+        if (text.isEmpty()) return
+        ic?.commitText(text, 1)
+        refreshCandidateBar()
+    }
+
+    private fun finalizePendingInput() {
+        when (mode) {
+            Mode.ZHUYIN -> if (zhuyinBuffer.isNotEmpty()) finalizeZhuyinSyllable()
+            Mode.ENGLISH -> if (englishWord.isNotEmpty()) commitEnglishWord()
+            else -> Unit
+        }
+    }
+
+    // ------------------------------------------------------------------ modes
+
+    private fun switchMode(next: Mode) {
+        if (next == mode) return
+        finalizePendingInput()
+        if (mode == Mode.ZHUYIN || mode == Mode.ENGLISH) returnMode = mode
+        mode = next
+        shift = false
+        capsLock = false
+        updateKeyboard()
+        refreshCandidateBar()
+    }
+
+    private fun toggleLanguage() {
+        when (mode) {
+            Mode.ZHUYIN -> switchMode(Mode.ENGLISH)
+            Mode.ENGLISH -> switchMode(Mode.ZHUYIN)
+            else -> switchMode(returnMode)
+        }
+    }
+
+    private fun toggleShift() {
+        if (capsLock) {
+            capsLock = false
+            shift = false
+        } else {
+            shift = !shift
+        }
+        scheduleLayoutUpdate()
+    }
+
+    private fun scheduleLayoutUpdate() {
+        handler.post {
+            if (!::host.isInitialized) return@post
+            updateKeyboard()
+            refreshCandidateBar()
+        }
+    }
+
+    private fun updateKeyboard() {
+        if (!::host.isInitialized) return
+        val layout = when (mode) {
+            Mode.ZHUYIN -> KeyLayouts.zhuyin(enterIcon)
+            Mode.ENGLISH -> KeyLayouts.english(shift, enterIcon)
+            Mode.SYMBOLS -> KeyLayouts.symbols(enterIcon, if (returnMode == Mode.ZHUYIN) "，" else ",")
+            Mode.EMOJI -> KeyLayouts.emoji(emojiPage, enterIcon)
+        }
+        host.setLayout(layout)
+        host.setModeLabel(
+            when (mode) {
+                Mode.ZHUYIN -> "注音"
+                Mode.ENGLISH -> "EN"
+                Mode.SYMBOLS -> "123"
+                Mode.EMOJI -> "☺"
+            }
+        )
+        host.setHint(hintForMode())
+    }
+
+    private fun refreshCandidateBar() {
+        if (!::host.isInitialized) return
+        candidates = when (mode) {
+            Mode.ZHUYIN -> zhuyinEngine.candidates(zhuyinBuffer)
+            Mode.ENGLISH -> if (privateField) emptyList() else english.suggestions(englishWord)
+            else -> emptyList()
+        }
+        val idle = when (mode) {
+            Mode.ZHUYIN -> zhuyinBuffer.isEmpty()
+            Mode.ENGLISH -> englishWord.isEmpty()
+            else -> false
+        }
+        host.setHint(if (idle) hintForMode() else "")
+        host.setCandidates(candidates)
+    }
+
+    private fun hintForMode(): String = when (mode) {
+        Mode.ZHUYIN -> getString(R.string.hint_zhuyin)
+        Mode.ENGLISH -> getString(R.string.hint_english)
+        else -> ""
+    }
+
+    private fun resetComposingState() {
+        zhuyinBuffer = ""
+        englishWord = ""
+        candidates = emptyList()
+        shift = false
+        capsLock = false
+    }
+
+    private fun readScript() {
+        val prefs = getSharedPreferences("conime_settings", Context.MODE_PRIVATE)
+        scriptTraditional = prefs.getString("script", "tc") != "sc"
+        val learn = prefs.getBoolean("zhuyin_learning", true)
+        zhuyinEngine.setLearningEnabled(learn)
+    }
+
+    /** Pick a sensible starting layout for the field that was just focused. */
+    private fun applyModeForInputType(inputType: Int) {
+        val klass = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        privateField = klass == InputType.TYPE_CLASS_TEXT && variation in setOf(
+            InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+        )
+        val next = when (klass) {
+            InputType.TYPE_CLASS_NUMBER,
+            InputType.TYPE_CLASS_PHONE,
+            InputType.TYPE_CLASS_DATETIME -> Mode.SYMBOLS
+
+            InputType.TYPE_CLASS_TEXT -> when (variation) {
+                InputType.TYPE_TEXT_VARIATION_URI,
+                InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+                InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+                InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+                InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+                InputType.TYPE_TEXT_VARIATION_FILTER -> Mode.ENGLISH
+
+                else -> if (mode == Mode.ENGLISH) Mode.ENGLISH else Mode.ZHUYIN
+            }
+
+            else -> return
+        }
+        mode = next
+        returnMode = if (next == Mode.SYMBOLS || next == Mode.EMOJI) Mode.ENGLISH else next
+    }
+
+    private fun resolveEnterIcon(info: EditorInfo?): Int {
+        val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+        return when (action) {
+            EditorInfo.IME_ACTION_SEARCH -> R.drawable.ic_search
+            EditorInfo.IME_ACTION_SEND -> R.drawable.ic_send
+            EditorInfo.IME_ACTION_DONE -> R.drawable.ic_check
+            else -> R.drawable.ic_enter
+        }
+    }
+
+    private fun playClick() {
+        try {
+            val enabled = Settings.System.getInt(
+                contentResolver, Settings.System.SOUND_EFFECTS_ENABLED, 0
+            ) == 1
+            if (!enabled) return
+            val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            audio.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD, 0.6f)
+        } catch (_: Exception) {
+            // Never let a missing audio service break typing.
+        }
+    }
+
+    // ------------------------------------------------------------------ voice
+
+    private fun beginVoice() {
+        if (voiceBusy) return
+        finalizePendingInput()
+        clearVoiceComposing()
+        val chinese = when (mode) {
+            Mode.ZHUYIN -> true
+            Mode.ENGLISH -> false
+            else -> returnMode == Mode.ZHUYIN
+        }
+        val tag = VoiceInputController.languageTagFor(chinese, scriptTraditional)
+        voiceBusy = true
+        voiceListening = true
+        voiceStartTime = SystemClock.elapsedRealtime()
+        voiceLevel = 0f
+        voicePartial = ""
+        host.setVoiceState(VoiceUiState.Listening(0f, ""))
+        if (!voice.start(tag)) {
+            voiceBusy = false
+            voiceListening = false
+        }
+    }
+
+    private fun endVoice() {
+        if (!voiceListening) return
+        voiceListening = false
+        val held = SystemClock.elapsedRealtime() - voiceStartTime
+        if (held < 300L) {
+            voice.cancel()
+            voiceBusy = false
+            showVoiceMessage(getString(R.string.voice_too_short))
+            return
+        }
+        voice.stop()
+    }
+
+    private fun cancelVoiceSession() {
+        if (!voiceBusy && !voiceListening) {
+            clearVoiceComposing()
+            if (::host.isInitialized) host.setVoiceState(VoiceUiState.Idle)
+            return
+        }
+        voice.cancel()
+        voiceBusy = false
+        voiceListening = false
+        clearVoiceComposing()
+        if (::host.isInitialized) host.setVoiceState(VoiceUiState.Idle)
+    }
+
+    /** Replace the live composing region with nothing (cancel / error). */
+    private fun clearVoiceComposing() {
+        if (!voiceComposing) return
+        voiceComposing = false
+        try {
+            ic?.setComposingText("", 1)
+            ic?.finishComposingText()
+        } catch (_: Exception) {
+            // The field may have gone away while dictating.
+        }
+    }
+
+    private fun commitVoiceText(text: String) {
+        voiceComposing = false
+        ic?.commitText(text, 1)
+        if (mode == Mode.ENGLISH) {
+            ic?.commitText(" ", 1)
+            if (!privateField) {
+                text.split(Regex("\\s+")).forEach { english.learn(it) }
+            }
+        }
+    }
+
+    private fun showVoiceMessage(message: String) {
+        if (!::host.isInitialized) return
+        host.setVoiceState(VoiceUiState.Message(message))
+        handler.postDelayed({
+            if (!voiceBusy && !voiceListening && ::host.isInitialized) {
+                host.setVoiceState(VoiceUiState.Idle)
+            }
+        }, 2600L)
+    }
+
+    override fun onListeningStarted() {
+        voiceListening = true
+    }
+
+    override fun onLevel(level: Float) {
+        voiceLevel = level
+        if (voiceListening && ::host.isInitialized) {
+            host.setVoiceState(VoiceUiState.Listening(level, voicePartial))
+        }
+    }
+
+    override fun onPartial(text: String) {
+        voicePartial = text
+        val target = ic
+        if (target != null) {
+            if (text.isNotEmpty()) {
+                voiceComposing = true
+                try {
+                    target.setComposingText(text, 1)
+                } catch (_: Exception) {
+                    // The field may have gone away mid-sentence.
+                }
+            } else if (voiceComposing) {
+                // The language gate rejected the live text; remove it instead
+                // of leaving English/Japanese characters in the editor.
+                voiceComposing = false
+                try {
+                    target.setComposingText("", 1)
+                    target.finishComposingText()
+                } catch (_: Exception) {
+                    // Ignore.
+                }
+            }
+        }
+        if (voiceListening && ::host.isInitialized) {
+            host.setVoiceState(VoiceUiState.Listening(voiceLevel, text))
+        }
+    }
+
+    override fun onSegmentFinal(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        voicePartial = ""
+        commitVoiceText(trimmed)
+        if (voiceListening && ::host.isInitialized) {
+            host.setVoiceState(VoiceUiState.Listening(voiceLevel, ""))
+        }
+    }
+
+    override fun onProcessing(partial: String) {
+        if (::host.isInitialized) host.setVoiceState(VoiceUiState.Processing(partial))
+    }
+
+    override fun onFinal(text: String) {
+        voiceBusy = false
+        voiceListening = false
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) {
+            clearVoiceComposing()
+            showVoiceMessage(getString(R.string.voice_no_match))
+            return
+        }
+        commitVoiceText(trimmed)
+        if (::host.isInitialized) host.setVoiceState(VoiceUiState.Idle)
+        refreshCandidateBar()
+    }
+
+    override fun onError(message: String) {
+        voiceBusy = false
+        voiceListening = false
+        clearVoiceComposing()
+        showVoiceMessage(message)
+    }
+
+    override fun onPermissionRequired() {
+        showVoiceMessage(getString(R.string.voice_permission_needed))
+        launchPermissionActivity()
+    }
+
+    override fun onFinished() {
+        voiceBusy = false
+        voiceListening = false
+        if (::host.isInitialized) {
+            when (host.voiceState) {
+                is VoiceUiState.Listening, is VoiceUiState.Processing ->
+                    host.setVoiceState(VoiceUiState.Idle)
+                else -> Unit
+            }
+        }
+    }
+
+    private fun launchPermissionActivity() {
+        try {
+            startActivity(
+                Intent(this, PermissionActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            )
+        } catch (_: Exception) {
+            // Starting an activity is not always allowed from an IME; the
+            // settings screen offers a manual permission button as a fallback.
+        }
+    }
+
+    private companion object {
+        const val VOICE_IDLE_RELEASE_MS = 120_000L
+    }
+}

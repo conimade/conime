@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Conime 输入法</string>
+    <string name="ime_name">Conime 注音输入法</string>
+    <string name="subtype_zhuyin">中文（注音）</string>
+    <string name="subtype_english">English (US)</string>
+
+    <string name="hint_zhuyin">长按空格键说中文</string>
+    <string name="hint_english">Hold space to talk</string>
+    <string name="switch_language">切换语言</string>
+    <string name="voice_input">语音输入</string>
+
+    <string name="voice_listening">正在聆听…</string>
+    <string name="voice_hold_hint">松开结束</string>
+    <string name="voice_processing">识别中…</string>
+    <string name="voice_no_service">此设备没有可用的语音识别服务</string>
+    <string name="voice_permission_needed">需要麦克风权限才能使用语音输入</string>
+    <string name="voice_too_short">请按住空格键说话</string>
+    <string name="voice_no_match">没有听清，请再说一次</string>
+    <string name="voice_network">网络异常，请检查网络连接</string>
+    <string name="voice_busy">语音识别服务正忙，请稍后再试</string>
+    <string name="voice_error_generic">语音识别失败，请再试一次</string>
+    <string name="voice_local_failed">本地语音模型加载失败，暂时无法使用语音输入</string>
+
+    <string name="mic_permission_title">允许 Conime 使用麦克风</string>
+    <string name="mic_permission_message">语音输入需要录音权限。按住空格键开始录音，松开后自动识别并输入文字。</string>
+    <string name="mic_permission_granted">麦克风权限已开启</string>
+    <string name="mic_permission_denied">未获得麦克风权限，语音输入不可用</string>
+    <string name="mic_permission_settings_hint">如果系统不再询问，请在「设置 → 应用 → Conime 输入法 → 权限」中手动开启麦克风权限。</string>
+    <string name="grant">允许</string>
+    <string name="cancel">取消</string>
+
+    <string name="settings_title">Conime 输入法</string>
+    <string name="settings_subtitle">注音 · 英文 · 按住说话</string>
+    <string name="settings_enable_title">启用输入法</string>
+    <string name="settings_enable_desc">在系统设置中打开 Conime 输入法的开关</string>
+    <string name="settings_enable_button">打开系统设置</string>
+    <string name="settings_switch_title">选择输入法</string>
+    <string name="settings_switch_desc">切换当前正在使用的键盘</string>
+    <string name="settings_switch_button">选择输入法</string>
+    <string name="settings_mic_title">麦克风权限</string>
+    <string name="settings_mic_granted">已授权，按住空格键即可说话</string>
+    <string name="settings_mic_denied">未授权，语音输入不可用</string>
+    <string name="settings_mic_button">授权麦克风</string>
+    <string name="settings_script_title">中文输出字型</string>
+    <string name="settings_script_desc">注音输入输出的汉字写法</string>
+    <string name="settings_script_tc">繁體</string>
+    <string name="settings_script_sc">简体</string>
+    <string name="settings_voice_title">语音识别</string>
+    <string name="settings_voice_desc">语音识别完全在本机离线运行，不会上传录音。中文键盘只识别中文，英文键盘只识别英文，其他语言会自动忽略。按住空格键说话时实时上屏，停顿或松手后由本地大模型重新识别并自动添加标点。键盘收起后会自动释放模型内存。</string>
+    <string name="settings_test_title">试用键盘</string>
+    <string name="settings_test_hint">点这里，然后长按空格键说话</string>
+    <string name="settings_version">版本 %1$s</string>
+    <string name="settings_footer">注音候选数据来自 CC-CEDICT，字符频率来自 Rime essay 语料。</string>
+    <string name="ime_not_enabled">请先启用 Conime 输入法</string>
+    <string name="open_settings">去设置</string>
+    <string name="settings_status_current">已启用 · 当前正在使用</string>
+    <string name="settings_status_enabled">已启用 · 尚未选中</string>
+    <string name="settings_status_disabled">尚未启用</string>
+    <string name="settings_script_applied">已切换，下次唤出键盘后生效</string>
+    <string name="settings_learning_title">常用字自动提前</string>
+    <string name="settings_learning_desc">选过的候选字会被记住，下次输入同一读音时自动排到前面。关闭后按词典默认频率排序，已记录的习惯仍会保留。</string>
+    <string name="settings_learning_toggle">开启常用字自动提前</string>
+    <string name="candidate_panel_title">全部候选</string>
+    <string name="candidate_panel_count">共 %1$d 个</string>
+    <string name="candidate_panel_close">收起</string>
+    <string name="expand_candidates">展开全部候选</string>
+</resources>

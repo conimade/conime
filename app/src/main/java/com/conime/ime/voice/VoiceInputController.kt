@@ -1,0 +1,196 @@
+package com.conime.ime.voice
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
+import com.conime.ime.R
+
+/**
+ * Hold-to-talk dictation controller backed by the embedded sherpa-onnx model.
+ *
+ * start() is called when the space bar is long-pressed, stop() when it is
+ * released. Partial results are surfaced for the live status bar; the final
+ * transcript is delivered through [Listener.onFinal]. No network or external
+ * recognition service is involved.
+ */
+class VoiceInputController(
+    private val context: Context,
+    private val listener: Listener
+) : LocalSpeechRecognizer.Callback {
+
+    interface Listener {
+        fun onListeningStarted()
+        fun onLevel(level: Float)
+        fun onPartial(text: String)
+        fun onSegmentFinal(text: String)
+        fun onProcessing(partial: String)
+        fun onFinal(text: String)
+        fun onError(message: String)
+        fun onPermissionRequired()
+        fun onFinished()
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val local = LocalSpeechRecognizer(context)
+    private var running = false
+    private var stopping = false
+    private var partial: String = ""
+    private var anySegment = false
+
+    private val safetyTimeout = Runnable {
+        if (running && stopping) {
+            when {
+                partial.isNotBlank() -> finishWithResult(partial)
+                anySegment -> finishSilently()
+                else -> finishWithError(context.getString(R.string.voice_no_match))
+            }
+        }
+    }
+    private val sessionTimeout = Runnable {
+        if (running) {
+            stopping = true
+            listener.onProcessing(partial)
+            local.stop()
+        }
+    }
+
+    /** Preload the models when the keyboard appears so the first hold is snappy. */
+    fun warmUp() = local.prepare()
+
+    /** Give the model memory back after the keyboard has been hidden for a while. */
+    fun releaseEngines() {
+        if (running) return
+        local.release()
+    }
+
+    fun start(languageTag: String): Boolean {
+        if (running) return false
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            listener.onPermissionRequired()
+            return false
+        }
+
+        running = true
+        stopping = false
+        partial = ""
+        anySegment = false
+        listener.onListeningStarted()
+
+        if (!local.start(languageTag, this)) {
+            running = false
+            return false
+        }
+        handler.postDelayed(sessionTimeout, 60_000L)
+        return true
+    }
+
+    fun stop() {
+        if (!running || stopping) return
+        stopping = true
+        listener.onProcessing(partial)
+        local.stop()
+        handler.postDelayed(safetyTimeout, 8_000L)
+    }
+
+    fun cancel() {
+        handler.removeCallbacks(safetyTimeout)
+        handler.removeCallbacks(sessionTimeout)
+        running = false
+        stopping = false
+        partial = ""
+        anySegment = false
+        local.cancel()
+    }
+
+    fun destroy() {
+        cancel()
+        local.release()
+    }
+
+    override fun onLevel(level: Float) {
+        if (running) listener.onLevel(level)
+    }
+
+    override fun onPartial(text: String) {
+        if (!running) return
+        partial = text
+        if (!stopping) listener.onPartial(text)
+    }
+
+    override fun onSegmentFinal(text: String) {
+        if (!running) return
+        anySegment = true
+        partial = ""
+        if (text.isNotBlank()) listener.onSegmentFinal(text.trim())
+    }
+
+    override fun onFinal(text: String) {
+        if (!running) return
+        if (text.isBlank() && anySegment) {
+            finishSilently()
+        } else {
+            finishWithResult(text)
+        }
+    }
+
+    override fun onError(message: String) {
+        if (anySegment && message == context.getString(R.string.voice_no_match)) {
+            finishSilently()
+        } else {
+            finishWithError(message)
+        }
+    }
+
+    private fun finishWithResult(text: String) {
+        if (!running) return
+        running = false
+        stopping = false
+        anySegment = false
+        clearTimeouts()
+        listener.onFinal(text.trim())
+        listener.onFinished()
+    }
+
+    private fun finishSilently() {
+        if (!running) return
+        running = false
+        stopping = false
+        partial = ""
+        anySegment = false
+        clearTimeouts()
+        listener.onFinished()
+    }
+
+    private fun finishWithError(message: String) {
+        if (!running) return
+        running = false
+        stopping = false
+        partial = ""
+        anySegment = false
+        clearTimeouts()
+        listener.onError(message)
+        listener.onFinished()
+    }
+
+    private fun clearTimeouts() {
+        handler.removeCallbacks(safetyTimeout)
+        handler.removeCallbacks(sessionTimeout)
+    }
+
+    companion object {
+        fun languageTagFor(chinese: Boolean, traditional: Boolean): String = when {
+            !chinese -> "en-US"
+            traditional -> "zh-TW"
+            else -> "zh-CN"
+        }
+
+        @Suppress("unused")
+        fun isPermissionGranted(context: Context): Boolean =
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+    }
+}

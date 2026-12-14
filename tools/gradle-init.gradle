@@ -1,0 +1,26 @@
+// Build helper for machines whose global ~/.gradle/init.gradle replaces the
+// plugin repositories with mirrors that do not carry the Android Gradle plugin.
+// Usage: gradlew --init-script tools/gradle-init.gradle assembleDebug
+settingsEvaluated { settings ->
+    settings.pluginManagement.repositories {
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+allprojects { project ->
+    buildscript {
+        repositories {
+            maven { url 'https://maven.aliyun.com/repository/google' }
+            google()
+            mavenCentral()
+        }
+    }
+    repositories {
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        google()
+        mavenCentral()
+    }
+}
