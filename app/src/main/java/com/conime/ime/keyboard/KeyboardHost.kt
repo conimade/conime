@@ -197,6 +197,16 @@ class KeyboardHost(
         keyboard.setLayout(layout)
     }
 
+    /** Page description used by the floating page pill while swiping. */
+    fun setPageInfo(label: String, index: Int, count: Int) {
+        keyboard.pageLabel = label
+        keyboard.pageIndex = index
+        keyboard.pageCount = count
+        keyboard.invalidate()
+    }
+
+    fun flashPageIndicator() = keyboard.flashPageIndicator()
+
     fun setCandidates(items: List<String>) {
         candidates = items
         if (panelOpen && items.isEmpty()) togglePanel(false)

@@ -237,6 +237,7 @@ class ConimeImeService : InputMethodService(),
                         symbolPage = 0
                         updateKeyboard()
                         refreshCandidateBar()
+                        host.flashPageIndicator()
                     }
                 }
             }
@@ -246,18 +247,22 @@ class ConimeImeService : InputMethodService(),
             KeyAction.PAGE_PREV -> {
                 if (mode == Mode.SYMBOLS) {
                     changeSymbolPage(-1)
+                    host.flashPageIndicator()
                 } else {
                     emojiPage =
                         (emojiPage - 1 + KeyLayouts.EMOJI_PAGE_COUNT) % KeyLayouts.EMOJI_PAGE_COUNT
                     updateKeyboard()
+                    host.flashPageIndicator()
                 }
             }
             KeyAction.PAGE_NEXT -> {
                 if (mode == Mode.SYMBOLS) {
                     changeSymbolPage(1)
+                    host.flashPageIndicator()
                 } else {
                     emojiPage = (emojiPage + 1) % KeyLayouts.EMOJI_PAGE_COUNT
                     updateKeyboard()
+                    host.flashPageIndicator()
                 }
             }
             KeyAction.NONE -> Unit
@@ -583,6 +588,19 @@ class ConimeImeService : InputMethodService(),
             Mode.EMOJI -> KeyLayouts.emoji(emojiPage, enterIcon)
         }
         host.setLayout(layout, mode == Mode.SYMBOLS || mode == Mode.EMOJI)
+        when (mode) {
+            Mode.SYMBOLS -> host.setPageInfo(
+                KeyLayouts.symbolCategoryLabel(symbolCategory),
+                symbolPage,
+                KeyLayouts.symbolPageCount(symbolCategory)
+            )
+            Mode.EMOJI -> host.setPageInfo(
+                getString(R.string.emoji_page_label),
+                emojiPage,
+                KeyLayouts.EMOJI_PAGE_COUNT
+            )
+            else -> host.setPageInfo("", 0, 1)
+        }
         host.setModeLabel(
             when (mode) {
                 Mode.ZHUYIN -> "注音"

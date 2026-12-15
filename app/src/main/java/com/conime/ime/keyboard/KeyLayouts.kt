@@ -366,7 +366,9 @@ object KeyLayouts {
             ),
             punctuation(",", comma, if (comma == "，") "。" else ".").copy(weight = 0.75f),
             Key(
-                id = "space", action = KeyAction.SPACE, label = "",
+                id = "space", action = KeyAction.SPACE,
+                label = "${symbolCategoryLabel(cat)} · ${current + 1}/$pageCount",
+                labelSizeSp = 13f,
                 weight = 2.7f, longPress = LongPressAction.VOICE
             ),
             punctuation(".", if (comma == "，") "。" else ".", if (comma == "，") "，" else ",")
