@@ -34,15 +34,33 @@ class ConimeImeService : InputMethodService(),
     private enum class Mode { ZHUYIN, ENGLISH, SYMBOLS, EMOJI }
 
     private lateinit var host: KeyboardHost
-    private lateinit var voice: VoiceInputController
+    private var voice: VoiceInputController? = null
     private val handler = Handler(Looper.getMainLooper())
     private val settingsPrefs by lazy {
         getSharedPreferences(KeyboardHost.PREFS, Context.MODE_PRIVATE)
     }
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == KeyboardHost.PREF_HEIGHT && ::host.isInitialized) {
-            handler.post {
-                if (::host.isInitialized) host.applyMetrics()
+        when (key) {
+            KeyboardHost.PREF_HEIGHT -> {
+                if (::host.isInitialized) {
+                    handler.post {
+                        if (::host.isInitialized) host.applyMetrics()
+                    }
+                }
+            }
+
+            PREF_VOICE_INPUT -> handler.post {
+                readVoicePreference()
+                if (voiceEnabled) {
+                    // Turning voice on only marks it enabled; the model is loaded
+                    // when the keyboard is shown or the space bar is held.
+                    if (::host.isInitialized) host.setHint(hintForMode())
+                } else {
+                    cancelVoiceSession()
+                    voice?.destroy()
+                    voice = null
+                    if (::host.isInitialized) host.setHint(hintForMode())
+                }
             }
         }
     }
@@ -69,6 +87,7 @@ class ConimeImeService : InputMethodService(),
     private var lastInputType = InputType.TYPE_CLASS_TEXT
     private var privateField = false
 
+    private var voiceEnabled = false
     private var voiceBusy = false
     private var voiceListening = false
     private var voiceStartTime = 0L
@@ -77,7 +96,7 @@ class ConimeImeService : InputMethodService(),
     private var voiceComposing = false
 
     private val releaseVoiceEngines = Runnable {
-        if (!voiceBusy && !voiceListening) voice.releaseEngines()
+        if (!voiceBusy && !voiceListening) voice?.releaseEngines()
     }
 
     private val ic: InputConnection?
@@ -85,8 +104,8 @@ class ConimeImeService : InputMethodService(),
 
     override fun onCreate() {
         super.onCreate()
-        voice = VoiceInputController(this, this)
-        voice.warmUp()
+        // The speech model is only created when the user enables voice input;
+        // the default keyboard costs no ASR memory or CPU.
         readScript()
         settingsPrefs.registerOnSharedPreferenceChangeListener(settingsListener)
     }
@@ -113,7 +132,7 @@ class ConimeImeService : InputMethodService(),
         super.onStartInputView(info, restarting)
         if (!::host.isInitialized) return
         handler.removeCallbacks(releaseVoiceEngines)
-        voice.warmUp()
+        if (voiceEnabled) ensureVoice().warmUp()
         readScript()
         enterIcon = resolveEnterIcon(info)
         resetComposingState()
@@ -141,7 +160,8 @@ class ConimeImeService : InputMethodService(),
     override fun onDestroy() {
         settingsPrefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
         handler.removeCallbacksAndMessages(null)
-        voice.destroy()
+        voice?.destroy()
+        voice = null
         super.onDestroy()
     }
 
@@ -627,8 +647,13 @@ class ConimeImeService : InputMethodService(),
     }
 
     private fun hintForMode(): String = when (mode) {
-        Mode.ZHUYIN -> getString(R.string.hint_zhuyin)
-        Mode.ENGLISH -> getString(R.string.hint_english)
+        Mode.ZHUYIN -> getString(
+            if (voiceEnabled) R.string.hint_zhuyin else R.string.hint_zhuyin_no_voice
+        )
+
+        Mode.ENGLISH -> getString(
+            if (voiceEnabled) R.string.hint_english else R.string.hint_english_no_voice
+        )
         Mode.SYMBOLS -> {
             val category = symbolCategory.coerceIn(0, KeyLayouts.SYMBOL_CATEGORY_COUNT - 1)
             val pages = KeyLayouts.symbolPageCount(category)
@@ -656,7 +681,17 @@ class ConimeImeService : InputMethodService(),
         scriptTraditional = prefs.getString("script", "tc") != "sc"
         val learn = prefs.getBoolean("zhuyin_learning", true)
         zhuyinEngine.setLearningEnabled(learn)
+        readVoicePreference()
     }
+
+    private fun readVoicePreference() {
+        voiceEnabled = getSharedPreferences("conime_settings", Context.MODE_PRIVATE)
+            .getBoolean(PREF_VOICE_INPUT, false)
+    }
+
+    /** Create the speech controller on first use so a silent keyboard stays light. */
+    private fun ensureVoice(): VoiceInputController =
+        voice ?: VoiceInputController(this, this).also { voice = it }
 
     /** Pick a sensible starting layout for the field that was just focused. */
     private fun applyModeForInputType(inputType: Int) {
@@ -721,6 +756,10 @@ class ConimeImeService : InputMethodService(),
 
     private fun beginVoice() {
         if (voiceBusy) return
+        if (!voiceEnabled) {
+            showVoiceMessage(getString(R.string.voice_disabled))
+            return
+        }
         finalizePendingInput()
         clearVoiceComposing()
         val chinese = when (mode) {
@@ -735,7 +774,7 @@ class ConimeImeService : InputMethodService(),
         voiceLevel = 0f
         voicePartial = ""
         host.setVoiceState(VoiceUiState.Listening(0f, ""))
-        if (!voice.start(tag)) {
+        if (!ensureVoice().start(tag)) {
             voiceBusy = false
             voiceListening = false
         }
@@ -746,12 +785,12 @@ class ConimeImeService : InputMethodService(),
         voiceListening = false
         val held = SystemClock.elapsedRealtime() - voiceStartTime
         if (held < 300L) {
-            voice.cancel()
+            voice?.cancel()
             voiceBusy = false
             showVoiceMessage(getString(R.string.voice_too_short))
             return
         }
-        voice.stop()
+        voice?.stop()
     }
 
     private fun cancelVoiceSession() {
@@ -760,7 +799,7 @@ class ConimeImeService : InputMethodService(),
             if (::host.isInitialized) host.setVoiceState(VoiceUiState.Idle)
             return
         }
-        voice.cancel()
+        voice?.cancel()
         voiceBusy = false
         voiceListening = false
         clearVoiceComposing()
@@ -904,6 +943,7 @@ class ConimeImeService : InputMethodService(),
     }
 
     private companion object {
+        const val PREF_VOICE_INPUT = "voice_input"
         const val VOICE_IDLE_RELEASE_MS = 120_000L
     }
 }

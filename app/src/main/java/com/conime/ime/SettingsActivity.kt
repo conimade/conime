@@ -38,8 +38,11 @@ class SettingsActivity : Activity() {
     private lateinit var enableStatus: TextView
     private lateinit var micStatus: TextView
     private lateinit var micButton: TextView
+    private lateinit var micCard: LinearLayout
     private lateinit var traditionalButton: TextView
     private lateinit var simplifiedButton: TextView
+    private lateinit var testField: EditText
+    private var voiceEnabled = false
 
     private val density get() = resources.displayMetrics.density
 
@@ -123,7 +126,7 @@ class SettingsActivity : Activity() {
         root.addView(switchCard, marginParams(top = 14))
 
         // 3. Microphone permission.
-        val micCard = card(
+        micCard = card(
             title = getString(R.string.settings_mic_title),
             description = getString(R.string.settings_mic_denied)
         )
@@ -230,48 +233,53 @@ class SettingsActivity : Activity() {
             title = getString(R.string.settings_learning_title),
             description = getString(R.string.settings_learning_desc)
         )
-        val learningSwitch = Switch(this).apply {
-            text = getString(R.string.settings_learning_toggle)
-            setTextColor(color(R.color.settings_text))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            isChecked = getSharedPreferences("conime_settings", MODE_PRIVATE)
+        val learningSwitch = styledSwitch(
+            getString(R.string.settings_learning_toggle),
+            getSharedPreferences("conime_settings", MODE_PRIVATE)
                 .getBoolean("zhuyin_learning", true)
-            setPadding(0, dp(10), 0, dp(2))
-            thumbTintList = ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(color(R.color.settings_accent), color(R.color.settings_subtext))
-            )
-            trackTintList = ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(
-                    blend(Color.WHITE, color(R.color.settings_accent), 0.32f),
-                    color(R.color.divider)
-                )
-            )
-            setOnCheckedChangeListener { _, checked ->
-                getSharedPreferences("conime_settings", MODE_PRIVATE).edit()
-                    .putBoolean("zhuyin_learning", checked).apply()
-            }
+        ) { checked ->
+            getSharedPreferences("conime_settings", MODE_PRIVATE).edit()
+                .putBoolean("zhuyin_learning", checked).apply()
         }
         learningCard.addView(learningSwitch)
         root.addView(learningCard, marginParams(top = 14))
 
-        // 7. Voice info.
-        root.addView(
-            card(
-                title = getString(R.string.settings_voice_title),
-                description = getString(R.string.settings_voice_desc)
-            ),
-            marginParams(top = 14)
+        // 7. Voice input: off by default so the ASR model is never loaded.
+        val voiceCard = card(
+            title = getString(R.string.settings_voice_title),
+            description = getString(R.string.settings_voice_desc)
         )
+        val voiceSwitch = styledSwitch(
+            getString(R.string.settings_voice_toggle),
+            getSharedPreferences("conime_settings", MODE_PRIVATE)
+                .getBoolean("voice_input", false)
+        ) { checked ->
+            getSharedPreferences("conime_settings", MODE_PRIVATE).edit()
+                .putBoolean("voice_input", checked).apply()
+            voiceEnabled = checked
+            refreshVoiceUi()
+            if (checked && checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                requestMic()
+            }
+        }
+        voiceCard.addView(voiceSwitch, marginParams(top = 10))
+        voiceCard.addView(TextView(this).apply {
+            text = getString(R.string.settings_voice_toggle_desc)
+            setTextColor(color(R.color.settings_subtext))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setLineSpacing(0f, 1.15f)
+        }, marginParams(top = 6))
+        root.addView(voiceCard, marginParams(top = 14))
 
         // 8. Try the keyboard.
         val testCard = card(
             title = getString(R.string.settings_test_title),
-            description = getString(R.string.hint_zhuyin)
+            description = getString(R.string.settings_test_hint_voice_off)
         )
-        val testField = EditText(this).apply {
-            hint = getString(R.string.settings_test_hint)
+        testField = EditText(this).apply {
+            hint = getString(R.string.settings_test_hint_voice_off)
             setTextColor(color(R.color.settings_text))
             setHintTextColor(color(R.color.settings_subtext))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
@@ -327,15 +335,29 @@ class SettingsActivity : Activity() {
             if (isEnabled) color(R.color.settings_accent) else color(R.color.settings_subtext)
         )
 
+        voiceEnabled = getSharedPreferences("conime_settings", MODE_PRIVATE)
+            .getBoolean("voice_input", false)
+        refreshVoiceUi()
+    }
+
+    private fun refreshVoiceUi() {
         val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        micStatus.text = getString(
-            if (granted) R.string.settings_mic_granted else R.string.settings_mic_denied
-        )
+        micStatus.text = when {
+            !voiceEnabled -> getString(R.string.settings_mic_voice_off)
+            granted -> getString(R.string.settings_mic_granted)
+            else -> getString(R.string.settings_mic_denied)
+        }
         micStatus.setTextColor(
-            if (granted) color(R.color.settings_accent) else color(R.color.settings_subtext)
+            if (voiceEnabled && granted) color(R.color.settings_accent)
+            else color(R.color.settings_subtext)
         )
-        micButton.visibility = if (granted) View.GONE else View.VISIBLE
+        micButton.visibility =
+            if (voiceEnabled && !granted) View.VISIBLE else View.GONE
+        testField.hint = getString(
+            if (voiceEnabled) R.string.settings_test_hint
+            else R.string.settings_test_hint_voice_off
+        )
     }
 
     private fun updateScriptButtons() {
@@ -371,6 +393,30 @@ class SettingsActivity : Activity() {
                 Toast.makeText(this@SettingsActivity, R.string.settings_script_applied, Toast.LENGTH_SHORT).show()
             }
         }
+
+    private fun styledSwitch(
+        label: String,
+        checked: Boolean,
+        onChange: (Boolean) -> Unit
+    ): Switch = Switch(this).apply {
+        text = label
+        setTextColor(color(R.color.settings_text))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        isChecked = checked
+        setPadding(0, dp(10), 0, dp(2))
+        thumbTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(color(R.color.settings_accent), color(R.color.settings_subtext))
+        )
+        trackTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(
+                blend(Color.WHITE, color(R.color.settings_accent), 0.32f),
+                color(R.color.divider)
+            )
+        )
+        setOnCheckedChangeListener { _, value -> onChange(value) }
+    }
 
     private fun card(title: String, description: String): LinearLayout {
         val card = LinearLayout(this).apply {

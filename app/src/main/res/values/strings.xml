@@ -7,11 +7,14 @@
 
     <string name="hint_zhuyin">长按空格键说中文</string>
     <string name="hint_english">Hold space to talk</string>
+    <string name="hint_zhuyin_no_voice">点注音符号输入中文</string>
+    <string name="hint_english_no_voice">Type in English</string>
     <string name="symbol_page_hint">%1$s %2$d/%3$d · 左右滑动翻页</string>
     <string name="symbol_page_hint_single">%1$s %2$d/%3$d · 点上方分类切换</string>
     <string name="emoji_page_label">表情</string>
     <string name="switch_language">切换语言</string>
     <string name="voice_input">语音输入</string>
+    <string name="voice_disabled">语音输入已关闭，可在设置中开启</string>
 
     <string name="voice_listening">正在聆听…</string>
     <string name="voice_hold_hint">松开结束</string>
@@ -56,6 +59,10 @@
     <string name="settings_height_tall">较高</string>
     <string name="settings_voice_title">语音识别</string>
     <string name="settings_voice_desc">语音识别完全在本机离线运行，不会上传录音。中文键盘只识别中文，英文键盘只识别英文，其他语言会自动忽略。按住空格键说话时实时上屏，停顿或松手后由本地大模型重新识别并自动添加标点。键盘收起后会自动释放模型内存。</string>
+    <string name="settings_voice_toggle">启用语音输入</string>
+    <string name="settings_voice_toggle_desc">默认关闭。关闭时不加载本地语音模型，只保留注音与英文键盘，最省内存和电量；开启后才在键盘出现时后台加载模型。</string>
+    <string name="settings_mic_voice_off">语音输入已关闭，无需麦克风权限</string>
+    <string name="settings_test_hint_voice_off">点这里试用注音输入</string>
     <string name="settings_test_title">试用键盘</string>
     <string name="settings_test_hint">点这里，然后长按空格键说话</string>
     <string name="settings_version">版本 %1$s</string>
