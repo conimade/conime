@@ -4,10 +4,12 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -56,6 +58,7 @@ class KeyboardHost(
 
     private val panel: LinearLayout
     private lateinit var panelList: LinearLayout
+    private lateinit var panelScroll: ScrollView
     private lateinit var panelCount: TextView
     private lateinit var panelPrev: TextView
     private lateinit var panelNext: TextView
@@ -259,6 +262,11 @@ class KeyboardHost(
      * The keyboard height must not depend on whether the candidate panel is
      * visible. A MATCH_PARENT overlay would otherwise stretch the input view to
      * the whole screen, and the editor would hide the soft keyboard.
+     *
+     * The expanded candidate panel is the exception: it grows the input view
+     * upward until the panel covers most of the screen, so a whole page of
+     * candidates is visible without scrolling. Collapsing it returns the view to
+     * the normal keyboard height.
      */
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
@@ -266,13 +274,39 @@ class KeyboardHost(
             MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
         )
-        val height = column.measuredHeight
+        val collapsed = column.measuredHeight
         val top = (panel.layoutParams as LayoutParams).topMargin
+        val height = if (panelOpen) {
+            expandedHeight(collapsed, top, heightMeasureSpec)
+        } else {
+            collapsed
+        }
         panel.measure(
             MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec((height - top).coerceAtLeast(0), MeasureSpec.EXACTLY)
         )
         setMeasuredDimension(width, height)
+    }
+
+    /** Height of the input view that makes the open panel fill most of the screen. */
+    private fun expandedHeight(collapsed: Int, top: Int, heightMeasureSpec: Int): Int {
+        val target = (displayHeightPx() * PANEL_SCREEN_FRACTION).roundToInt() + top
+        // Respect the space the window manager grants the input view.
+        val limit = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.AT_MOST) {
+            MeasureSpec.getSize(heightMeasureSpec)
+        } else {
+            target
+        }
+        return target.coerceAtMost(limit).coerceAtLeast(collapsed)
+    }
+
+    private fun displayHeightPx(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val manager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            return manager.currentWindowMetrics.bounds.height()
+        }
+        @Suppress("DEPRECATION")
+        return resources.displayMetrics.heightPixels
     }
 
     private fun renderCandidates() {
@@ -403,6 +437,7 @@ class KeyboardHost(
             isVerticalScrollBarEnabled = true
             overScrollMode = OVER_SCROLL_IF_CONTENT_SCROLLS
         }
+        panelScroll = scroll
         scroll.addView(panelList, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ))
@@ -496,6 +531,9 @@ class KeyboardHost(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ))
         }
+        // A new page starts at its first row, even if the previous page was
+        // scrolled down (the grid can overflow on short screens).
+        panelScroll.post { panelScroll.scrollTo(0, 0) }
     }
 
     private fun togglePanel(open: Boolean) {
@@ -511,6 +549,8 @@ class KeyboardHost(
         } else {
             panel.visibility = GONE
         }
+        // Growing or shrinking the panel also grows or shrinks the input view.
+        requestLayout()
     }
 
     private fun panelBackground(): GradientDrawable {
@@ -536,6 +576,7 @@ class KeyboardHost(
         const val HEIGHT_MAX = 1.4f
         private const val STRIP_LIMIT = 10
         private const val PANEL_PAGE_SIZE = 48
+        private const val PANEL_SCREEN_FRACTION = 0.8f
         private const val ROW_GAP_DP = 5f
         private const val KEY_PADDING_DP = 4f
     }

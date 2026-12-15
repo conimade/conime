@@ -68,19 +68,27 @@ class ZhuyinEngine(
         val symbols = buffer.trimEnd { it.toString() in KeyLayouts.TONES }
         val learnedChars = if (learningEnabled) learned[symbols] else null
 
+        // Two tiers: syllables that are exactly what was typed (only tone marks
+        // may follow, e.g. ㄐㄧ / ㄐㄧˇ / ㄐㄧˋ) come first, longer syllables that
+        // merely start with the buffer (ㄐㄧㄚ, ㄐㄧㄝ…) are only used when the
+        // typed symbols are not a syllable yet. Otherwise typing ㄐㄧ would flood
+        // the bar with 就 (ㄐㄧㄡ) / 家 (ㄐㄧㄚ) instead of jī/jí/jǐ/jì.
         val scores = LinkedHashMap<Char, Int>()
+        val extended = LinkedHashMap<Char, Int>()
         for ((key, chars) in syllables) {
             if (!key.startsWith(buffer)) continue
-            chars.forEachIndexed { index, ch ->
+            val target = if (onlyTonesAfter(key, buffer)) scores else extended
+            chars.forEach { ch ->
                 val learnedIndex = learnedChars?.indexOf(ch.toString()) ?: -1
                 val score = when {
                     learnedIndex >= 0 -> -1000 + learnedIndex
                     else -> charOrder[ch] ?: 100_000
                 }
-                val previous = scores[ch]
-                if (previous == null || score < previous) scores[ch] = score
+                val previous = target[ch]
+                if (previous == null || score < previous) target[ch] = score
             }
         }
+        if (scores.isEmpty()) scores.putAll(extended)
 
         val result = scores.entries
             .sortedBy { it.value }
@@ -94,6 +102,15 @@ class ZhuyinEngine(
     fun isPrefix(buffer: String): Boolean {
         ensureLoaded()
         return buffer.isNotEmpty() && prefixes.contains(buffer)
+    }
+
+    /** True when [key] equals [buffer] or only adds tone marks to it. */
+    private fun onlyTonesAfter(key: String, buffer: String): Boolean {
+        if (key.length == buffer.length) return true
+        for (index in buffer.length until key.length) {
+            if (key[index].toString() !in KeyLayouts.TONES) return false
+        }
+        return true
     }
 
     fun learn(buffer: String, chosen: String) {

@@ -36,7 +36,9 @@
 </p>
 
 - 候选栏优先放入前 10 个高频候选，超出部分可横向滑动；右侧向下箭头展开「全部候选」面板。
+- 输入已是一个完整音节时，候选只来自该音节（如 ㄐㄧ 只列 jī/jí/jǐ/jì，不会混入 ㄐㄧㄚ、ㄐㄧㄡ、ㄐㄧㄝ）；只有还没组成完整音节时才用更长音节补全。
 - 面板按 48 个一页，按候选长度自适应 4 / 6 列，面板内可上下滚动。
+- 展开面板时键盘容器自动加高到屏幕的约 80%，收起后恢复原来的键盘高度，一屏能看到更多候选。
 - 标题显示「共 N 个 · x/y」，`‹ ›` 翻页；单音节几百个同音字都能翻到，不再截断。
 - 选过的候选会被记住，下次输入同一读音时自动排到前面；可在设置页关闭「常用字自动提前」。
 
@@ -147,17 +149,18 @@ APK 约 225 MB，仅包含 `arm64-v8a`：其中 sherpa-onnx 原生库约 26 MB�
 | 文件 | 内容 |
 | --- | --- |
 | `app/src/main/assets/zhuyin.txt` | 注音字典：1,664 个音节、44,390 个汉字（简繁共用，单音节不截断） |
-| `app/src/main/assets/zhuyin_order.txt` | 全局字频顺序，用于合并多声调候选 |
+| `app/src/main/assets/zhuyin_order.txt` | 全局字频顺序（现代汉语字频优先），用于合并多声调候选 |
 | `app/src/main/assets/english_words.txt` | 9,000 个常用英文词，按词频排序 |
 
 字典由 `tools/build_zhuyin_dict.py` 生成，来源：
 
 - [CC-CEDICT](https://www.mdbg.net/chinese/dictionary?page=cc-cedict)：提供词条中每个字的读音，CC BY-SA 4.0
 - [pinyin-data](https://github.com/mozillazg/pinyin-data)：补全所有单字读音（含罕用字），MIT
-- [rime-essay](https://github.com/rime/rime-essay)：用于字符频次统计，遵循上游 LICENSE（LGPL-3.0）
+- [现代汉语汉字频率表](https://github.com/argb/hanzi-data)：常用字排序的主要依据，MIT
+- [rime-essay](https://github.com/rime/rime-essay)：字频表未覆盖的字用它的字符频次，遵循上游 LICENSE（LGPL-3.0）
 
 ```powershell
-python tools\build_zhuyin_dict.py cedict_1_0_ts_utf-8_mdbg.txt.gz essay.txt pinyin.txt
+python tools\build_zhuyin_dict.py cedict_1_0_ts_utf-8_mdbg.txt.gz essay.txt pinyin.txt 现代汉语汉字频率表.csv
 ```
 
 英文词表由 `tools/build_english_words.py` 生成，来源：

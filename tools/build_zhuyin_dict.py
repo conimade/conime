@@ -5,6 +5,7 @@ Inputs (download once, see README):
   - CC-CEDICT    : https://www.mdbg.net/chinese/export/cedict/cedict_1_0_ts_utf-8_mdbg.txt.gz
   - pinyin-data  : https://github.com/mozillazg/pinyin-data (pinyin.txt, one line per code point)
   - Rime essay   : https://github.com/rime/rime-essay (essay.txt, character frequency)
+  - Modern char frequency (optional): 现代汉语汉字频率表.csv, see README
 
 Outputs:
   app/src/main/assets/zhuyin.txt       syllable+tone -> characters
@@ -13,12 +14,12 @@ Outputs:
 File format:  <bopomofo+tone>\t<char><char><char>...
 Tone 1 is unmarked, 2/3/4 use ˊ ˇ ˋ, neutral uses ˙ (appended).
 
-Coverage: CC-CEDICT supplies readings for characters used in words and pinyin-data
-supplies every code point with a Mandarin reading (including rare characters that
-never appear in a dictionary word).  Nothing is truncated per syllable, and the
-candidate order is frequency first, then simplified before traditional, so every
-character that has a Mandarin reading can be typed in either script.
+Ranking: when the modern frequency table is provided, characters it covers are
+ordered by that modern count; characters it does not cover fall back to the
+Rime essay corpus. Simplified and traditional twins share the same evidence so
+either script ranks the same. Nothing is truncated per syllable.
 """
+import csv
 import gzip
 import io
 import os
@@ -176,6 +177,25 @@ def load_essay(path):
     return weights
 
 
+def load_char_freq(path):
+    """Load 现代汉语汉字频率表 (char,count) rows: modern corpus frequency.
+
+    The file is a CSV with a 汉字 column and an 出现次数 column; other columns are
+    ignored so exports that add pinyin/HSK notes still work.
+    """
+    counts = {}
+    with io.open(path, encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            ch = row.get("汉字", "")
+            if len(ch) != 1 or not is_cjk(ch):
+                continue
+            try:
+                counts[ch] = int(row.get("出现次数", ""))
+            except ValueError:
+                pass
+    return counts
+
+
 def load_cedict(path):
     """Yield (traditional, simplified, [(syllable, tone)...]) for one entry."""
     if path.endswith(".gz"):
@@ -233,14 +253,21 @@ def load_pinyin_data(path):
 
 def main():
     if len(sys.argv) < 4:
-        print("usage: build_zhuyin_dict.py <cedict.txt|.gz> <essay.txt> <pinyin.txt> [out_dir]")
+        print("usage: build_zhuyin_dict.py <cedict.txt|.gz> <essay.txt> <pinyin.txt> "
+              "[charfreq.csv] [out_dir]")
         return 1
     cedict_path, essay_path, pinyin_path = sys.argv[1], sys.argv[2], sys.argv[3]
-    out_dir = (sys.argv[4] if len(sys.argv) > 4
-               else os.path.join(os.path.dirname(__file__), "..", "app", "src", "main", "assets"))
+    charfreq_path = None
+    out_dir = os.path.join(os.path.dirname(__file__), "..", "app", "src", "main", "assets")
+    for extra in sys.argv[4:]:
+        if extra.lower().endswith(".csv"):
+            charfreq_path = extra
+        else:
+            out_dir = extra
     os.makedirs(out_dir, exist_ok=True)
 
     weights = load_essay(essay_path)
+    modern = load_char_freq(charfreq_path) if charfreq_path else {}
 
     # Share frequency between a character and its simplified/traditional twin so
     # both forms rank together.
@@ -257,6 +284,16 @@ def main():
     for s, t in trad_of.items():
         if s in weights:
             weights[t] = max(weights.get(t, 0), weights[s])
+
+    # The modern corpus only lists the forms actually used today, so its counts
+    # are copied to the missing twin instead of taking the maximum: 鸡 has an
+    # explicit 0 in the traditional corpus and must inherit 雞's evidence.
+    for t, s in simp_of.items():
+        if t in modern and s not in modern:
+            modern[s] = modern[t]
+    for s, t in trad_of.items():
+        if s in modern and t not in modern:
+            modern[t] = modern[s]
 
     # syllable+tone -> {char: weight}
     bins = defaultdict(lambda: defaultdict(int))
@@ -305,7 +342,11 @@ def main():
         return 2
 
     def sort_key(ch, weight):
-        return (-weight, script_rank(ch), ord(ch))
+        # Characters covered by the modern corpus come first, ordered by their
+        # modern frequency; everything else keeps the essay-corpus ranking.
+        if ch in modern:
+            return (0, -modern[ch], script_rank(ch), ord(ch))
+        return (1, -weight, script_rank(ch), ord(ch))
 
     # Global ordering used to merge candidates coming from several tone bins.
     order = sorted(chars, key=lambda c: sort_key(c, weights.get(c, 0)))
