@@ -7,8 +7,6 @@ import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
-import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -53,19 +51,21 @@ class KeyboardHost(
     private val candidateScroll: HorizontalScrollView
     private val candidateRow: LinearLayout
     private val expandButton: ImageView
-    private val micButton: ImageView
     private val voicePanel: VoicePanel
     private val divider: View
 
     private val panel: LinearLayout
     private lateinit var panelList: LinearLayout
     private lateinit var panelCount: TextView
+    private lateinit var panelPrev: TextView
+    private lateinit var panelNext: TextView
 
     private var palette = KeyboardPalette(context.resources)
     private var candidates: List<String> = emptyList()
     private var hintText: String = ""
     private var modeLabel: String = "注音"
     private var panelOpen = false
+    private var panelPage = 0
     var voiceState: VoiceUiState = VoiceUiState.Idle
         private set
 
@@ -127,31 +127,6 @@ class KeyboardHost(
         }
         bar.addView(expandButton, LinearLayout.LayoutParams(dp(34), dp(44)))
 
-        micButton = ImageView(context).apply {
-            setImageResource(R.drawable.ic_mic)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(dp(9), dp(9), dp(9), dp(9))
-            isClickable = true
-            contentDescription = context.getString(R.string.voice_input)
-            setOnTouchListener { v, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.isPressed = true
-                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        listener.onVoiceHoldStart()
-                        true
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v.isPressed = false
-                        listener.onVoiceHoldEnd()
-                        true
-                    }
-                    else -> true
-                }
-            }
-        }
-        bar.addView(micButton, LinearLayout.LayoutParams(dp(40), dp(44)))
-
         toolbar.addView(bar, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
@@ -208,6 +183,9 @@ class KeyboardHost(
     fun flashPageIndicator() = keyboard.flashPageIndicator()
 
     fun setCandidates(items: List<String>) {
+        if (items != candidates) {
+            panelPage = 0
+        }
         candidates = items
         if (panelOpen && items.isEmpty()) togglePanel(false)
         renderCandidates()
@@ -242,7 +220,6 @@ class KeyboardHost(
         divider.setBackgroundColor(palette.divider)
         modeChip.setTextColor(palette.accent)
         modeChip.background = rounded(palette.accentSoft, 14f)
-        micButton.setColorFilter(palette.hint)
         expandButton.setColorFilter(palette.hint)
         keyboard.palette = palette
         panel.background = panelBackground()
@@ -316,26 +293,53 @@ class KeyboardHost(
                     LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
                 ))
             }
-        } else {
+            return
+        }
+
+        if (candidates.size <= STRIP_LIMIT) {
             candidates.forEachIndexed { index, text ->
-                val item = TextView(context).apply {
-                    this.text = text
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                    setTextColor(if (index == 0) palette.candidateFirst else palette.candidateText)
-                    maxLines = 1
-                    gravity = Gravity.CENTER
-                    setPadding(dp(13), 0, dp(13), 0)
-                    isClickable = true
-                    isFocusable = true
-                    setOnClickListener { listener.onCandidate(index) }
-                }
-                candidateRow.addView(item, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
-                ))
+                candidateRow.addView(candidateChip(text, index),
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
+                    ))
+            }
+        } else {
+            // The strip only previews the best candidates; the expand button
+            // opens the paged panel with every homophone.
+            for (index in 0 until STRIP_LIMIT) {
+                candidateRow.addView(candidateChip(candidates[index], index),
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
+                    ))
             }
         }
         candidateScroll.post { candidateScroll.scrollTo(0, 0) }
     }
+
+    private fun candidateChip(text: String, index: Int): TextView =
+        TextView(context).apply {
+            this.text = text
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextColor(if (index == 0) palette.candidateFirst else palette.candidateText)
+            maxLines = 1
+            setPadding(dp(13), 0, dp(13), 0)
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { listener.onCandidate(index) }
+        }
+
+    private fun arrowButton(symbol: String, enabled: Boolean, action: () -> Unit): TextView =
+        TextView(context).apply {
+            text = symbol
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setTextColor(palette.accent)
+            alpha = if (enabled) 1f else 0.3f
+            gravity = Gravity.CENTER
+            isClickable = enabled
+            isFocusable = enabled
+            setOnClickListener { if (enabled) action() }
+        }
 
     private fun buildPanel(): LinearLayout {
         val root = LinearLayout(context).apply {
@@ -377,6 +381,12 @@ class KeyboardHost(
         header.addView(panelCount, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { marginStart = dp(8) })
+        panelPrev = arrowButton("‹", enabled = false) {}
+        panelNext = arrowButton("›", enabled = false) {}
+        header.addView(panelPrev, LinearLayout.LayoutParams(dp(26), dp(30)).apply {
+            marginStart = dp(4)
+        })
+        header.addView(panelNext, LinearLayout.LayoutParams(dp(26), dp(30)))
         header.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
         header.addView(close, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -404,22 +414,55 @@ class KeyboardHost(
 
     private fun renderPanel() {
         panelList.removeAllViews()
-        panelCount.text = context.getString(R.string.candidate_panel_count, candidates.size)
-        if (candidates.isEmpty()) return
+        if (candidates.isEmpty()) {
+            panelCount.text = context.getString(R.string.candidate_panel_count, 0)
+            panelPrev.visibility = GONE
+            panelNext.visibility = GONE
+            return
+        }
+        val pages = (candidates.size + PANEL_PAGE_SIZE - 1) / PANEL_PAGE_SIZE
+        panelPage = panelPage.coerceIn(0, pages - 1)
+        panelCount.text = if (pages > 1) {
+            context.getString(
+                R.string.candidate_panel_page, candidates.size, panelPage + 1, pages
+            )
+        } else {
+            context.getString(R.string.candidate_panel_count, candidates.size)
+        }
+        panelPrev.visibility = if (pages > 1) VISIBLE else GONE
+        panelNext.visibility = if (pages > 1) VISIBLE else GONE
+        panelPrev.alpha = if (panelPage > 0) 1f else 0.3f
+        panelNext.alpha = if (panelPage < pages - 1) 1f else 0.3f
+        panelPrev.setOnClickListener {
+            if (panelPage > 0) {
+                panelPage--
+                renderPanel()
+            }
+        }
+        panelNext.setOnClickListener {
+            if (panelPage < pages - 1) {
+                panelPage++
+                renderPanel()
+            }
+        }
 
-        val columns = if (candidates.all { it.length <= 2 }) 6 else 4
+        val start = panelPage * PANEL_PAGE_SIZE
+        val end = (start + PANEL_PAGE_SIZE).coerceAtMost(candidates.size)
+        val page = candidates.subList(start, end)
+        val columns = if (page.all { it.length <= 2 }) 6 else 4
         var index = 0
-        while (index < candidates.size) {
+        while (index < page.size) {
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
             for (column in 0 until columns) {
-                if (index >= candidates.size) {
+                if (index >= page.size) {
                     row.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
                     continue
                 }
-                val candidateIndex = index
-                val text = candidates[candidateIndex]
+                val localIndex = index
+                val candidateIndex = start + localIndex
+                val text = page[localIndex]
                 val chip = TextView(context).apply {
                     this.text = text
                     gravity = Gravity.CENTER
@@ -459,6 +502,7 @@ class KeyboardHost(
         if (panelOpen == open) return
         panelOpen = open
         if (open) {
+            panelPage = 0
             renderPanel()
             panel.visibility = VISIBLE
             panel.alpha = 0f
@@ -490,6 +534,8 @@ class KeyboardHost(
         const val PREF_HEIGHT = "keyboard_height"
         const val HEIGHT_MIN = 0.7f
         const val HEIGHT_MAX = 1.4f
+        private const val STRIP_LIMIT = 10
+        private const val PANEL_PAGE_SIZE = 48
         private const val ROW_GAP_DP = 5f
         private const val KEY_PADDING_DP = 4f
     }

@@ -47,8 +47,9 @@ class ConimeImeService : InputMethodService(),
         }
     }
 
-    private val tcEngine by lazy { ZhuyinEngine(this, "zhuyin_tc.txt") }
-    private val scEngine by lazy { ZhuyinEngine(this, "zhuyin_sc.txt") }
+    // One dictionary covers simplified and traditional characters; the script
+    // preference only affects voice transcription output.
+    private val zhuyinEngine by lazy { ZhuyinEngine(this, "zhuyin.txt") }
     private val english by lazy { EnglishEngine(this) }
 
     private var mode = Mode.ZHUYIN
@@ -78,9 +79,6 @@ class ConimeImeService : InputMethodService(),
     private val releaseVoiceEngines = Runnable {
         if (!voiceBusy && !voiceListening) voice.releaseEngines()
     }
-
-    private val zhuyinEngine: ZhuyinEngine
-        get() = if (scriptTraditional) tcEngine else scEngine
 
     private val ic: InputConnection?
         get() = currentInputConnection

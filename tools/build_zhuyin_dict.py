@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
-"""Build the Zhuyin candidate dictionaries bundled with Conime.
+"""Build the Zhuyin candidate dictionary bundled with Conime.
 
 Inputs (download once, see README):
   - CC-CEDICT    : https://www.mdbg.net/chinese/export/cedict/cedict_1_0_ts_utf-8_mdbg.txt.gz
-  - Unihan       : https://www.unicode.org/Public/UCD/latest/ucd/Unihan.zip
+  - pinyin-data  : https://github.com/mozillazg/pinyin-data (pinyin.txt, one line per code point)
   - Rime essay   : https://github.com/rime/rime-essay (essay.txt, character frequency)
 
 Outputs:
-  app/src/main/assets/zhuyin_tc.txt   traditional characters
-  app/src/main/assets/zhuyin_sc.txt   simplified characters
-  app/src/main/assets/zhuyin_order.txt global character order (by corpus frequency)
+  app/src/main/assets/zhuyin.txt       syllable+tone -> characters
+  app/src/main/assets/zhuyin_order.txt global character order
 
-File format for the dictionaries:  <bopomofo+tone>\t<char><char><char>...
+File format:  <bopomofo+tone>\t<char><char><char>...
 Tone 1 is unmarked, 2/3/4 use ˊ ˇ ˋ, neutral uses ˙ (appended).
 
-Coverage: CC-CEDICT supplies readings for words (every character in a word is
-paired with its syllable) and Unihan's kMandarin / kHanyuPinyin / kXHC1983
-supplies readings for characters that never appear in CC-CEDICT.  Every
-character with a Mandarin reading is kept, not just the first 48 per syllable.
+Coverage: CC-CEDICT supplies readings for characters used in words and pinyin-data
+supplies every code point with a Mandarin reading (including rare characters that
+never appear in a dictionary word).  Nothing is truncated per syllable, and the
+candidate order is frequency first, then simplified before traditional, so every
+character that has a Mandarin reading can be typed in either script.
 """
 import gzip
 import io
@@ -51,11 +51,9 @@ FINALS = {
 }
 
 ZERO_INITIAL = {
-    # y-
     "yi": "i", "ya": "ia", "ye": "ie", "yao": "iao", "you": "iou",
     "yan": "ian", "yin": "in", "yang": "iang", "ying": "ing", "yong": "iong",
     "yu": "ü", "yue": "üe", "yuan": "üan", "yun": "ün", "yo": "io",
-    # w-
     "wu": "u", "wa": "ua", "wo": "uo", "wai": "uai", "wei": "uei",
     "wan": "uan", "wen": "uen", "wang": "uang", "weng": "ueng",
 }
@@ -66,33 +64,57 @@ APICAL_INITIALS = {"zh", "ch", "sh", "r", "z", "c", "s"}
 def is_cjk(ch):
     cp = ord(ch)
     return (
-        0x3400 <= cp <= 0x4DBF
+        0x3007 == cp
+        or 0x3400 <= cp <= 0x4DBF
         or 0x4E00 <= cp <= 0x9FFF
         or 0xF900 <= cp <= 0xFAFF
         or 0x20000 <= cp <= 0x323AF
     )
 
 
+def encodable(ch, codec):
+    try:
+        ch.encode(codec)
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def script_rank(ch):
+    """0 = simplified (GBK), 1 = traditional only (Big5), 2 = neither.
+
+    Simplified characters are listed before traditional ones at equal frequency,
+    which is what the candidate bar shows first.
+    """
+    if encodable(ch, "gbk"):
+        return 0
+    if encodable(ch, "big5"):
+        return 1
+    return 2
+
+
 def parse_token(token):
-    """Return (plain_pinyin, tone) for a CC-CEDICT or Unihan reading."""
+    """Return (plain_pinyin, tone) for a CC-CEDICT or pinyin-data reading."""
     if not token:
         return None
     token = token.strip().lower()
-    # Numeric tone suffix (CC-CEDICT): ji4, lu:4, nv3, ma5.
     m = re.match(r"^([a-zü:ê]+)([1-5])$", token)
     if m:
         plain = m.group(1).replace("u:", "ü").replace("v", "ü")
         return plain, m.group(2)
-    # Diacritics (Unihan): jì, lǜ, ê̄, ń.
     decomposed = unicodedata.normalize("NFD", token)
     tone = "5"
     base = []
     for ch in decomposed:
         if ch in TONE_COMBINING:
             tone = TONE_COMBINING[ch]
-        elif ch == "\u0308":  # combining diaeresis keeps ü.
-            base.append("ü")
-        elif ch == "\u0302":  # circumflex on ê.
+        elif ch == "\u0308":
+            # ü decomposes into u + diaeresis: fold it back instead of appending.
+            if base and base[-1] in ("u", "U"):
+                base[-1] = "ü"
+            else:
+                base.append("ü")
+        elif ch == "\u0302":
             base.append("ê")
         elif unicodedata.combining(ch):
             continue
@@ -110,10 +132,8 @@ def convert(syllable, tone):
     if tone not in TONE_MARK:
         return None
 
-    # Zero-initial syllables written with y/w.
     if p in ZERO_INITIAL:
-        final = ZERO_INITIAL[p]
-        symbols = FINALS.get(final)
+        symbols = FINALS.get(ZERO_INITIAL[p])
         return symbols + TONE_MARK[tone] if symbols else None
     if p.startswith("y") or p.startswith("w"):
         return None
@@ -128,9 +148,8 @@ def convert(syllable, tone):
 
     if initial in APICAL_INITIALS and rest == "i":
         return INITIAL_ZHUYIN[initial] + TONE_MARK[tone]
-    if initial in {"j", "q", "x"}:
-        if rest.startswith("u"):
-            rest = "ü" + rest[1:]
+    if initial in {"j", "q", "x"} and rest.startswith("u"):
+        rest = "ü" + rest[1:]
 
     final = FINALS.get(rest)
     if final is None:
@@ -187,34 +206,24 @@ def load_cedict(path):
             yield trad, simp, readings
 
 
-def load_unihan(path):
-    """Yield (character, [(syllable, tone)...]) from Unihan_Readings.txt."""
-    fields = {"kMandarin", "kHanyuPinyin", "kXHC1983"}
+def load_pinyin_data(path):
+    """Yield (character, [(syllable, tone)...]) from mozillazg/pinyin-data."""
+    pattern = re.compile(r"^U\+([0-9A-Fa-f]+):\s*([^#]*)")
     with io.open(path, encoding="utf-8") as f:
         for line in f:
-            if line.startswith("#") or "\t" not in line:
+            if line.startswith("#"):
                 continue
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) != 3:
-                continue
-            code, field, value = parts
-            if field not in fields:
+            m = pattern.match(line)
+            if not m:
                 continue
             try:
-                ch = chr(int(code[2:], 16))
+                ch = chr(int(m.group(1), 16))
             except ValueError:
                 continue
             if not is_cjk(ch):
                 continue
             readings = []
-            if field == "kMandarin":
-                raw = value.split()
-            else:
-                raw = []
-                for item in value.split(","):
-                    if ":" in item:
-                        raw.append(item.rsplit(":", 1)[1])
-            for item in raw:
+            for item in m.group(2).split(","):
                 parsed = parse_token(item)
                 if parsed:
                     readings.append(parsed)
@@ -223,28 +232,18 @@ def load_unihan(path):
 
 
 def main():
-    if len(sys.argv) < 3:
-        print("usage: build_zhuyin_dict.py <cedict.txt|.gz> <essay.txt> "
-              "[out_dir] [--unihan Unihan_Readings.txt]")
+    if len(sys.argv) < 4:
+        print("usage: build_zhuyin_dict.py <cedict.txt|.gz> <essay.txt> <pinyin.txt> [out_dir]")
         return 1
-    cedict_path, essay_path = sys.argv[1], sys.argv[2]
-    args = sys.argv[3:]
-    out_dir = os.path.join(os.path.dirname(__file__), "..", "app", "src", "main", "assets")
-    unihan_path = None
-    i = 0
-    while i < len(args):
-        if args[i] == "--unihan":
-            unihan_path = args[i + 1]
-            i += 2
-        else:
-            out_dir = args[i]
-            i += 1
+    cedict_path, essay_path, pinyin_path = sys.argv[1], sys.argv[2], sys.argv[3]
+    out_dir = (sys.argv[4] if len(sys.argv) > 4
+               else os.path.join(os.path.dirname(__file__), "..", "app", "src", "main", "assets"))
     os.makedirs(out_dir, exist_ok=True)
 
-    weights_tc = load_essay(essay_path)
-    weights_sc = dict(weights_tc)
+    weights = load_essay(essay_path)
 
-    # Traditional <-> simplified character pairs, also used to share frequency.
+    # Share frequency between a character and its simplified/traditional twin so
+    # both forms rank together.
     simp_of = {}
     trad_of = {}
     for trad, simp, _ in load_cedict(cedict_path):
@@ -253,104 +252,85 @@ def main():
                 simp_of.setdefault(t, s)
                 trad_of.setdefault(s, t)
     for t, s in simp_of.items():
-        if t in weights_tc:
-            weights_sc[s] = max(weights_sc.get(s, 0), weights_tc[t])
-    for simp, trad in trad_of.items():
-        if simp in weights_sc:
-            weights_tc[trad] = max(weights_tc.get(trad, 0), weights_sc[simp])
+        if t in weights:
+            weights[s] = max(weights.get(s, 0), weights[t])
+    for s, t in trad_of.items():
+        if s in weights:
+            weights[t] = max(weights.get(t, 0), weights[s])
 
-    # Dictionaries: syllable -> {char: weight}
-    tc = defaultdict(lambda: defaultdict(int))
-    sc = defaultdict(lambda: defaultdict(int))
+    # syllable+tone -> {char: weight}
+    bins = defaultdict(lambda: defaultdict(int))
+    chars = set()
     failures = defaultdict(int)
     samples = []
     entries = 0
     conversion_failures = 0
 
+    def add(ch, syllable, tone):
+        key = convert(syllable, tone)
+        if key is None:
+            failures[syllable] += 1
+            return False
+        if is_cjk(ch):
+            bins[key][ch] = max(bins[key][ch], weights.get(ch, 0))
+            chars.add(ch)
+        return True
+
     for trad, simp, readings in load_cedict(cedict_path):
         entries += 1
         for index, (syllable, tone) in enumerate(readings):
-            key = convert(syllable, tone)
-            if key is None:
+            if not add(trad[index], syllable, tone) and len(samples) < 20:
+                samples.append((syllable, tone))
+            if not add(simp[index], syllable, tone) and len(samples) < 20:
+                samples.append((syllable, tone))
+
+    pinyin_chars = 0
+    pinyin_readings = 0
+    for ch, readings in load_pinyin_data(pinyin_path):
+        pinyin_chars += 1
+        for syllable, tone in readings:
+            if convert(syllable, tone) is None:
                 failures[syllable] += 1
                 conversion_failures += 1
-                if len(samples) < 20:
-                    samples.append((syllable, tone))
                 continue
-            t = trad[index]
-            s = simp[index]
-            if is_cjk(t):
-                tc[key][t] = max(tc[key][t], weights_tc.get(t, 0))
-            if is_cjk(s):
-                sc[key][s] = max(sc[key][s], weights_sc.get(s, 0))
+            pinyin_readings += 1
+            if is_cjk(ch):
+                bins[convert(syllable, tone)][ch] = max(
+                    bins[convert(syllable, tone)].get(ch, 0), weights.get(ch, 0)
+                )
+                chars.add(ch)
 
-    unihan_chars = 0
-    unihan_readings = 0
-    if unihan_path:
-        for ch, readings in load_unihan(unihan_path):
-            unihan_chars += 1
-            unihan_readings += len(readings)
-            # Traditional-only chars stay out of the simplified list and vice versa.
-            only_tc = ch in simp_of and ch not in trad_of
-            only_sc = ch in trad_of and ch not in simp_of
-            for syllable, tone in readings:
-                key = convert(syllable, tone)
-                if key is None:
-                    failures[syllable] += 1
-                    conversion_failures += 1
-                    if len(samples) < 20:
-                        samples.append((syllable, tone))
-                    continue
-                if not only_sc:
-                    tc[key][ch] = max(tc[key][ch], weights_tc.get(ch, 0))
-                if not only_tc:
-                    sc[key][ch] = max(sc[key][ch], weights_sc.get(ch, 0))
-
-    if not tc:
+    if not bins:
         print("No entries produced; aborting.")
         return 2
 
-    # Global character order by corpus frequency (used to merge candidates that
-    # come from different tone/syllable bins).
-    global_weights = {}
-    for mapping in (tc, sc):
-        for chars in mapping.values():
-            for ch, w in chars.items():
-                global_weights[ch] = max(global_weights.get(ch, 0), w)
+    def sort_key(ch, weight):
+        return (-weight, script_rank(ch), ord(ch))
 
-    order = sorted(global_weights, key=lambda c: (-global_weights[c], ord(c)))
+    # Global ordering used to merge candidates coming from several tone bins.
+    order = sorted(chars, key=lambda c: sort_key(c, weights.get(c, 0)))
     with io.open(os.path.join(out_dir, "zhuyin_order.txt"), "w",
                  encoding="utf-8", newline="\n") as f:
         f.write("".join(order) + "\n")
 
-    def write(mapping, weights, name):
-        lines = ["# generated by tools/build_zhuyin_dict.py — do not edit"]
-        kept = 0
-        max_bin = 0
-        bins_over_60 = 0
-        for key in sorted(mapping):
-            items = sorted(mapping[key].items(),
-                           key=lambda kv: (-weights.get(kv[0], 0), ord(kv[0])))
-            chars = "".join(ch for ch, _ in items)
-            lines.append(key + "\t" + chars)
-            kept += len(chars)
-            max_bin = max(max_bin, len(chars))
-            if len(chars) > 60:
-                bins_over_60 += 1
-        with io.open(os.path.join(out_dir, name), "w",
-                     encoding="utf-8", newline="\n") as f:
-            f.write("\n".join(lines) + "\n")
-        unique = len({ch for chars in mapping.values() for ch in chars})
-        print("%s: %d syllables, %d chars, %d unique, max bin %d, bins >60: %d"
-              % (name, len(mapping), kept, unique, max_bin, bins_over_60))
+    lines = ["# generated by tools/build_zhuyin_dict.py — do not edit"]
+    total = 0
+    for key in sorted(bins):
+        items = sorted(bins[key].items(), key=lambda kv: sort_key(kv[0], kv[1]))
+        text = "".join(ch for ch, _ in items)
+        lines.append(key + "\t" + text)
+        total += len(text)
+    with io.open(os.path.join(out_dir, "zhuyin.txt"), "w",
+                 encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
 
-    write(tc, weights_tc, "zhuyin_tc.txt")
-    write(sc, weights_sc, "zhuyin_sc.txt")
-    print("CC-CEDICT entries: %d, conversion failures: %d"
-          % (entries, conversion_failures))
-    print("Unihan chars: %d, readings: %d" % (unihan_chars, unihan_readings))
+    print("syllables: %d, entries: %d, unique chars: %d" % (len(bins), total, len(chars)))
+    print("CC-CEDICT entries: %d, pinyin-data chars: %d, readings: %d"
+          % (entries, pinyin_chars, pinyin_readings))
+    print("conversion failures: %d" % (conversion_failures))
     print("failure samples:", samples)
-    print("order:", len(order), "chars")
+    print("largest bins:",
+          [(k, len(v)) for k, v in sorted(bins.items(), key=lambda kv: -len(kv[1]))[:5]])
     return 0
 
 

@@ -13,7 +13,8 @@
 - 4 行 41 个注音符号 + 声调键，底行为 `?123`、`，`、表情、宽空格、`ㄦ`、退格、回车。
 - 声调键标注「三聲 / 四聲 / 二聲 / 輕聲」；再按声调键会替换当前音节的尾调。
 - 输入新声母时自动提交上一音节的首选字；空格提交首选；点候选直接上屏。
-- 候选较多时，点候选栏右侧箭头可在键盘区展开「全部候选」面板。
+- 候选栏显示前 10 个高频候选；点右侧向下箭头展开「全部候选」面板，每页 48 个，可用 `‹ ›` 查看「共 N 个 · x/y」。候选不再截断，单音节数百个同音字都能翻到。
+- 字典覆盖 44,390 个汉字：GB2312 全部 6763 字，GBK 20,892 / 20,902 字，Big5 13,058 / 13,061 字（差的 10 个是没有普通话音节的度量衡用字）。同频时简体排在繁体之前。
 - 长按「，」输入「。」；长按退格连续删除。
 - 空格键显示「注音 / zhuyin」，回车键为 Gboard 风格蓝色实心键，并会随输入框动作显示搜索 / 发送 / 完成图标。
 
@@ -30,7 +31,7 @@
 
 ### 语音输入
 
-- 长按空格（或点候选栏右侧麦克风）开始录音，松开结束。录音期间流式模型把临时结果作为 composing 文本实时上屏。
+- 长按空格开始录音，松开结束。录音期间流式模型把临时结果作为 composing 文本实时上屏。
 - 检测到约 1.2 秒停顿或松开时，用内嵌 SenseVoice 模型重新识别整段、自动补标点，并用定稿结果覆盖临时文本。
 - 中文键盘只接受中文，英文键盘只接受英文；日文、韩文等不符合当前键盘语言的结果会被丢弃，不会上屏。
 - 语音识别完全离线，模型内嵌在 `assets/sherpa/`；键盘首次展开时异步预热，键盘收起 2 分钟后释放推理内存。
@@ -95,18 +96,18 @@ adb shell am start -n com.conime.ime/.SettingsActivity
 
 | 文件 | 内容 |
 | --- | --- |
-| `app/src/main/assets/zhuyin_tc.txt` | 繁体注音字典（1331 个音节，约 1.2 万字） |
-| `app/src/main/assets/zhuyin_sc.txt` | 简体注音字典（1331 个音节，约 1.2 万字） |
+| `app/src/main/assets/zhuyin.txt` | 注音字典：1664 个音节、44,390 个汉字（简繁共用，单音节不截断） |
 | `app/src/main/assets/zhuyin_order.txt` | 全局字频顺序，用于合并多声调候选 |
 | `app/src/main/assets/english_words.txt` | 9000 个常用英文词，按词频排序 |
 
 字典由 `tools/build_zhuyin_dict.py` 生成，来源：
 
-- [CC-CEDICT](https://www.mdbg.net/chinese/dictionary?page=cc-cedict)：CC BY-SA 4.0
+- [CC-CEDICT](https://www.mdbg.net/chinese/dictionary?page=cc-cedict)：提供词条中每个字的读音，CC BY-SA 4.0
+- [pinyin-data](https://github.com/mozillazg/pinyin-data)：补全所有单字读音（含罕用字），MIT
 - [rime-essay](https://github.com/rime/rime-essay)：用于字符频次统计，遵循上游 LICENSE（LGPL-3.0）
 
 ```powershell
-python tools\build_zhuyin_dict.py cedict_1_0_ts_utf-8_mdbg.txt essay.txt
+python tools\build_zhuyin_dict.py cedict_1_0_ts_utf-8_mdbg.txt.gz essay.txt pinyin.txt
 ```
 
 英文词表由 `tools/build_english_words.py` 生成，来源：
@@ -132,8 +133,8 @@ python tools\build_english_words.py google-10000-english-usa.txt
 ## 已知限制
 
 - 目前是单字注音输入，尚无词组联想与整句转换。
-- 候选仅按字频与本地调频排序，个别异体字（如「伱」「袮」）可能与常用字同时出现。
-- 简繁为两套独立字典，不做运行时转换（语音输出例外，使用字级简→繁映射）。
+- 候选按字频与本地调频排序，同频时简体优先、繁体其次；个别异体字（如「伱」「袮」）可能与常用字同时出现。
+- 简繁共用一套字典（占用更小、不丢字）；「繁体 / 简体」设置只影响语音输出，候选栏两种写法都会出现。
 - 语音模型仅打包 `arm64-v8a`，APK 约 225 MB；其他 ABI 的设备无法安装语音版本。
 - 中英文语音都使用 SenseVoice 定稿；结果会按当前键盘语言过滤，不会把中文识别结果插入英文键盘。
 - 表情页为固定内置列表，不可自定义。

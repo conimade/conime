@@ -71,6 +71,7 @@
     <string name="settings_learning_toggle">开启常用字自动提前</string>
     <string name="candidate_panel_title">全部候选</string>
     <string name="candidate_panel_count">共 %1$d 个</string>
+    <string name="candidate_panel_page">共 %1$d 个 · %2$d/%3$d</string>
     <string name="candidate_panel_close">收起</string>
     <string name="expand_candidates">展开全部候选</string>
 </resources>

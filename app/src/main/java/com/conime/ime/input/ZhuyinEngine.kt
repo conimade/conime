@@ -84,7 +84,6 @@ class ZhuyinEngine(
 
         val result = scores.entries
             .sortedBy { it.value }
-            .take(60)
             .map { it.key.toString() }
 
         if (cache.size > 64) cache.clear()
