@@ -317,15 +317,23 @@ class SettingsActivity : Activity() {
     }
 
     private fun refreshStatus() {
-        val service = "$packageName/${ConimeImeService::class.java.name}"
-        val enabled = Settings.Secure.getString(
-            contentResolver, Settings.Secure.ENABLED_INPUT_METHODS
-        ).orEmpty()
-        val current = Settings.Secure.getString(
-            contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD
-        ).orEmpty()
-        val isEnabled = enabled.split(':').any { it.startsWith("$packageName/") }
-        val isCurrent = current.startsWith("$packageName/") && current.contains("ConimeImeService")
+        val imm = getSystemService(InputMethodManager::class.java)
+        // Android 14+ blocks Settings.Secure.ENABLED_INPUT_METHODS for apps
+        // targeting API 34 or newer. Ask InputMethodManager instead so the
+        // settings screen also works on Android 16 / targetSdk 36.
+        val isEnabled = imm.enabledInputMethodList.any { it.packageName == packageName }
+        val isCurrent = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                imm.currentInputMethodInfo?.packageName == packageName
+            } else {
+                Settings.Secure.getString(
+                    contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD
+                ).orEmpty().startsWith("$packageName/")
+            }
+        } catch (_: SecurityException) {
+            // Some vendor ROMs restrict this even on older releases.
+            false
+        }
         enableStatus.text = when {
             isCurrent -> getString(R.string.settings_status_current)
             isEnabled -> getString(R.string.settings_status_enabled)

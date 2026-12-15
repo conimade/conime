@@ -10,7 +10,7 @@
 <p align="center"><sub>注音输入 · 全部候选分页 · 本地离线语音</sub></p>
 
 - 包名：`com.conime.ime`
-- 当前版本：`1.0.6`（`versionCode 6`）
+- 当前版本：`1.0.7`（`versionCode 7`）
 - 最低系统：Android 8.0（API 26），目标 API 36
 - 仅打包 `arm64-v8a`；除内嵌的 sherpa-onnx 本地语音识别外，不依赖第三方输入法或云服务
 

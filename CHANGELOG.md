@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.0.7 — 2026-12-16
+
+### 修复
+
+- 修复 Android 14+（API 34+）设备打开设置页立即崩溃的问题：`targetSdk 36` 下读取 `Settings.Secure.ENABLED_INPUT_METHODS` 会抛出 `SecurityException`，现改用 `InputMethodManager.enabledInputMethodList` 与 `currentInputMethodInfo` 判断启用 / 当前输入法。
+- 在 Android 16 平板（Lenovo TB375FC）上验证：设置页可正常启动，状态显示「已启用 · 当前正在使用」，「选择输入法」可弹出系统输入法选择框。
+
 ## v1.0.6 — 2026-12-16
 
 ### 新增
