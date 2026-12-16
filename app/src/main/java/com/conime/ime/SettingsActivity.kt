@@ -39,8 +39,7 @@ class SettingsActivity : Activity() {
     private lateinit var micStatus: TextView
     private lateinit var micButton: TextView
     private lateinit var micCard: LinearLayout
-    private lateinit var traditionalButton: TextView
-    private lateinit var simplifiedButton: TextView
+    private val scriptButtons = LinkedHashMap<ScriptMode, TextView>()
     private lateinit var testField: EditText
     private var voiceEnabled = false
 
@@ -145,14 +144,19 @@ class SettingsActivity : Activity() {
             background = rounded(color(R.color.settings_background), 13f)
             setPadding(dp(3), dp(3), dp(3), dp(3))
         }
-        traditionalButton = scriptButton(getString(R.string.settings_script_tc), "tc")
-        simplifiedButton = scriptButton(getString(R.string.settings_script_sc), "sc")
-        toggleRow.addView(traditionalButton, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
-            marginEnd = dp(3)
-        })
-        toggleRow.addView(simplifiedButton, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
-            marginStart = dp(3)
-        })
+        val scriptOptions = listOf(
+            ScriptMode.SIMPLIFIED to R.string.settings_script_sc,
+            ScriptMode.TRADITIONAL to R.string.settings_script_tc,
+            ScriptMode.TRADITIONAL_TO_SIMPLIFIED to R.string.settings_script_tc_sc,
+            ScriptMode.SIMPLIFIED_TO_TRADITIONAL to R.string.settings_script_sc_tc
+        )
+        scriptOptions.forEachIndexed { index, (mode, labelRes) ->
+            val button = scriptButton(getString(labelRes), mode)
+            scriptButtons[mode] = button
+            toggleRow.addView(button, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                if (index > 0) marginStart = dp(3)
+            })
+        }
         scriptCard.addView(toggleRow, marginParams(top = 12))
         root.addView(scriptCard, marginParams(top = 14))
 
@@ -369,10 +373,12 @@ class SettingsActivity : Activity() {
     }
 
     private fun updateScriptButtons() {
-        val traditional = getSharedPreferences("conime_settings", MODE_PRIVATE)
-            .getString("script", "tc") != "sc"
-        styleScriptButton(traditionalButton, traditional)
-        styleScriptButton(simplifiedButton, !traditional)
+        val current = ScriptMode.fromPref(
+            getSharedPreferences("conime_settings", MODE_PRIVATE).getString("script", "tc")
+        )
+        scriptButtons.forEach { (mode, button) ->
+            styleScriptButton(button, mode == current)
+        }
     }
 
     private fun styleScriptButton(button: TextView, selected: Boolean) {
@@ -387,7 +393,7 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun scriptButton(label: String, value: String): TextView =
+    private fun scriptButton(label: String, mode: ScriptMode): TextView =
         TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
@@ -396,9 +402,13 @@ class SettingsActivity : Activity() {
             isFocusable = true
             setOnClickListener {
                 getSharedPreferences("conime_settings", MODE_PRIVATE).edit()
-                    .putString("script", value).apply()
+                    .putString("script", mode.prefValue).apply()
                 updateScriptButtons()
-                Toast.makeText(this@SettingsActivity, R.string.settings_script_applied, Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this@SettingsActivity,
+                    getString(R.string.settings_script_applied, label),
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
 

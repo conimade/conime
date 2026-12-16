@@ -10,7 +10,7 @@
 <p align="center"><sub>注音输入 · 全部候选分页 · 本地离线语音</sub></p>
 
 - 包名：`com.conime.ime`
-- 当前版本：`1.0.7`（`versionCode 7`）
+- 当前版本：`1.1.0`（`versionCode 10`）
 - 最低系统：Android 8.0（API 26），目标 API 36
 - 仅打包 `arm64-v8a`；除内嵌的 sherpa-onnx 本地语音识别外，不依赖第三方输入法或云服务
 
@@ -45,9 +45,14 @@
 ### 简繁汉字
 
 - 字典覆盖 **44,390 个汉字**：GB2312 全部 6,763 字，GBK 20,892 / 20,902 字，Big5 13,058 / 13,061 字（差的 10 个是没有普通话音节的度量衡用字）。
-- 简繁共用一套字典，同频时简体排在繁体之前，繁体紧随其后；单音节不截断。
-- 「繁体 / 简体」设置只影响语音输出，候选栏两种写法都会出现，方便混排和对照。
-- 默认输出繁体，可在设置页切换到简体，下次唤出键盘后生效。
+- 设置页提供四种中文简繁模式，默认「繁体」，下次唤出键盘后生效：
+  - **简体**：候选只显示简体字，上屏为简体。
+  - **繁体**：候选只显示繁体字，不出现简体字，上屏为繁体。
+  - **繁简**：候选全部显示繁体，上屏时转为简体。
+  - **简繁**：候选全部显示简体，上屏时转为繁体。
+- 简体 / 繁简共用简体候选集，繁体 / 简繁共用繁体候选集；简繁同形与中性字两种模式都保留，单音节不截断。
+- 学习记录按显示候选保存，跨模式保留；上屏时才按模式转换输出文本，切换模式会清空候选缓存。
+- 语音输入的上屏字形跟随模式的上屏脚本：简体、繁简使用 `zh-CN` 并按简体输出；繁体、简繁使用 `zh-TW` 并转为繁体。
 
 ### 英文键盘
 
@@ -81,6 +86,7 @@
 - 长按空格开始录音，松开结束。录音期间流式模型把临时结果作为 composing 文本实时上屏。
 - 检测到约 1.2 秒停顿或松开时，用内嵌 SenseVoice 模型重新识别整段、自动补标点，并用定稿结果覆盖临时文本。
 - 中文键盘只接受中文，英文键盘只接受英文；日文、韩文等不符合当前键盘语言的结果会被丢弃，不会上屏。
+- 中文上屏字形跟随设置的简繁模式：简体 / 繁简输出简体，繁体 / 简繁输出繁体；流式临时结果与定稿结果同步转换。
 - 语音识别完全离线，模型内嵌在 `assets/sherpa/`；开启语音后键盘展开时异步预热，键盘收起 2 分钟后释放推理内存；关闭开关会立即取消会话、销毁控制器并释放模型。
 - 录音时显示「正在聆听…」与实时音量；识别中显示「识别中…」；无结果时提示「没有听清，请再说一次」。
 
@@ -95,9 +101,9 @@
 
 | 设置首页 | 语音开关与试用 |
 | :---: | :---: |
-| <img src="docs/screenshots/settings.png" width="300" alt="设置首页：启用输入法、切换输入法、麦克风权限、简繁切换"> | <img src="docs/screenshots/voice-settings.png" width="300" alt="语音识别开关默认关闭，试用键盘"> |
+| <img src="docs/screenshots/settings.png" width="300" alt="设置首页：启用输入法、切换输入法、麦克风权限、中文简繁模式"> | <img src="docs/screenshots/voice-settings.png" width="300" alt="语音识别开关默认关闭，试用键盘"> |
 
-启用状态、切换输入法、麦克风权限、繁体/简体切换、键盘高度调节（70%–140%）、常用字自动提前、语音输入开关（默认关闭）、试用输入框。
+启用状态、切换输入法、麦克风权限、中文简繁模式四选一、键盘高度调节（70%–140%）、常用字自动提前、语音输入开关（默认关闭）、试用输入框。
 
 ## 安装与启用
 
@@ -151,6 +157,9 @@ APK 约 225 MB，仅包含 `arm64-v8a`：其中 sherpa-onnx 原生库约 26 MB�
 | `app/src/main/assets/zhuyin.txt` | 注音字典：1,664 个音节、44,390 个汉字（简繁共用，单音节不截断） |
 | `app/src/main/assets/zhuyin_order.txt` | 全局字频顺序（现代汉语字频优先），用于合并多声调候选 |
 | `app/src/main/assets/english_words.txt` | 9,000 个常用英文词，按词频排序 |
+| `app/src/main/assets/script_chars.txt` | 简体 / 繁体候选字符集：简体 41,195 字、繁体 40,703 字（交集 37,508 字） |
+| `app/src/main/assets/script_s2t.txt` | 简→繁输出映射 3,881 条，含 1,141 个扩展区汉字 |
+| `app/src/main/assets/script_t2s.txt` | 繁→简输出映射 3,221 条，含 66 个扩展区汉字 |
 
 字典由 `tools/build_zhuyin_dict.py` 生成，来源：
 
@@ -168,6 +177,17 @@ python tools\build_zhuyin_dict.py cedict_1_0_ts_utf-8_mdbg.txt.gz essay.txt piny
 
 ```powershell
 python tools\build_english_words.py google-10000-english-usa.txt
+```
+
+简繁字符集与转换映射由 `tools/build_script_data.py` 生成，来源：
+
+- [OpenCC](https://github.com/BYVoid/OpenCC)：`STCharacters.txt`（简→繁）与 `TSCharacters.txt`（繁→简），Apache-2.0
+- [CC-CEDICT](https://www.mdbg.net/chinese/dictionary?page=cc-cedict)：同形词条作为双用字判定依据，CC BY-SA 4.0
+
+脚本从 `tools/data/` 读取 `STCharacters.txt`、`TSCharacters.txt` 与 `cedict.txt.gz`（该目录不纳入版本控制，需自行下载放入），同时以 `app/src/main/assets/zhuyin_order.txt` 作为字集范围：
+
+```powershell
+python tools\build_script_data.py
 ```
 
 ## 语音模型
@@ -188,7 +208,8 @@ python tools\build_english_words.py google-10000-english-usa.txt
 - 目前是单字注音输入，尚无词组联想与整句转换。
 - 候选按字频与本地调频排序，同频时简体优先、繁体其次；个别异体字（如「伱」「袮」）可能与常用字同时出现。
 - 字典收录的生僻字若系统字体没有字形，候选里会自动隐藏，避免出现无法辨认的空心方框。
-- 简繁共用一套字典（占用更小、不丢字）；「繁体 / 简体」设置只影响语音输出，候选栏两种写法都会出现。
+- 简繁转换按单字映射：一字多形时只取首选写法（如 后/後、面/麵、干/乾/幹、发/髮），不根据词义消歧。
+- 候选显示集按字符收录而非词内判定；极少数异体字（如「苧」「薴」）按 OpenCC 与 CC-CEDICT 证据归类，转换取首选写法。
 - 语音模型仅打包 `arm64-v8a`，APK 约 225 MB；其他 ABI 的设备无法安装语音版本。
 - 中英文语音都使用 SenseVoice 定稿；结果会按当前键盘语言过滤，不会把中文识别结果插入英文键盘。
 - 表情页为固定内置列表，不可自定义。
@@ -198,6 +219,7 @@ python tools\build_english_words.py google-10000-english-usa.txt
 ```
 app/src/main/java/com/conime/ime/
   ConimeImeService.kt      IME 主逻辑（模式、组字、语音、输入类型适配）
+  ScriptMode.kt            简繁四模式与偏好值映射
   SettingsActivity.kt      设置 / 引导页
   PermissionActivity.kt    透明权限页（IME 不能直接申请权限）
   input/ZhuyinEngine.kt    注音候选引擎
@@ -209,12 +231,15 @@ app/src/main/java/com/conime/ime/
   voice/LocalSpeechRecognizer.kt 流式识别 + SenseVoice 停顿定稿
   voice/VoiceInputController.kt  语音会话状态机
   voice/VoiceText.kt       中/英文语言门禁与字符过滤
-  voice/VoiceS2T.kt        语音输出简→繁映射
+  voice/VoiceS2T.kt        简→繁输出转换（语音与统一码位处理）
   voice/VoicePanel.kt      录音浮层
+app/src/main/assets/script_chars.txt 简体 / 繁体候选字符集
+app/src/main/assets/script_s2t.txt   简→繁输出映射
+app/src/main/assets/script_t2s.txt   繁→简输出映射
 app/src/main/assets/sherpa/          流式 zipformer int8 模型
 app/src/main/assets/sherpa/sensevoice/ SenseVoice int8 定稿模型
 docs/screenshots/                     README 截图
-tools/                     字典生成脚本
+tools/                     字典与简繁数据生成脚本
 ```
 
 ## 更新日志

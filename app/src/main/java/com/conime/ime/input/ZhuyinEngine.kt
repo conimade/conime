@@ -2,6 +2,7 @@ package com.conime.ime.input
 
 import android.content.Context
 import android.graphics.Paint
+import com.conime.ime.ScriptMode
 import com.conime.ime.keyboard.KeyLayouts
 
 /**
@@ -30,6 +31,12 @@ class ZhuyinEngine(
     private val prefs = context.getSharedPreferences("zhuyin_learned_$assetName", Context.MODE_PRIVATE)
     private val glyphPaint = Paint()
     private val glyphCache = HashMap<Int, Boolean>()
+    private val simplifiedChars = HashSet<Int>()
+    private val traditionalChars = HashSet<Int>()
+    private val s2tMap = HashMap<Int, Int>()
+    private val t2sMap = HashMap<Int, Int>()
+    private var scriptCharsLoaded = false
+    private var scriptMode = ScriptMode.TRADITIONAL
     private var learningEnabled = true
 
     fun ensureLoaded() {
@@ -59,6 +66,7 @@ class ZhuyinEngine(
         } catch (_: Exception) {
             // A missing asset simply means no candidates; never crash the IME.
         }
+        loadScriptAssets()
         prefs.getString("data", null)?.let { data ->
             for (line in data.split('\n')) {
                 val tab = line.indexOf('\t')
@@ -100,6 +108,7 @@ class ZhuyinEngine(
                 // Skip anything the system font cannot draw, otherwise the
                 // panel ends up full of tofu boxes (common for Ext-B chars).
                 if (!hasGlyph(codePoint)) return@forEachCodePoint
+                if (!isDisplayChar(codePoint)) return@forEachCodePoint
                 val text = String(Character.toChars(codePoint))
                 val learnedIndex = learnedChars?.indexOf(text) ?: -1
                 val score = when {
@@ -172,5 +181,91 @@ class ZhuyinEngine(
         if (learningEnabled == enabled) return
         learningEnabled = enabled
         cache.clear()
+    }
+
+    fun setScriptMode(mode: ScriptMode) {
+        if (scriptMode == mode) return
+        scriptMode = mode
+        cache.clear()
+    }
+
+    /**
+     * Convert a displayed candidate to the output script required by the mode.
+     * Learning always stores the displayed text; only committed output is
+     * converted. Both maps are keyed by Unicode code points so non-BMP
+     * characters (e.g. 𬭶/𨭆) convert as a single character.
+     */
+    fun toOutput(text: String): String {
+        if (text.isEmpty()) return text
+        ensureLoaded()
+        val map = when {
+            scriptMode.displayTraditional && !scriptMode.outputTraditional -> t2sMap
+            !scriptMode.displayTraditional && scriptMode.outputTraditional -> s2tMap
+            else -> return text
+        }
+        if (map.isEmpty()) return text
+        val out = StringBuilder(text.length)
+        var changed = false
+        var index = 0
+        while (index < text.length) {
+            val codePoint = text.codePointAt(index)
+            val converted = map[codePoint]
+            if (converted != null) {
+                out.appendCodePoint(converted)
+                changed = true
+            } else {
+                out.appendCodePoint(codePoint)
+            }
+            index += Character.charCount(codePoint)
+        }
+        return if (changed) out.toString() else text
+    }
+
+    private fun isDisplayChar(codePoint: Int): Boolean {
+        if (!scriptCharsLoaded) return true
+        val set = if (scriptMode.displayTraditional) traditionalChars else simplifiedChars
+        return set.isEmpty() || set.contains(codePoint)
+    }
+
+    private fun loadScriptAssets() {
+        try {
+            context.assets.open("script_chars.txt").bufferedReader().useLines { lines ->
+                for (raw in lines) {
+                    if (raw.isEmpty() || raw.startsWith("#")) continue
+                    val tab = raw.indexOf('\t')
+                    if (tab <= 0) continue
+                    val set = when (raw.substring(0, tab)) {
+                        "sc" -> simplifiedChars
+                        "tc" -> traditionalChars
+                        else -> null
+                    } ?: continue
+                    forEachCodePoint(raw.substring(tab + 1)) { codePoint ->
+                        set.add(codePoint)
+                    }
+                }
+            }
+            if (simplifiedChars.isNotEmpty() && traditionalChars.isNotEmpty()) {
+                scriptCharsLoaded = true
+            }
+        } catch (_: Exception) {
+            // Fall back to the legacy unfiltered list if the asset is missing.
+        }
+        loadCodePointMap("script_s2t.txt", s2tMap)
+        loadCodePointMap("script_t2s.txt", t2sMap)
+    }
+
+    private fun loadCodePointMap(asset: String, target: HashMap<Int, Int>) {
+        try {
+            context.assets.open(asset).bufferedReader().useLines { lines ->
+                for (raw in lines) {
+                    if (raw.isEmpty() || raw.startsWith("#")) continue
+                    val tab = raw.indexOf('\t')
+                    if (tab <= 0 || tab + 1 >= raw.length) continue
+                    target[raw.codePointAt(0)] = raw.codePointAt(tab + 1)
+                }
+            }
+        } catch (_: Exception) {
+            // A missing map simply leaves committed text unchanged.
+        }
     }
 }

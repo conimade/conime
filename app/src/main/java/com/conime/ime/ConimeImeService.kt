@@ -66,13 +66,13 @@ class ConimeImeService : InputMethodService(),
     }
 
     // One dictionary covers simplified and traditional characters; the script
-    // preference only affects voice transcription output.
+    // mode filters displayed candidates and converts committed text.
     private val zhuyinEngine by lazy { ZhuyinEngine(this, "zhuyin.txt") }
     private val english by lazy { EnglishEngine(this) }
 
     private var mode = Mode.ZHUYIN
     private var returnMode = Mode.ZHUYIN
-    private var scriptTraditional = true
+    private var scriptMode = ScriptMode.TRADITIONAL
     private var enterIcon = R.drawable.ic_enter
 
     private var shift = false
@@ -313,7 +313,7 @@ class ConimeImeService : InputMethodService(),
         val text = candidates.getOrNull(index) ?: return
         when (mode) {
             Mode.ZHUYIN -> {
-                ic?.commitText(text, 1)
+                ic?.commitText(zhuyinEngine.toOutput(text), 1)
                 if (!privateField) zhuyinEngine.learn(zhuyinBuffer, text)
                 zhuyinBuffer = ""
                 refreshCandidateBar()
@@ -420,7 +420,7 @@ class ConimeImeService : InputMethodService(),
         if (zhuyinBuffer.isEmpty()) return
         val top = candidates.firstOrNull()
         if (top != null) {
-            ic?.commitText(top, 1)
+            ic?.commitText(zhuyinEngine.toOutput(top), 1)
             if (!privateField) zhuyinEngine.learn(zhuyinBuffer, top)
         } else {
             ic?.finishComposingText()
@@ -678,7 +678,8 @@ class ConimeImeService : InputMethodService(),
 
     private fun readScript() {
         val prefs = getSharedPreferences("conime_settings", Context.MODE_PRIVATE)
-        scriptTraditional = prefs.getString("script", "tc") != "sc"
+        scriptMode = ScriptMode.fromPref(prefs.getString("script", "tc"))
+        zhuyinEngine.setScriptMode(scriptMode)
         val learn = prefs.getBoolean("zhuyin_learning", true)
         zhuyinEngine.setLearningEnabled(learn)
         readVoicePreference()
@@ -767,7 +768,7 @@ class ConimeImeService : InputMethodService(),
             Mode.ENGLISH -> false
             else -> returnMode == Mode.ZHUYIN
         }
-        val tag = VoiceInputController.languageTagFor(chinese, scriptTraditional)
+        val tag = VoiceInputController.languageTagFor(chinese, scriptMode.outputTraditional)
         voiceBusy = true
         voiceListening = true
         voiceStartTime = SystemClock.elapsedRealtime()

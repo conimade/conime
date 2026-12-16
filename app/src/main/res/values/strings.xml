@@ -48,10 +48,12 @@
     <string name="settings_mic_granted">已授权，按住空格键即可说话</string>
     <string name="settings_mic_denied">未授权，语音输入不可用</string>
     <string name="settings_mic_button">授权麦克风</string>
-    <string name="settings_script_title">中文输出字型</string>
-    <string name="settings_script_desc">注音输入输出的汉字写法</string>
-    <string name="settings_script_tc">繁體</string>
+    <string name="settings_script_title">中文简繁模式</string>
+    <string name="settings_script_desc">选择候选显示与上屏文字：简体、繁体，或繁简（显示繁体、上屏简体）、简繁（显示简体、上屏繁体）。</string>
     <string name="settings_script_sc">简体</string>
+    <string name="settings_script_tc">繁体</string>
+    <string name="settings_script_tc_sc">繁简</string>
+    <string name="settings_script_sc_tc">简繁</string>
     <string name="settings_height_title">键盘高度</string>
     <string name="settings_height_desc">拖动滑块调整按键高度，范围 70% 到 140%，调整后立即生效。</string>
     <string name="settings_height_value">%1$d%%</string>
@@ -72,7 +74,7 @@
     <string name="settings_status_current">已启用 · 当前正在使用</string>
     <string name="settings_status_enabled">已启用 · 尚未选中</string>
     <string name="settings_status_disabled">尚未启用</string>
-    <string name="settings_script_applied">已切换，下次唤出键盘后生效</string>
+    <string name="settings_script_applied">已切换为%1$s模式，下次唤出键盘后生效</string>
     <string name="settings_learning_title">常用字自动提前</string>
     <string name="settings_learning_desc">选过的候选字会被记住，下次输入同一读音时自动排到前面。关闭后按词典默认频率排序，已记录的习惯仍会保留。</string>
     <string name="settings_learning_toggle">开启常用字自动提前</string>
