@@ -30,7 +30,7 @@ if (-not (Test-Administrator)) {
 
 $builder = Join-Path $PSScriptRoot 'build.ps1'
 $sourceDir = Join-Path $PSScriptRoot 'build\bin'
-$required = @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt')
+$required = @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe')
 
 $missing = @($required | Where-Object { -not (Test-Path (Join-Path $sourceDir $_)) })
 if ($missing.Count -gt 0) {
@@ -45,16 +45,23 @@ if ($missing.Count -gt 0) {
 }
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-Get-ChildItem -LiteralPath $InstallDir -Filter 'conime_tsf.dll.old-*' -ErrorAction SilentlyContinue |
+Get-ChildItem -LiteralPath $InstallDir -Filter '*.old-*' -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 foreach ($file in $required) {
     $src = Join-Path $sourceDir $file
     $dst = Join-Path $InstallDir $file
+    if (Test-Path -LiteralPath $dst) {
+        $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+        $dstHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
+        if ($srcHash -eq $dstHash) {
+            continue
+        }
+    }
     $backup = $null
-    if ($file -eq 'conime_tsf.dll' -and (Test-Path -LiteralPath $dst)) {
-        # A loaded DLL cannot be overwritten but can be renamed on NTFS. Move
-        # the old image aside so explorer or other TSF hosts can keep running
-        # while new processes load the updated DLL.
+    if (Test-Path -LiteralPath $dst) {
+        # Loaded DLLs/EXEs and mmapped data files cannot be overwritten but can
+        # be renamed on NTFS. Move the old file aside so running TSF hosts can
+        # keep using it while new processes load the updated file.
         $backup = $dst + '.old-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
         try {
             Move-Item -LiteralPath $dst -Destination $backup -Force -ErrorAction Stop
@@ -68,7 +75,7 @@ foreach ($file in $required) {
         if ($backup -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $dst)) {
             Move-Item -LiteralPath $backup -Destination $dst -Force -ErrorAction SilentlyContinue
         }
-        throw ('复制 ' + $file + ' 失败，可能有正在使用旧版 DLL 的程序。请关闭使用中的程序（或重启）后重试。原始错误: ' + $_.Exception.Message)
+        throw ('复制 ' + $file + ' 失败，可能有正在使用旧版程序或数据文件的程序。请关闭使用中的程序（或重启）后重试。原始错误: ' + $_.Exception.Message)
     }
     if ($backup) {
         Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
@@ -86,9 +93,26 @@ if ($reg.ExitCode -ne 0) {
     throw ('regsvr32 注册失败，退出码 ' + $reg.ExitCode + '。')
 }
 
+$settingsExe = Join-Path $InstallDir 'conime_settings.exe'
+$startMenu = [Environment]::GetFolderPath('Programs')
+if ($startMenu -and (Test-Path -LiteralPath $settingsExe)) {
+    $shortcutPath = Join-Path $startMenu 'Conime 设置.lnk'
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($shortcutPath)
+        $shortcut.TargetPath = $settingsExe
+        $shortcut.WorkingDirectory = $InstallDir
+        $shortcut.Description = 'Conime 注音输入法设置'
+        $shortcut.Save()
+    } catch {
+        Write-Warning ('未能创建开始菜单快捷方式: ' + $_.Exception.Message)
+    }
+}
+
 Write-Host ''
 Write-Host 'Conime 注音输入法已安装并注册。'
 Write-Host ('  DLL: ' + $dllPath)
+Write-Host ('  设置: ' + $settingsExe + '（开始菜单“Conime 设置”）')
 Write-Host '  已注册语言配置: 中文(繁体，台湾) 与 中文(简体，中国)'
 Write-Host ''
 Write-Host '启用方式:'
@@ -96,4 +120,4 @@ Write-Host '  1. 打开 设置 > 时间和语言 > 语言和区域，添加/选�
 Write-Host '  2. 在语言选项的“键盘”中添加 Conime 注音輸入法。'
 Write-Host '  3. 在任务栏语言栏或按 Win+Space 切换到 Conime。'
 Write-Host ''
-Write-Host '默认输出繁体中文；可用 windows\set-script-mode.ps1 切换四简繁模式。'
+Write-Host '默认输出繁体中文；打开“Conime 设置”可切换简体/繁体/繁简/简繁并调整候选字大小，也可使用 windows\set-script-mode.ps1。'

@@ -35,13 +35,21 @@ target_include_directories(conime_core PUBLIC "${CONIME_ROOT}/app/src/main/cpp")
 target_compile_features(conime_core PUBLIC cxx_std_17)
 target_compile_options(conime_core PRIVATE /O2 /W4 /permissive- /utf-8)
 
+add_library(conime_config STATIC
+    src/settings.cpp
+)
+target_include_directories(conime_config PUBLIC src)
+target_compile_definitions(conime_config PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(conime_config PRIVATE /O2 /W4 /permissive- /utf-8)
+target_link_libraries(conime_config PUBLIC advapi32 user32)
+
 add_library(conime_engine STATIC
     src/engine.cpp
 )
 target_include_directories(conime_engine PUBLIC src)
 target_compile_definitions(conime_engine PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(conime_engine PRIVATE /O2 /W4 /permissive- /utf-8)
-target_link_libraries(conime_engine PUBLIC conime_core advapi32)
+target_link_libraries(conime_engine PUBLIC conime_core conime_config advapi32)
 
 add_library(conime_tsf SHARED
     src/candidate_window.cpp
@@ -70,6 +78,22 @@ set_target_properties(conime_tsf PROPERTIES
     OUTPUT_NAME "conime_tsf"
     PREFIX ""
     SUFFIX ".dll"
+)
+
+add_executable(conime_settings WIN32
+    src/settings_app.cpp
+)
+target_include_directories(conime_settings PRIVATE src)
+target_compile_definitions(conime_settings PRIVATE
+    UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00
+)
+target_compile_options(conime_settings PRIVATE /O2 /W4 /permissive- /utf-8)
+target_link_libraries(conime_settings PRIVATE conime_config comctl32 user32 gdi32 advapi32)
+set_target_properties(conime_settings PROPERTIES
+    OUTPUT_NAME "conime_settings"
+    PREFIX ""
+    SUFFIX ".exe"
 )
 
 function(conime_copy_runtime_assets target)

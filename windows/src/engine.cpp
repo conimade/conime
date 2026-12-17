@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include "engine.h"
+#include "settings.h"
 #include "core.h"
 
 #include <algorithm>
@@ -99,6 +100,13 @@ bool IsDisplayTraditional(ScriptMode mode) {
     return mode == ScriptMode::Traditional || mode == ScriptMode::TraditionalToSimplified;
 }
 
+ScriptMode ScriptModeFromValue(const std::wstring& value) {
+    if (_wcsicmp(value.c_str(), L"sc") == 0) return ScriptMode::Simplified;
+    if (_wcsicmp(value.c_str(), L"tc_sc") == 0) return ScriptMode::TraditionalToSimplified;
+    if (_wcsicmp(value.c_str(), L"sc_tc") == 0) return ScriptMode::SimplifiedToTraditional;
+    return ScriptMode::Traditional;
+}
+
 constexpr int kConversionS2T = 1;
 constexpr int kConversionT2S = 2;
 
@@ -162,8 +170,9 @@ void Engine::Shutdown() {
 
 bool Engine::LoadCore(const std::wstring& assetDir) {
     const std::wstring path = assetDir + L"conime_core.bin";
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 64 * 1024 * 1024) {
@@ -244,23 +253,7 @@ void Engine::LoadLearned() {
 }
 
 void Engine::LoadScriptMode() {
-    scriptMode_ = ScriptMode::Traditional;
-    wchar_t buffer[64] = {};
-    DWORD bytes = sizeof(buffer) - sizeof(wchar_t);
-    const LSTATUS status = RegGetValueW(
-        HKEY_CURRENT_USER, L"Software\\Conime\\IME", L"ScriptMode",
-        RRF_RT_REG_SZ, nullptr, buffer, &bytes);
-    if (status != ERROR_SUCCESS) return;
-    const std::wstring value(buffer);
-    if (_wcsicmp(value.c_str(), L"sc") == 0) {
-        scriptMode_ = ScriptMode::Simplified;
-    } else if (_wcsicmp(value.c_str(), L"tc") == 0) {
-        scriptMode_ = ScriptMode::Traditional;
-    } else if (_wcsicmp(value.c_str(), L"tc_sc") == 0) {
-        scriptMode_ = ScriptMode::TraditionalToSimplified;
-    } else if (_wcsicmp(value.c_str(), L"sc_tc") == 0) {
-        scriptMode_ = ScriptMode::SimplifiedToTraditional;
-    }
+    scriptMode_ = ScriptModeFromValue(LoadSettings().scriptMode);
 }
 
 void Engine::SetScriptMode(ScriptMode mode) {
@@ -270,6 +263,11 @@ void Engine::SetScriptMode(ScriptMode mode) {
         std::wstring current = buffer_;
         if (!TrySetBuffer(current)) ClearComposition();
     }
+}
+
+void Engine::ReloadScriptMode() {
+    const ScriptMode mode = ScriptModeFromValue(LoadSettings().scriptMode);
+    if (mode != scriptMode_) SetScriptMode(mode);
 }
 
 void Engine::SaveLearned() {

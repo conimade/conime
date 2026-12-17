@@ -68,7 +68,20 @@
 | `tc_sc` | 繁体 | 简体（上屏时转换） |
 | `sc_tc` | 简体 | 繁体（上屏时转换） |
 
-使用 `windows\set-script-mode.ps1 -Mode tc|sc|tc_sc|sc_tc` 写入 `HKCU\Software\Conime\IME\ScriptMode`。输入法在下一次激活时读取该设置（切换输入法或重启目标应用后生效）。学习记录按显示候选保存，跨模式保留。
+> **为什么有些字打不出来（例如“务”）？**
+>
+> 字典同时收录简繁字，但“繁体”模式只显示繁体候选：`ㄨˋ` 在繁体模式下是“物、務、誤……”，“务”只存在于简体候选集。Android 版如果已切到“简体”模式就能输入“务”；Windows 版此前没有设置界面，默认停留在繁体，所以找不到简体字。现在打开“Conime 设置”选择“简体”（或“繁简”：繁体候选上屏时转为简体），即可输入“务”等简体字。
+
+使用“Conime 设置”或 `windows\set-script-mode.ps1 -Mode tc|sc|tc_sc|sc_tc` 写入 `HKCU\Software\Conime\IME\ScriptMode`。设置界面保存后会广播刷新消息并立即生效；输入法也会在按键/获得焦点时重新读取设置。学习记录按显示候选保存，跨模式保留。
+
+### 设置界面（`conime_settings.exe`）
+
+安装后可从开始菜单打开 **Conime 设置**，或直接运行 `C:\Program Files\Conime\conime_settings.exe`。原生 Win32 界面，无额外运行时：
+
+- **中文简繁模式**：简体 / 繁体（默认）/ 繁简 / 简繁四选一，带候选字形预览。
+- **候选字大小**：14–30 逻辑像素（96 DPI 基准，默认 21），滑块实时预览，候选窗格子与字体同步缩放。
+- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode` 与 `CandidateFontSize`），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
+- 支持高 DPI 系统缩放；可用 `Tab` 在控件间切换，`Enter` 保存，`Esc` 关闭。
 
 ## 构建
 
@@ -81,6 +94,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\build.ps1 -Test
 - 构建类型默认 `Release`（可用 `-Config Debug`）。
 - 增量产物位于 `windows\build\bin\`：
   - `conime_tsf.dll`：x64 TSF 文本服务 DLL
+  - `conime_settings.exe`：原生 Win32 设置界面
   - `conime_core.bin`：mmap 字典数据（从 `app/src/main/assets/conime_core.bin` 复制）
   - `symbols.txt`：477 个符号（从 Android `KeyLayouts.kt` 提取）
   - `engine_tests.exe`、`com_smoke.exe`：自动化测试
@@ -98,12 +112,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
 脚本会：
 
 1. 若没有 Release 产物则先执行构建（`-NoBuild` 可禁止自动构建）。
-2. 复制 `conime_tsf.dll`、`conime_core.bin`、`symbols.txt` 到 `C:\Program Files\Conime`（可用 `-InstallDir` 修改）。若旧版 DLL 正被进程占用，脚本会先在 NTFS 上将其改名为 `conime_tsf.dll.old-*` 再写入新版（新启动的进程立即加载新版，旧文件在下次安装/卸载时清理）。
+2. 复制 `conime_tsf.dll`、`conime_settings.exe`、`conime_core.bin`、`symbols.txt` 到 `C:\Program Files\Conime`（可用 `-InstallDir` 修改）。若旧版 DLL/设置程序正被进程占用，脚本会先在 NTFS 上将其改名为 `*.old-*` 再写入新版（新启动的进程立即加载新版，旧文件在下次安装/卸载时清理）。
 3. 调用 64 位 `regsvr32 /s` 执行 DLL 自注册：
    - COM 类 `{529D6494-4925-46AA-A966-EA9BD225A763}`，Apartment 线程模型；
    - TSF 类别 `GUID_TFCAT_TIP_KEYBOARD`；
    - 语言配置：中文（繁体，台湾）`0x0404`（配置 GUID `{371E2706-9033-47EA-BF6D-7A520C2951F3}`）与中文（简体，中国）`0x0804`（配置 GUID `{64C62EC6-9A2B-4FC9-8EEE-D3CE78AEFFC8}`）；
    - 通过 `input.dll!InstallLayoutOrTip` 把两个配置加入当前用户的输入法列表并启用（`RegisterProfile` 使用 `bEnabledByDefault=FALSE`），同时保留已有的其他输入法。卸载时使用 `InstallLayoutOrTip(..., 0x1)` 从用户列表移除。
+4. 在当前用户开始菜单程序目录创建“Conime 设置.lnk”快捷方式。
 
 启用步骤：
 
@@ -119,18 +134,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\uninstall.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\uninstall.ps1 -PurgeData
 ```
 
-卸载会反注册 COM/TSF 配置并删除安装目录中由脚本复制的三个文件；默认保留用户学习数据。
+卸载会反注册 COM/TSF 配置、删除开始菜单快捷方式与安装目录中由脚本复制的四个文件；默认保留用户学习数据与设置。
 
 ## 架构与文件
 
 ```
 windows/
-  CMakeLists.txt              复用 Android C++17 core.cpp，构建 conime_tsf.dll 与测试
+  CMakeLists.txt              复用 Android C++17 core.cpp，构建 conime_tsf.dll、conime_settings.exe 与测试
   assets/symbols.txt          全部符号（477 行，UTF-8）
   src/
     engine.h / engine.cpp     可移植注音输入状态机：缓冲、声调替换、自动上屏、
                               8×8 分页、Tab/方向键导航、符号面板、标点、学习、简繁模式
-    candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、缓存字体/画刷/画笔）
+    settings.h / settings.cpp 设置注册表读写（ScriptMode、CandidateFontSize）与变更广播
+    settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字大小滑块与预览）
+    candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、缓存字体/画刷/画笔）
     text_service.h/.cpp       TSF 文本服务：ITfTextInputProcessorEx、ITfKeyEventSink、
                               ITfThreadMgrEventSink、ITfCompositionSink、ITfEditSession
     register.cpp              DllRegisterServer / DllUnregisterServer（COM + TSF 配置）
@@ -141,7 +158,7 @@ windows/
     com_smoke.cpp             LoadLibrary + DllGetClassObject/QueryInterface/引用计数/卸载冒烟测试
   build.ps1                   查找 VS Build Tools、配置 Ninja 并构建/测试
   install.ps1 / uninstall.ps1 提权安装/卸载
-  set-script-mode.ps1         设置四简繁模式
+  set-script-mode.ps1         设置四简繁模式（与设置界面兼容，仍可使用）
 ```
 
 实现要点：
@@ -158,19 +175,22 @@ windows/
 已在本机（Windows 10/11 内核 10.0.26300，非管理员会话）完成：
 
 - `windows\build.ps1 -Test`：MSVC x64 Release 构建通过，无编译警告（工程源码）。
-- `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过。
+- `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式归一化检查。
 - `com_smoke`：DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过。
 - DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`。
+- 设置界面自动化验证：启动 `conime_settings.exe`，切换简繁单选项、拖动滑块、点击保存后，预览标签更新且 `HKCU\Software\Conime\IME` 的 `ScriptMode` / `CandidateFontSize` 正确写入；重新打开时能读取已保存值。
 
 **已在 Windows 记事本（新版 Notepad / RichEdit）完成真实端到端验证**：
 
-- 通过提权的 `windows\install.ps1` 安装到 `C:\Program Files\Conime`；`Win+Space` 切换到 Conime 后，记事本加载 `C:\Program Files\Conime\conime_tsf.dll`。
+- 通过提权的 `windows\install.ps1` 安装到 `C:\Program Files\Conime`（含 `conime_settings.exe` 与开始菜单快捷方式）；`Win+Space` 切换到 Conime 后，新启动的记事本加载 `C:\Program Files\Conime\conime_tsf.dll`。
 - 输入 `1` `u` `4` 显示组合文本 `ㄅㄧˋ` 与 8×8 候选窗（`1/5` 页），`Space` 上屏首选字并隐藏候选窗。
 - `Tab` 开始选字、方向键移动、`Space` 上屏所选候选；`-` 空闲输入 ㄦ、组字中 `=`/`-` 翻页；`Esc` 取消并清空组合文本。
 - `Shift+,` / `Shift+.` / `Shift+/` 直接输出 `,` `.` `?`；`Shift+Tab` 打开 8×8 符号面板（`1/8` 页，477 项），`Tab` + `Space` 上屏所选符号。
+- 简体模式（`sc`）下输入 `j` `4`（ㄨˋ），`Tab` `Tab` `Space` 上屏第二个候选“务”；候选窗隐藏。繁体模式候选为“物、務、誤……”，不含“务”。
+- 设置 `CandidateFontSize=27` 时候选窗实测 `508×520`（96 DPI）；在设置界面改为 `21` 并保存后，下一次组合实测 `412×424`，设置立即被输入法读取。
 
 仍建议在其他宿主中补充验证：
 
 1. 浏览器输入框（Chrome / Edge）与 Office：composition 文本替换、上屏无残留注音、无重复字符。
 2. 不同 DPI 缩放（100% / 150% / 200%）下候选窗的位置、尺寸，以及多显示器 / 任务栏遮挡时的定位。
-3. 切换窗口、最小化、Win+Space 切换输入法时的组合清理与候选窗隐藏。
+3. 切换窗口、最小化、Win+Space 切换输入法时的组合清理与候选窗隐藏（尤其组合未上屏时切换窗口）。

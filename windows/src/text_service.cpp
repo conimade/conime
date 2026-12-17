@@ -3,6 +3,7 @@
 #include <wrl/client.h>
 
 #include "text_service.h"
+#include "settings.h"
 #include "tsf_guids.h"
 
 #include <new>
@@ -186,6 +187,10 @@ HRESULT TextService::ActivateInternal(ITfThreadMgr* threadMgr, TfClientId client
         Deactivate();
         return E_FAIL;
     }
+    window_.SetSettingsChangedCallback([this]() {
+        engine_.ReloadScriptMode();
+        UpdateCandidateWindow();
+    });
 
     active_ = true;
     RefreshContextFromFocus();
@@ -255,6 +260,7 @@ STDMETHODIMP TextService::Deactivate() {
     }
     threadSinkCookie_ = TF_INVALID_COOKIE;
     context_.Reset();
+    window_.SetSettingsChangedCallback(nullptr);
     window_.Hide();
     window_.Destroy();
     engine_.Shutdown();
@@ -272,6 +278,7 @@ STDMETHODIMP TextService::OnSetFocus(BOOL foreground) {
     if (!foreground) {
         window_.Hide();
     } else {
+        engine_.ReloadScriptMode();
         UpdateCandidateWindow();
     }
     return S_OK;
@@ -300,6 +307,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM /
     *eaten = FALSE;
     if (!active_ || !engine_.IsInitialized()) return S_OK;
 
+    engine_.ReloadScriptMode();
     const KeyInput input = BuildKeyInput(wParam);
     if (!engine_.CanHandle(input)) return S_OK;
 

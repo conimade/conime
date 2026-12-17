@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,8 @@ public:
 
     void Update(const WindowState& state, const RECT* anchor);
     void Hide();
+    void ReloadSettings();
+    void SetSettingsChangedCallback(std::function<void()> callback);
 
 private:
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -45,6 +48,7 @@ private:
     int memHeight_ = 0;
 
     int dpi_ = 96;
+    int candidateFontSize_ = 21;
     int width_ = 0;
     int height_ = 0;
     int pad_ = 0;
@@ -72,6 +76,7 @@ private:
     int selected_ = 0;
     RECT anchor_{};
     bool hasAnchor_ = false;
+    std::function<void()> settingsChangedCallback_;
 };
 
 }  // namespace conime_win

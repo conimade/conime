@@ -16,7 +16,7 @@
 
 ## Windows 版（TSF）
 
-`windows/` 目录提供原生 C++ TSF 输入法 DLL，复用同一 C++17 字典核心与 `conime_core.bin`，候选窗为 8×8 网格（`Tab` / 方向键选择、`Space` 上屏、`-` / `=` 翻页、`Shift+Tab` 符号面板）。构建、安装与按键说明见 [windows/README.md](windows/README.md)。
+`windows/` 目录提供原生 C++ TSF 输入法 DLL，复用同一 C++17 字典核心与 `conime_core.bin`，候选窗为 8×8 网格（`Tab` / 方向键选择、`Space` 上屏、`-` / `=` 翻页、`Shift+Tab` 符号面板），并附带原生 Win32 设置界面（简繁四模式与候选字大小 14–30 px 调节）。构建、安装与按键说明见 [windows/README.md](windows/README.md)。
 
 ## 功能
 

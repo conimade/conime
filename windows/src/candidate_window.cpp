@@ -2,9 +2,11 @@
 
 #include "candidate_window.h"
 #include "engine.h"
+#include "settings.h"
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace conime_win {
 namespace {
@@ -59,6 +61,7 @@ bool CandidateWindow::Create(HINSTANCE instance) {
         Destroy();
         return false;
     }
+    candidateFontSize_ = LoadCandidateFontSize();
     UpdateMetrics(96);
     return true;
 }
@@ -112,10 +115,11 @@ void CandidateWindow::Destroy() {
 
 void CandidateWindow::UpdateMetrics(int dpi) {
     dpi_ = dpi > 0 ? dpi : 96;
+    const int scaledFont = Scale(candidateFontSize_, dpi_);
     pad_ = Scale(8, dpi_);
     gap_ = Scale(4, dpi_);
-    cellWidth_ = Scale(46, dpi_);
-    cellHeight_ = Scale(44, dpi_);
+    cellWidth_ = scaledFont * 2 + Scale(4, dpi_);
+    cellHeight_ = scaledFont * 2 + Scale(2, dpi_);
     headerHeight_ = Scale(24, dpi_);
     radius_ = Scale(12, dpi_);
     width_ = pad_ * 2 + kGridCols * cellWidth_ + (kGridCols - 1) * gap_;
@@ -131,7 +135,7 @@ void CandidateWindow::UpdateMetrics(int dpi) {
         headerFont_ = nullptr;
     }
     candidateFont_ = CreateFontW(
-        -Scale(21, dpi_), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        -scaledFont, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft JhengHei UI");
     headerFont_ = CreateFontW(
@@ -177,6 +181,7 @@ void CandidateWindow::Update(const WindowState& state, const RECT* anchor) {
         hasAnchor_ = true;
     }
 
+    ReloadSettings();
     const int dpi = GetDpiForWindow(hwnd_);
     if (dpi > 0 && dpi != dpi_) {
         UpdateMetrics(dpi);
@@ -190,6 +195,22 @@ void CandidateWindow::Hide() {
     if (hwnd_ != nullptr && IsWindowVisible(hwnd_)) {
         ShowWindow(hwnd_, SW_HIDE);
     }
+}
+
+void CandidateWindow::ReloadSettings() {
+    const int fontSize = LoadCandidateFontSize();
+    if (fontSize == candidateFontSize_) return;
+    candidateFontSize_ = fontSize;
+    if (hwnd_ == nullptr) return;
+    UpdateMetrics(dpi_);
+    if (visible_) {
+        PositionAndShow();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void CandidateWindow::SetSettingsChangedCallback(std::function<void()> callback) {
+    settingsChangedCallback_ = std::move(callback);
 }
 
 void CandidateWindow::PositionAndShow() {
@@ -312,6 +333,12 @@ LRESULT CALLBACK CandidateWindow::StaticWndProc(HWND hwnd, UINT message, WPARAM 
 }
 
 LRESULT CandidateWindow::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
+    const UINT settingsMessage = SettingsChangedMessage();
+    if (settingsMessage != 0 && message == settingsMessage) {
+        ReloadSettings();
+        if (settingsChangedCallback_) settingsChangedCallback_();
+        return 0;
+    }
     switch (message) {
         case WM_ERASEBKGND:
             return 1;

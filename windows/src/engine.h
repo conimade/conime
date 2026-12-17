@@ -59,6 +59,7 @@ public:
 
     ScriptMode GetScriptMode() const { return scriptMode_; }
     void SetScriptMode(ScriptMode mode);
+    void ReloadScriptMode();
 
     bool CanHandle(const KeyInput& in) const;
     EngineOutcome HandleKey(const KeyInput& in);

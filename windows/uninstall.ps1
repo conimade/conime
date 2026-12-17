@@ -41,7 +41,7 @@ if (Test-Path -LiteralPath $dllPath) {
     }
 }
 
-foreach ($file in @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt')) {
+foreach ($file in @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe')) {
     $path = Join-Path $InstallDir $file
     if (Test-Path -LiteralPath $path) {
         try {
@@ -52,8 +52,15 @@ foreach ($file in @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt')) {
     }
 }
 if (Test-Path -LiteralPath $InstallDir) {
-    Get-ChildItem -LiteralPath $InstallDir -Filter 'conime_tsf.dll.old-*' -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath $InstallDir -Filter '*.old-*' -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+}
+$startMenu = [Environment]::GetFolderPath('Programs')
+if ($startMenu) {
+    $shortcutPath = Join-Path $startMenu 'Conime 设置.lnk'
+    if (Test-Path -LiteralPath $shortcutPath) {
+        Remove-Item -LiteralPath $shortcutPath -Force -ErrorAction SilentlyContinue
+    }
 }
 if (Test-Path -LiteralPath $InstallDir) {
     $remaining = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)

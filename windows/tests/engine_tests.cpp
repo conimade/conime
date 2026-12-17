@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "settings.h"
 
 #include <windows.h>
 
@@ -58,6 +59,13 @@ const wchar_t kTone4[] = L"\u02CB";
 
 int wmain(int argc, wchar_t** argv) {
     using namespace conime_win;
+
+    CHECK(ClampCandidateFontSize(0) == kMinCandidateFontSize);
+    CHECK(ClampCandidateFontSize(21) == 21);
+    CHECK(ClampCandidateFontSize(999) == kMaxCandidateFontSize);
+    CHECK(NormalizeScriptMode(L"SC") == L"sc");
+    CHECK(NormalizeScriptMode(L"tc_sc") == L"tc_sc");
+    CHECK(NormalizeScriptMode(L"bogus") == L"tc");
 
     wchar_t tempPath[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tempPath);
@@ -491,6 +499,59 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(state.items != nullptr && (*state.items)[0] == simpDisplay);
             const EngineOutcome s2tOut = Press(s2t, VK_SPACE);
             CHECK(s2tOut.commitText == tradDisplay);
+        }
+
+        // ---------------------------------------------------------- simplified-only glyph "务"
+        {
+            auto findCandidate = [](const WindowState& state, const std::wstring& target) -> int {
+                if (state.items == nullptr) return -1;
+                for (size_t i = 0; i < state.items->size(); ++i) {
+                    if ((*state.items)[i] == target) return static_cast<int>(i);
+                }
+                return -1;
+            };
+            auto selectCandidate = [&](Engine& engine, const std::wstring& target) -> bool {
+                const WindowState state = engine.GetWindowState();
+                const int index = findCandidate(state, target);
+                if (index < 0 || index >= kPageSize) return false;
+                Press(engine, VK_TAB);
+                for (int i = 0; i < index; ++i) Press(engine, VK_RIGHT);
+                const WindowState selected = engine.GetWindowState();
+                return selected.selected == index && selected.items != nullptr &&
+                       (*selected.items)[static_cast<size_t>(selected.pageStart + index)] == target;
+            };
+
+            Engine sc;
+            CHECK(sc.Initialize(assetDir));
+            sc.SetScriptMode(ScriptMode::Simplified);
+            Type(sc, {'J', '4'});  // ㄨˋ
+            WindowState state = sc.GetWindowState();
+            CHECK(state.items != nullptr);
+            CHECK(findCandidate(state, L"务") >= 0);
+            CHECK(selectCandidate(sc, L"务"));
+            const EngineOutcome scOut = Press(sc, VK_SPACE);
+            CHECK(scOut.commitText == L"务");
+
+            Engine tc;
+            CHECK(tc.Initialize(assetDir));
+            tc.SetScriptMode(ScriptMode::Traditional);
+            Type(tc, {'J', '4'});
+            state = tc.GetWindowState();
+            CHECK(state.items != nullptr);
+            CHECK(findCandidate(state, L"务") < 0);
+            CHECK(findCandidate(state, L"務") >= 0);
+
+            Engine t2s;
+            CHECK(t2s.Initialize(assetDir));
+            t2s.SetScriptMode(ScriptMode::TraditionalToSimplified);
+            Type(t2s, {'J', '4'});
+            state = t2s.GetWindowState();
+            CHECK(state.items != nullptr);
+            CHECK(findCandidate(state, L"务") < 0);
+            CHECK(findCandidate(state, L"務") >= 0);
+            CHECK(selectCandidate(t2s, L"務"));
+            const EngineOutcome t2sOut = Press(t2s, VK_SPACE);
+            CHECK(t2sOut.commitText == L"务");
         }
 
         // ---------------------------------------------------------- learning round trip
