@@ -672,6 +672,33 @@ EngineOutcome Engine::HandleKey(const KeyInput& in) {
     return out;
 }
 
+EngineOutcome Engine::CommitAt(int localIndex) {
+    EngineOutcome out;
+    if (localIndex < 0 || localIndex >= kPageSize) return out;
+    if (symbolsOpen_) {
+        const int total = static_cast<int>(symbols_.size());
+        const int index = symbolPage_ * kPageSize + localIndex;
+        if (index < 0 || index >= total) return out;
+        out.commitText = symbols_[static_cast<size_t>(index)];
+        CloseSymbols();
+        out.eaten = true;
+        out.newBuffer = buffer_;
+        return out;
+    }
+    if (buffer_.empty() || candidates_.empty()) return out;
+    const int total = static_cast<int>(candidates_.size());
+    const int index = page_ * kPageSize + localIndex;
+    if (index < 0 || index >= total) return out;
+    selected_ = static_cast<size_t>(index);
+    const std::wstring display = candidates_[static_cast<size_t>(index)];
+    out.commitText = ToOutputText(display);
+    LearnDisplay(display);
+    ClearComposition();
+    out.eaten = true;
+    out.newBuffer = buffer_;
+    return out;
+}
+
 EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
     EngineOutcome out;
     if (in.ctrl || in.alt) return out;

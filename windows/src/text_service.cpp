@@ -191,6 +191,12 @@ HRESULT TextService::ActivateInternal(ITfThreadMgr* threadMgr, TfClientId client
         engine_.ReloadScriptMode();
         UpdateCandidateWindow();
     });
+    window_.SetItemClickedCallback([this](int index) {
+        const EngineOutcome outcome = engine_.CommitAt(index);
+        if (!outcome.eaten) return;
+        RequestEdit(outcome.commitText, outcome.newBuffer, !outcome.newBuffer.empty());
+        UpdateCandidateWindow();
+    });
     EnsureTrayRunning();
 
     active_ = true;
@@ -262,6 +268,7 @@ STDMETHODIMP TextService::Deactivate() {
     threadSinkCookie_ = TF_INVALID_COOKIE;
     context_.Reset();
     window_.SetSettingsChangedCallback(nullptr);
+    window_.SetItemClickedCallback(nullptr);
     window_.Hide();
     window_.Destroy();
     engine_.Shutdown();

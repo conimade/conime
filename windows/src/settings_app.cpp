@@ -3,7 +3,10 @@
 
 #include "settings.h"
 
+#include <algorithm>
+#include <cwchar>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -20,6 +23,7 @@ constexpr int IDC_FONT_SLIDER = 1010;
 constexpr int IDC_FONT_VALUE = 1011;
 constexpr int IDC_PREVIEW = 1012;
 constexpr int IDC_STATUS = 1013;
+constexpr int IDC_FONT_FAMILY = 1014;
 
 int Scale(int value, int dpi) {
     return MulDiv(value, dpi, 96);
@@ -34,14 +38,29 @@ struct AppState {
     HWND radioScTc = nullptr;
     HWND slider = nullptr;
     HWND fontValue = nullptr;
+    HWND fontCombo = nullptr;
     HWND preview = nullptr;
     HWND status = nullptr;
     HFONT uiFont = nullptr;
     HFONT previewFont = nullptr;
     int dpi = 96;
+    std::vector<std::wstring> fontFamilies;
 };
 
 AppState g_app;
+
+int CALLBACK CollectFontFamily(const LOGFONTW* logFont, const TEXTMETRICW*, DWORD,
+                               LPARAM lParam) {
+    auto* families = reinterpret_cast<std::vector<std::wstring>*>(lParam);
+    if (logFont == nullptr || families == nullptr) return 1;
+    const std::wstring name = logFont->lfFaceName;
+    if (name.empty() || name[0] == L'@') return 1;
+    for (const std::wstring& existing : *families) {
+        if (_wcsicmp(existing.c_str(), name.c_str()) == 0) return 1;
+    }
+    families->push_back(name);
+    return 1;
+}
 
 void SetControlFont(HWND control, HFONT font) {
     if (control != nullptr && font != nullptr) {
@@ -61,16 +80,60 @@ int SliderValue() {
     return static_cast<int>(SendMessageW(g_app.slider, TBM_GETPOS, 0, 0));
 }
 
+std::wstring SelectedFontFamily() {
+    if (g_app.fontCombo == nullptr) return kDefaultCandidateFontFamily;
+    const int index = static_cast<int>(SendMessageW(g_app.fontCombo, CB_GETCURSEL, 0, 0));
+    if (index >= 0 && index < static_cast<int>(g_app.fontFamilies.size())) {
+        return g_app.fontFamilies[static_cast<size_t>(index)];
+    }
+    return kDefaultCandidateFontFamily;
+}
+
+void PopulateFontFamilies(const std::wstring& selected) {
+    g_app.fontFamilies.clear();
+    HDC dc = g_app.window != nullptr ? GetDC(g_app.window) : nullptr;
+    if (dc != nullptr) {
+        LOGFONTW filter{};
+        filter.lfCharSet = DEFAULT_CHARSET;
+        EnumFontFamiliesExW(dc, &filter, CollectFontFamily,
+                            reinterpret_cast<LPARAM>(&g_app.fontFamilies), 0);
+        ReleaseDC(g_app.window, dc);
+    }
+    std::sort(g_app.fontFamilies.begin(), g_app.fontFamilies.end(),
+              [](const std::wstring& left, const std::wstring& right) {
+                  return _wcsicmp(left.c_str(), right.c_str()) < 0;
+              });
+    const std::wstring wanted = NormalizeCandidateFontFamily(selected);
+    int selectedIndex = -1;
+    for (size_t i = 0; i < g_app.fontFamilies.size(); ++i) {
+        if (_wcsicmp(g_app.fontFamilies[i].c_str(), wanted.c_str()) == 0) {
+            selectedIndex = static_cast<int>(i);
+            break;
+        }
+    }
+    if (selectedIndex < 0) {
+        g_app.fontFamilies.insert(g_app.fontFamilies.begin(), wanted);
+        selectedIndex = 0;
+    }
+    if (g_app.fontCombo == nullptr) return;
+    for (const std::wstring& family : g_app.fontFamilies) {
+        SendMessageW(g_app.fontCombo, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(family.c_str()));
+    }
+    SendMessageW(g_app.fontCombo, CB_SETCURSEL, static_cast<WPARAM>(selectedIndex), 0);
+}
+
 void UpdatePreview() {
     if (g_app.slider == nullptr || g_app.preview == nullptr) return;
     const int size = ClampCandidateFontSize(SliderValue());
     const std::wstring valueText = std::to_wstring(size) + L" px";
     SetWindowTextW(g_app.fontValue, valueText.c_str());
 
+    const std::wstring family = SelectedFontFamily();
     HFONT newFont = CreateFontW(
         -Scale(size, g_app.dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft JhengHei UI");
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, family.c_str());
     if (newFont != nullptr) {
         HFONT oldFont = g_app.previewFont;
         g_app.previewFont = newFont;
@@ -88,6 +151,7 @@ void SaveCurrentSettings() {
     AppSettings settings;
     settings.scriptMode = SelectedScriptMode();
     settings.candidateFontSize = ClampCandidateFontSize(SliderValue());
+    settings.candidateFontFamily = SelectedFontFamily();
     if (SaveSettings(settings)) {
         NotifySettingsChanged();
         SetWindowTextW(g_app.status, L"已保存，设置立即生效。");
@@ -128,17 +192,21 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
         L"提示：默认“繁体”模式不显示简体候选，因此找不到“务”等字；需要输入简体请选择“简体”或“繁简”。",
         SS_LEFT, 0, 20, 150, 440, 34);
 
-    add(L"BUTTON", L"候选字大小", BS_GROUPBOX, 0, 16, 192, 448, 138);
-    add(L"STATIC", L"候选字大小：", SS_LEFT, 0, 30, 220, 100, 20);
+    add(L"BUTTON", L"候选字外观", BS_GROUPBOX, 0, 16, 192, 448, 182);
+    add(L"STATIC", L"候选字体：", SS_LEFT, 0, 30, 220, 80, 20);
+    g_app.fontCombo = add(L"COMBOBOX", L"",
+                          CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                          IDC_FONT_FAMILY, 112, 216, 336, 240);
+    add(L"STATIC", L"候选字大小：", SS_LEFT, 0, 30, 260, 100, 20);
     g_app.slider = add(TRACKBAR_CLASSW, L"",
                        TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP,
-                       IDC_FONT_SLIDER, 128, 214, 250, 32);
-    g_app.fontValue = add(L"STATIC", L"21 px", SS_LEFT, IDC_FONT_VALUE, 386, 220, 60, 20);
+                       IDC_FONT_SLIDER, 128, 252, 250, 32);
+    g_app.fontValue = add(L"STATIC", L"21 px", SS_LEFT, IDC_FONT_VALUE, 386, 260, 60, 20);
     g_app.preview = add(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | WS_BORDER,
-                        IDC_PREVIEW, 30, 256, 420, 60);
-    g_app.status = add(L"STATIC", L"设置保存后立即生效。", SS_LEFT, IDC_STATUS, 16, 344, 448, 22);
-    add(L"BUTTON", L"保存", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 278, 376, 88, 30);
-    add(L"BUTTON", L"关闭", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 376, 376, 88, 30);
+                        IDC_PREVIEW, 30, 296, 420, 64);
+    g_app.status = add(L"STATIC", L"设置保存后立即生效。", SS_LEFT, IDC_STATUS, 16, 386, 448, 22);
+    add(L"BUTTON", L"保存", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 278, 420, 88, 30);
+    add(L"BUTTON", L"关闭", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 376, 420, 88, 30);
 
     if (g_app.slider != nullptr) {
         SendMessageW(g_app.slider, TBM_SETRANGE, TRUE,
@@ -156,6 +224,7 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
     else if (mode == L"sc_tc") selected = g_app.radioScTc;
     if (selected != nullptr) SendMessageW(selected, BM_SETCHECK, BST_CHECKED, 0);
 
+    PopulateFontFamilies(initial.candidateFontFamily);
     UpdatePreview();
 }
 
@@ -179,6 +248,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             const int id = LOWORD(wParam);
             if (id >= IDC_SCRIPT_SC && id <= IDC_SCRIPT_SC_TC) {
                 if (HIWORD(wParam) == BN_CLICKED) UpdatePreview();
+                return 0;
+            }
+            if (id == IDC_FONT_FAMILY) {
+                if (HIWORD(wParam) == CBN_SELCHANGE) UpdatePreview();
                 return 0;
             }
             if (id == IDOK) {
@@ -273,7 +346,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if (RegisterClassExW(&wc) == 0) return 1;
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rect{0, 0, Scale(480, g_app.dpi), Scale(420, g_app.dpi)};
+    RECT rect{0, 0, Scale(480, g_app.dpi), Scale(472, g_app.dpi)};
     AdjustWindowRectEx(&rect, style, FALSE, 0);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);

@@ -15,21 +15,26 @@ namespace conime_win {
 constexpr int kDefaultCandidateFontSize = 21;
 constexpr int kMinCandidateFontSize = 14;
 constexpr int kMaxCandidateFontSize = 30;
+constexpr wchar_t kDefaultCandidateFontFamily[] = L"Microsoft JhengHei UI";
 
 constexpr wchar_t kSettingsWindowClass[] = L"ConimeSettingsWindowClass";
 
 struct AppSettings {
     std::wstring scriptMode = L"tc";
     int candidateFontSize = kDefaultCandidateFontSize;
+    std::wstring candidateFontFamily = kDefaultCandidateFontFamily;
 };
 
 int ClampCandidateFontSize(int size);
 std::wstring NormalizeScriptMode(const std::wstring& value);
+std::wstring NormalizeCandidateFontFamily(const std::wstring& value);
 
 AppSettings LoadSettings();
 int LoadCandidateFontSize();
+std::wstring LoadCandidateFontFamily();
 bool SaveScriptMode(const std::wstring& value);
 bool SaveCandidateFontSize(int size);
+bool SaveCandidateFontFamily(const std::wstring& family);
 bool SaveSettings(const AppSettings& settings);
 
 UINT SettingsChangedMessage();

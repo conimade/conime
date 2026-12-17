@@ -62,6 +62,7 @@ bool CandidateWindow::Create(HINSTANCE instance) {
         return false;
     }
     candidateFontSize_ = LoadCandidateFontSize();
+    candidateFontFamily_ = LoadCandidateFontFamily();
     UpdateMetrics(96);
     return true;
 }
@@ -137,7 +138,9 @@ void CandidateWindow::UpdateMetrics(int dpi) {
     candidateFont_ = CreateFontW(
         -scaledFont, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft JhengHei UI");
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+        candidateFontFamily_.empty() ? kDefaultCandidateFontFamily
+                                     : candidateFontFamily_.c_str());
     headerFont_ = CreateFontW(
         -Scale(12, dpi_), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -199,8 +202,10 @@ void CandidateWindow::Hide() {
 
 void CandidateWindow::ReloadSettings() {
     const int fontSize = LoadCandidateFontSize();
-    if (fontSize == candidateFontSize_) return;
+    const std::wstring fontFamily = LoadCandidateFontFamily();
+    if (fontSize == candidateFontSize_ && fontFamily == candidateFontFamily_) return;
     candidateFontSize_ = fontSize;
+    candidateFontFamily_ = fontFamily;
     if (hwnd_ == nullptr) return;
     UpdateMetrics(dpi_);
     if (visible_) {
@@ -211,6 +216,10 @@ void CandidateWindow::ReloadSettings() {
 
 void CandidateWindow::SetSettingsChangedCallback(std::function<void()> callback) {
     settingsChangedCallback_ = std::move(callback);
+}
+
+void CandidateWindow::SetItemClickedCallback(std::function<void(int)> callback) {
+    itemClickedCallback_ = std::move(callback);
 }
 
 void CandidateWindow::PositionAndShow() {
@@ -351,6 +360,30 @@ LRESULT CandidateWindow::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
+        case WM_LBUTTONDOWN:
+            return 0;
+        case WM_LBUTTONUP: {
+            const int x = static_cast<short>(LOWORD(lParam));
+            const int y = static_cast<short>(HIWORD(lParam));
+            const int gridTop = pad_ + headerHeight_ + gap_;
+            for (int index = 0; index < itemCount_ && index < kPageSize; ++index) {
+                const int col = index % kGridCols;
+                const int row = index / kGridCols;
+                RECT cell{
+                    pad_ + col * (cellWidth_ + gap_),
+                    gridTop + row * (cellHeight_ + gap_),
+                    0,
+                    0};
+                cell.right = cell.left + cellWidth_;
+                cell.bottom = cell.top + cellHeight_;
+                if (x >= cell.left && x < cell.right &&
+                    y >= cell.top && y < cell.bottom) {
+                    if (itemClickedCallback_) itemClickedCallback_(index);
+                    break;
+                }
+            }
+            return 0;
+        }
         case WM_RBUTTONDOWN:
             return 0;
         case WM_RBUTTONUP:

@@ -66,6 +66,10 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(NormalizeScriptMode(L"SC") == L"sc");
     CHECK(NormalizeScriptMode(L"tc_sc") == L"tc_sc");
     CHECK(NormalizeScriptMode(L"bogus") == L"tc");
+    CHECK(NormalizeCandidateFontFamily(L"") == std::wstring(kDefaultCandidateFontFamily));
+    CHECK(NormalizeCandidateFontFamily(L"   ") == std::wstring(kDefaultCandidateFontFamily));
+    CHECK(NormalizeCandidateFontFamily(L"  SimSun  ") == L"SimSun");
+    CHECK(NormalizeCandidateFontFamily(std::wstring(64, L'A')).size() == LF_FACESIZE - 1);
 
     wchar_t tempPath[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tempPath);
@@ -409,6 +413,52 @@ int wmain(int argc, wchar_t** argv) {
             out = Press(engine, VK_TAB, true);
             CHECK(out.eaten);
             CHECK(!engine.IsSymbolsOpen());
+        }
+
+        // ---------------------------------------------------------- direct click commit
+        {
+            Press(engine, '1');
+            WindowState state = engine.GetWindowState();
+            CHECK(state.visible && !state.symbols && state.itemCount > 2);
+            const std::wstring chosen = (*state.items)[2];
+            EngineOutcome out = engine.CommitAt(2);
+            CHECK(out.eaten);
+            CHECK(out.commitText == chosen);
+            CHECK(out.newBuffer.empty());
+            CHECK(!engine.IsComposing());
+            CHECK(!engine.GetWindowState().visible);
+
+            // Invalid cells are ignored and keep the composition alive.
+            Press(engine, '1');
+            out = engine.CommitAt(64);
+            CHECK(!out.eaten);
+            CHECK(engine.IsComposing());
+            out = engine.CommitAt(-1);
+            CHECK(!out.eaten);
+            CHECK(engine.IsComposing());
+            Press(engine, VK_ESCAPE);
+
+            // Clicking on a later page uses the page offset.
+            Press(engine, '1');
+            Press(engine, VK_OEM_PLUS);
+            state = engine.GetWindowState();
+            CHECK(state.page == 1 && state.itemCount > 3);
+            const std::wstring secondPageChosen = (*state.items)[state.pageStart + 3];
+            out = engine.CommitAt(3);
+            CHECK(out.eaten);
+            CHECK(out.commitText == secondPageChosen);
+            CHECK(!engine.IsComposing());
+
+            // Clicking a symbol in the palette commits it and closes the palette.
+            Press(engine, VK_TAB, true);
+            state = engine.GetWindowState();
+            CHECK(engine.IsSymbolsOpen());
+            const std::wstring symbol = (*state.items)[state.pageStart + 5];
+            out = engine.CommitAt(5);
+            CHECK(out.eaten);
+            CHECK(out.commitText == symbol);
+            CHECK(!engine.IsSymbolsOpen());
+            CHECK(!engine.GetWindowState().visible);
         }
 
         // ---------------------------------------------------------- Shift punctuation

@@ -29,6 +29,7 @@ public:
     void Hide();
     void ReloadSettings();
     void SetSettingsChangedCallback(std::function<void()> callback);
+    void SetItemClickedCallback(std::function<void(int)> callback);
 
 private:
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -49,6 +50,7 @@ private:
 
     int dpi_ = 96;
     int candidateFontSize_ = 21;
+    std::wstring candidateFontFamily_ = L"Microsoft JhengHei UI";
     int width_ = 0;
     int height_ = 0;
     int pad_ = 0;
@@ -77,6 +79,7 @@ private:
     RECT anchor_{};
     bool hasAnchor_ = false;
     std::function<void()> settingsChangedCallback_;
+    std::function<void(int)> itemClickedCallback_;
 };
 
 }  // namespace conime_win

@@ -2,6 +2,7 @@
 
 #include <shellapi.h>
 
+#include <cwctype>
 #include <string>
 #include <vector>
 
@@ -11,6 +12,7 @@ namespace {
 constexpr wchar_t kSettingsKey[] = L"Software\\Conime\\IME";
 constexpr wchar_t kScriptModeValue[] = L"ScriptMode";
 constexpr wchar_t kCandidateFontSizeValue[] = L"CandidateFontSize";
+constexpr wchar_t kCandidateFontFamilyValue[] = L"CandidateFontFamily";
 constexpr wchar_t kSettingsChangedMessageName[] = L"ConimeSettingsChangedMessage";
 constexpr wchar_t kTrayMutexName[] = L"Local\\ConimeTraySingleton";
 
@@ -57,7 +59,8 @@ bool ReadDword(const wchar_t* name, DWORD& out) {
     return true;
 }
 
-bool WriteValues(const AppSettings& settings, bool writeScript, bool writeFont) {
+bool WriteValues(const AppSettings& settings, bool writeScript, bool writeFontSize,
+                 bool writeFontFamily) {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0,
                         KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
@@ -73,10 +76,19 @@ bool WriteValues(const AppSettings& settings, bool writeScript, bool writeFont) 
             ok = false;
         }
     }
-    if (writeFont) {
+    if (writeFontSize) {
         const DWORD value = static_cast<DWORD>(ClampCandidateFontSize(settings.candidateFontSize));
         if (RegSetValueExW(key, kCandidateFontSizeValue, 0, REG_DWORD,
                            reinterpret_cast<const BYTE*>(&value), sizeof(value)) !=
+            ERROR_SUCCESS) {
+            ok = false;
+        }
+    }
+    if (writeFontFamily) {
+        const std::wstring normalized = NormalizeCandidateFontFamily(settings.candidateFontFamily);
+        const DWORD bytes = static_cast<DWORD>((normalized.size() + 1) * sizeof(wchar_t));
+        if (RegSetValueExW(key, kCandidateFontFamilyValue, 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(normalized.c_str()), bytes) !=
             ERROR_SUCCESS) {
             ok = false;
         }
@@ -101,6 +113,17 @@ std::wstring NormalizeScriptMode(const std::wstring& value) {
     return L"tc";
 }
 
+std::wstring NormalizeCandidateFontFamily(const std::wstring& value) {
+    size_t start = 0;
+    size_t end = value.size();
+    while (start < end && iswspace(value[start])) ++start;
+    while (end > start && iswspace(value[end - 1])) --end;
+    std::wstring family = value.substr(start, end - start);
+    if (family.empty()) return kDefaultCandidateFontFamily;
+    if (family.size() >= LF_FACESIZE) family.resize(LF_FACESIZE - 1);
+    return family;
+}
+
 AppSettings LoadSettings() {
     AppSettings settings;
     std::wstring script;
@@ -115,6 +138,10 @@ AppSettings LoadSettings() {
             settings.candidateFontSize = ClampCandidateFontSize(static_cast<int>(font));
         }
     }
+    std::wstring fontFamily;
+    if (ReadString(kCandidateFontFamilyValue, fontFamily)) {
+        settings.candidateFontFamily = NormalizeCandidateFontFamily(fontFamily);
+    }
     return settings;
 }
 
@@ -125,20 +152,32 @@ int LoadCandidateFontSize() {
     return ClampCandidateFontSize(static_cast<int>(font));
 }
 
+std::wstring LoadCandidateFontFamily() {
+    std::wstring family;
+    if (!ReadString(kCandidateFontFamilyValue, family)) return kDefaultCandidateFontFamily;
+    return NormalizeCandidateFontFamily(family);
+}
+
 bool SaveScriptMode(const std::wstring& value) {
     AppSettings settings;
     settings.scriptMode = value;
-    return WriteValues(settings, true, false);
+    return WriteValues(settings, true, false, false);
 }
 
 bool SaveCandidateFontSize(int size) {
     AppSettings settings;
     settings.candidateFontSize = size;
-    return WriteValues(settings, false, true);
+    return WriteValues(settings, false, true, false);
+}
+
+bool SaveCandidateFontFamily(const std::wstring& family) {
+    AppSettings settings;
+    settings.candidateFontFamily = family;
+    return WriteValues(settings, false, false, true);
 }
 
 bool SaveSettings(const AppSettings& settings) {
-    return WriteValues(settings, true, true);
+    return WriteValues(settings, true, true, true);
 }
 
 UINT SettingsChangedMessage() {

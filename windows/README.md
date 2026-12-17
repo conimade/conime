@@ -39,6 +39,7 @@
 - `Backspace`：删除注音缓冲末尾一个符号；缓冲为空时透传给应用执行普通退格。
 - `Esc`：取消当前组合并清除组合文本；空闲时透传。
 - 空闲时 `Space`、`Enter`、`Backspace`、`Esc`、`Tab` 和普通字符均透传给应用。
+- 鼠标左键点击候选窗中的任意候选或符号面板中的任意符号：直接上屏该项并关闭窗口（无需先按 Tab 选中）；点击空白处无效果。
 - 鼠标右键点击候选窗或符号面板：打开“Conime 设置”窗口；候选窗不会抢占宿主焦点。
 
 ### 符号面板与标点
@@ -86,8 +87,9 @@
 安装后可从开始菜单、托盘图标右键或候选窗右键打开 **Conime 设置**，或直接运行 `C:\Program Files\Conime\conime_settings.exe`。原生 Win32 界面，无额外运行时：
 
 - **中文简繁模式**：简体 / 繁体（默认）/ 繁简 / 简繁四选一，带候选字形预览。
+- **候选字体**：下拉选择系统已安装字体（默认 `Microsoft JhengHei UI`，自动排除 `@` 竖排字体），实时预览。
 - **候选字大小**：14–30 逻辑像素（96 DPI 基准，默认 21），滑块实时预览，候选窗格子与字体同步缩放。
-- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode` 与 `CandidateFontSize`），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
+- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode`、`CandidateFontSize` 与 `CandidateFontFamily`），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
 - 支持高 DPI 系统缩放；可用 `Tab` 在控件间切换，`Enter` 保存，`Esc` 关闭。
 
 ## 构建
@@ -153,11 +155,11 @@ windows/
   assets/symbols.txt          全部符号（477 行，UTF-8）
   src/
     engine.h / engine.cpp     可移植注音输入状态机：缓冲、声调替换、自动上屏、
-                              8×8 分页、Tab/方向键导航、符号面板、标点、学习、简繁模式
-    settings.h / settings.cpp 设置注册表读写（ScriptMode、CandidateFontSize）、变更广播、打开设置与托盘助手
-    settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字大小滑块与预览，单实例）
+                              8×8 分页、Tab/方向键导航、鼠标点击直上屏、符号面板、标点、学习、简繁模式
+    settings.h / settings.cpp 设置注册表读写（ScriptMode、CandidateFontSize、CandidateFontFamily）、变更广播、打开设置与托盘助手
+    settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字体下拉、候选字大小滑块与预览，单实例）
     tray_app.cpp              通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）
-    candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、右键打开设置）
+    candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、左键点字上屏、右键打开设置）
     text_service.h/.cpp       TSF 文本服务：ITfTextInputProcessorEx、ITfKeyEventSink、
                               ITfThreadMgrEventSink、ITfCompositionSink、ITfEditSession
     register.cpp              DllRegisterServer / DllUnregisterServer（COM + TSF 配置）
@@ -186,10 +188,10 @@ windows/
 已在本机（Windows 10/11 内核 10.0.26300，非管理员会话）完成：
 
 - `windows\build.ps1 -Test`：MSVC x64 Release 构建通过，无编译警告（工程源码）。
-- `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式归一化检查。
+- `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式/字体名归一化检查。
 - `com_smoke`：DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过。
 - DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`。
-- 设置界面自动化验证：启动 `conime_settings.exe`，切换简繁单选项、拖动滑块、点击保存后，预览标签更新且 `HKCU\Software\Conime\IME` 的 `ScriptMode` / `CandidateFontSize` 正确写入；重新打开时能读取已保存值。
+- 设置界面自动化验证：启动 `conime_settings.exe`，切换简繁单选项、拖动滑块、点击保存后，预览标签更新且 `HKCU\Software\Conime\IME` 的 `ScriptMode` / `CandidateFontSize` / `CandidateFontFamily` 正确写入；重新打开时能读取已保存值。
 
 **已在 Windows 记事本（新版 Notepad / RichEdit）完成真实端到端验证**：
 

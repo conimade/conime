@@ -63,6 +63,9 @@ public:
 
     bool CanHandle(const KeyInput& in) const;
     EngineOutcome HandleKey(const KeyInput& in);
+    // Commits the item at the given page-local cell index (0..63) directly,
+    // for mouse clicks on the candidate/symbol grid.
+    EngineOutcome CommitAt(int localIndex);
     WindowState GetWindowState() const;
     void Reset();
 
