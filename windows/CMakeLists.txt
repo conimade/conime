@@ -115,7 +115,7 @@ target_compile_definitions(conime_settings PRIVATE
     WINVER=0x0A00 _WIN32_WINNT=0x0A00
 )
 target_compile_options(conime_settings PRIVATE /O2 /W4 /permissive- /utf-8)
-target_link_libraries(conime_settings PRIVATE conime_config comctl32 user32 gdi32 advapi32)
+target_link_libraries(conime_settings PRIVATE conime_config comctl32 comdlg32 user32 gdi32 advapi32)
 set_target_properties(conime_settings PROPERTIES
     OUTPUT_NAME "conime_settings"
     PREFIX ""

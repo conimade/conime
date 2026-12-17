@@ -76,6 +76,8 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(NextVirtualKeyColor(5) == 6);
     CHECK(NextVirtualKeyColor(6) == 0);
     CHECK(NextVirtualKeyColor(7) == 0);
+    CHECK(NormalizeCandidateBadgeColor(RGB(1, 2, 3)) == RGB(1, 2, 3));
+    CHECK((NormalizeCandidateBadgeColor(0xAA123456u) & 0xFF000000u) == 0);
 
     wchar_t tempPath[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tempPath);
@@ -288,10 +290,12 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(engine.Buffer() == std::wstring(kㄅ) + kㄧ);
             EngineOutcome out = Press(engine, VK_BACK);
             CHECK(out.eaten);
+            CHECK(out.removedKey == 'U');
             CHECK(engine.Buffer() == std::wstring(kㄅ));
             CHECK(engine.GetWindowState().visible);
             out = Press(engine, VK_BACK);
             CHECK(out.eaten);
+            CHECK(out.removedKey == '1');
             CHECK(!engine.IsComposing());
             CHECK(!engine.GetWindowState().visible);
             out = Press(engine, VK_BACK);
@@ -304,6 +308,78 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(!engine.IsComposing());
             out = Press(engine, VK_ESCAPE);
             CHECK(!out.eaten);
+        }
+
+        // ---------------------------------------------------------- Shift+digit badge selection
+        {
+            Press(engine, '1');
+            WindowState state = engine.GetWindowState();
+            CHECK(state.visible && !state.symbols && state.itemCount == 64);
+            const std::wstring item16 = (*state.items)[state.pageStart + 15];
+            EngineOutcome out = engine.HandleKey(Key('1', true));
+            CHECK(out.eaten);
+            CHECK(out.badgeInput);
+            CHECK(out.commitText.empty());
+            CHECK(engine.HasPendingBadge());
+            out = engine.HandleKey(Key('6', true));
+            CHECK(out.eaten);
+            CHECK(out.badgeInput);
+            CHECK(out.commitText == item16);
+            CHECK(!engine.IsComposing());
+            CHECK(!engine.HasPendingBadge());
+
+            // A single digit 1-6 stays pending so it can become a tens digit;
+            // releasing Shift / timer commits the pending single-digit choice.
+            Press(engine, '1');
+            state = engine.GetWindowState();
+            const std::wstring item2 = (*state.items)[state.pageStart + 1];
+            out = Press(engine, '2', true);
+            CHECK(out.eaten && out.badgeInput && out.commitText.empty());
+            CHECK(engine.HasPendingBadge());
+            out = engine.CommitPendingBadge();
+            CHECK(out.eaten);
+            CHECK(out.commitText == item2);
+            CHECK(!engine.IsComposing());
+
+            // 7-9 cannot start a two-digit badge (max 64) and commit directly.
+            Press(engine, '1');
+            state = engine.GetWindowState();
+            const std::wstring item8 = (*state.items)[state.pageStart + 7];
+            out = Press(engine, '8', true);
+            CHECK(out.eaten && out.commitText == item8);
+            CHECK(!engine.IsComposing());
+
+            // Values above 64 are ignored and leave the composition open.
+            Press(engine, '1');
+            out = Press(engine, '6', true);
+            CHECK(out.eaten && out.commitText.empty() && engine.HasPendingBadge());
+            out = Press(engine, '5', true);
+            CHECK(out.eaten && out.commitText.empty());
+            CHECK(engine.IsComposing());
+            CHECK(!engine.HasPendingBadge());
+            CHECK(!engine.CommitPendingBadge().eaten);
+            Press(engine, VK_ESCAPE);
+
+            // Space confirms a pending single-digit badge selection.
+            Press(engine, '1');
+            state = engine.GetWindowState();
+            const std::wstring item3 = (*state.items)[state.pageStart + 2];
+            out = Press(engine, '3', true);
+            CHECK(out.commitText.empty() && engine.HasPendingBadge());
+            out = Press(engine, VK_SPACE);
+            CHECK(out.eaten && out.commitText == item3);
+            CHECK(!engine.IsComposing());
+
+            // The symbol palette shares the 64-cell badge numbering.
+            Press(engine, VK_TAB, true);
+            state = engine.GetWindowState();
+            CHECK(engine.IsSymbolsOpen() && state.symbols);
+            const std::wstring symbol16 = (*state.items)[15];
+            out = Press(engine, '1', true);
+            CHECK(out.commitText.empty());
+            out = Press(engine, '6', true);
+            CHECK(out.eaten && out.commitText == symbol16);
+            CHECK(!engine.IsSymbolsOpen());
         }
 
         // ---------------------------------------------------------- symbols palette

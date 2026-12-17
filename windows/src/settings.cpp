@@ -13,6 +13,7 @@ constexpr wchar_t kSettingsKey[] = L"Software\\Conime\\IME";
 constexpr wchar_t kScriptModeValue[] = L"ScriptMode";
 constexpr wchar_t kCandidateFontSizeValue[] = L"CandidateFontSize";
 constexpr wchar_t kCandidateFontFamilyValue[] = L"CandidateFontFamily";
+constexpr wchar_t kCandidateBadgeColorValue[] = L"CandidateBadgeColor";
 constexpr wchar_t kShowVirtualKeyboardValue[] = L"ShowVirtualKeyboard";
 constexpr wchar_t kSettingsChangedMessageName[] = L"ConimeSettingsChangedMessage";
 constexpr wchar_t kTrayMutexName[] = L"Local\\ConimeTraySingleton";
@@ -61,7 +62,7 @@ bool ReadDword(const wchar_t* name, DWORD& out) {
 }
 
 bool WriteValues(const AppSettings& settings, bool writeScript, bool writeFontSize,
-                 bool writeFontFamily, bool writeVirtualKeyboard) {
+                 bool writeFontFamily, bool writeBadgeColor, bool writeVirtualKeyboard) {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0,
                         KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
@@ -94,6 +95,14 @@ bool WriteValues(const AppSettings& settings, bool writeScript, bool writeFontSi
             ok = false;
         }
     }
+    if (writeBadgeColor) {
+        const DWORD value = static_cast<DWORD>(NormalizeCandidateBadgeColor(settings.candidateBadgeColor));
+        if (RegSetValueExW(key, kCandidateBadgeColorValue, 0, REG_DWORD,
+                           reinterpret_cast<const BYTE*>(&value), sizeof(value)) !=
+            ERROR_SUCCESS) {
+            ok = false;
+        }
+    }
     if (writeVirtualKeyboard) {
         const DWORD value = settings.showVirtualKeyboard ? 1 : 0;
         if (RegSetValueExW(key, kShowVirtualKeyboardValue, 0, REG_DWORD,
@@ -120,6 +129,10 @@ std::wstring NormalizeScriptMode(const std::wstring& value) {
     if (_wcsicmp(value.c_str(), L"tc_sc") == 0) return L"tc_sc";
     if (_wcsicmp(value.c_str(), L"sc_tc") == 0) return L"sc_tc";
     return L"tc";
+}
+
+COLORREF NormalizeCandidateBadgeColor(COLORREF value) {
+    return value & 0x00FFFFFFu;
 }
 
 std::wstring NormalizeCandidateFontFamily(const std::wstring& value) {
@@ -151,6 +164,11 @@ AppSettings LoadSettings() {
     if (ReadString(kCandidateFontFamilyValue, fontFamily)) {
         settings.candidateFontFamily = NormalizeCandidateFontFamily(fontFamily);
     }
+    DWORD badgeColor = 0;
+    if (ReadDword(kCandidateBadgeColorValue, badgeColor)) {
+        settings.candidateBadgeColor =
+            NormalizeCandidateBadgeColor(static_cast<COLORREF>(badgeColor));
+    }
     DWORD showVirtualKeyboard = 0;
     if (ReadDword(kShowVirtualKeyboardValue, showVirtualKeyboard)) {
         settings.showVirtualKeyboard = showVirtualKeyboard != 0;
@@ -171,6 +189,12 @@ std::wstring LoadCandidateFontFamily() {
     return NormalizeCandidateFontFamily(family);
 }
 
+COLORREF LoadCandidateBadgeColor() {
+    DWORD value = 0;
+    if (!ReadDword(kCandidateBadgeColorValue, value)) return kDefaultCandidateBadgeColor;
+    return NormalizeCandidateBadgeColor(static_cast<COLORREF>(value));
+}
+
 bool LoadShowVirtualKeyboard() {
     DWORD value = 0;
     if (!ReadDword(kShowVirtualKeyboardValue, value)) return false;
@@ -180,29 +204,35 @@ bool LoadShowVirtualKeyboard() {
 bool SaveScriptMode(const std::wstring& value) {
     AppSettings settings;
     settings.scriptMode = value;
-    return WriteValues(settings, true, false, false, false);
+    return WriteValues(settings, true, false, false, false, false);
 }
 
 bool SaveCandidateFontSize(int size) {
     AppSettings settings;
     settings.candidateFontSize = size;
-    return WriteValues(settings, false, true, false, false);
+    return WriteValues(settings, false, true, false, false, false);
 }
 
 bool SaveCandidateFontFamily(const std::wstring& family) {
     AppSettings settings;
     settings.candidateFontFamily = family;
-    return WriteValues(settings, false, false, true, false);
+    return WriteValues(settings, false, false, true, false, false);
+}
+
+bool SaveCandidateBadgeColor(COLORREF color) {
+    AppSettings settings;
+    settings.candidateBadgeColor = color;
+    return WriteValues(settings, false, false, false, true, false);
 }
 
 bool SaveShowVirtualKeyboard(bool show) {
     AppSettings settings;
     settings.showVirtualKeyboard = show;
-    return WriteValues(settings, false, false, false, true);
+    return WriteValues(settings, false, false, false, false, true);
 }
 
 bool SaveSettings(const AppSettings& settings) {
-    return WriteValues(settings, true, true, true, true);
+    return WriteValues(settings, true, true, true, true, true);
 }
 
 UINT SettingsChangedMessage() {

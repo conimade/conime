@@ -163,6 +163,7 @@ void Engine::Shutdown() {
     viewSize_ = 0;
     initialized_ = false;
     buffer_.clear();
+    symbolKeys_.clear();
     candidates_.clear();
     symbols_.clear();
     learned_.clear();
@@ -466,10 +467,12 @@ bool Engine::TrySetRawBuffer(const std::wstring& next) {
 
 void Engine::ClearComposition() {
     buffer_.clear();
+    symbolKeys_.clear();
     candidates_.clear();
     selected_ = 0;
     page_ = 0;
     navActive_ = false;
+    badgeNumber_ = 0;
 }
 
 void Engine::ResetNavigation() {
@@ -523,7 +526,7 @@ void Engine::LearnDisplay(const std::wstring& display) {
     SaveLearned();
 }
 
-void Engine::HandleSymbol(const std::wstring& symbol, EngineOutcome& out) {
+void Engine::HandleSymbol(const std::wstring& symbol, uint32_t vk, EngineOutcome& out) {
     out.eaten = true;
     if (symbol.empty()) return;
     const bool tone = IsTone(symbol);
@@ -544,7 +547,7 @@ void Engine::HandleSymbol(const std::wstring& symbol, EngineOutcome& out) {
         if (tone) return;
         // Like the on-screen zhuyin engine, a starting final is accepted even
         // when no syllable currently begins with it (for example ㄝ).
-        TrySetRawBuffer(symbol);
+        if (TrySetRawBuffer(symbol)) symbolKeys_.push_back(vk);
         return;
     }
 
@@ -554,31 +557,40 @@ void Engine::HandleSymbol(const std::wstring& symbol, EngineOutcome& out) {
             std::wstring next = buffer_;
             next.pop_back();
             next += symbol;
-            TrySetBuffer(next);
+            if (TrySetBuffer(next)) {
+                if (symbolKeys_.empty()) symbolKeys_.push_back(vk);
+                else symbolKeys_.back() = vk;
+            }
             return;
         }
         out.commitText = finalizeCurrent();
-        if (!TrySetBuffer(symbol)) ClearComposition();
+        if (TrySetBuffer(symbol)) symbolKeys_.push_back(vk);
+        else ClearComposition();
         return;
     }
 
     if (tone) {
         const std::wstring next = buffer_ + symbol;
         // A tone is only appended when the completed syllable has candidates.
-        TrySetToneBuffer(next);
+        if (TrySetToneBuffer(next)) symbolKeys_.push_back(vk);
         return;
     }
 
     if (IsInitial(symbol)) {
         out.commitText = finalizeCurrent();
-        if (!TrySetRawBuffer(symbol)) ClearComposition();
+        if (TrySetRawBuffer(symbol)) symbolKeys_.push_back(vk);
+        else ClearComposition();
         return;
     }
 
     const std::wstring next = buffer_ + symbol;
-    if (TrySetBuffer(next)) return;
+    if (TrySetBuffer(next)) {
+        symbolKeys_.push_back(vk);
+        return;
+    }
     out.commitText = finalizeCurrent();
-    if (!TrySetBuffer(symbol)) ClearComposition();
+    if (TrySetBuffer(symbol)) symbolKeys_.push_back(vk);
+    else ClearComposition();
 }
 
 void Engine::MoveCandidateSelection(int dx, int dy) {
@@ -631,6 +643,7 @@ void Engine::OpenSymbols() {
     symbolPage_ = 0;
     symbolSelected_ = 0;
     symbolNavActive_ = false;
+    badgeNumber_ = 0;
 }
 
 void Engine::CloseSymbols() {
@@ -638,6 +651,7 @@ void Engine::CloseSymbols() {
     symbolPage_ = 0;
     symbolSelected_ = 0;
     symbolNavActive_ = false;
+    badgeNumber_ = 0;
 }
 
 void Engine::Reset() {
@@ -647,6 +661,7 @@ void Engine::Reset() {
 
 bool Engine::CanHandle(const KeyInput& in) const {
     if (in.ctrl || in.alt) return false;
+    if (in.shift && IsDigitKey(in.vk) && HasVisibleGrid()) return true;
     if (in.shift && in.vk == VK_TAB) return true;
     if (symbolsOpen_) return true;
     if (in.shift && (in.vk == VK_OEM_COMMA || in.vk == VK_OEM_PERIOD || in.vk == VK_OEM_2)) {
@@ -669,6 +684,51 @@ bool Engine::CanHandle(const KeyInput& in) const {
 EngineOutcome Engine::HandleKey(const KeyInput& in) {
     EngineOutcome out = HandleKeyInternal(in);
     if (out.eaten) out.newBuffer = buffer_;
+    return out;
+}
+
+bool Engine::HasVisibleGrid() const {
+    return symbolsOpen_ || (!buffer_.empty() && !candidates_.empty());
+}
+
+bool Engine::IsDigitKey(uint32_t vk) {
+    return vk >= '0' && vk <= '9';
+}
+
+void Engine::HandleBadgeDigit(uint32_t vk, EngineOutcome& out) {
+    out.eaten = true;
+    out.badgeInput = true;
+    const int digit = static_cast<int>(vk - '0');
+    if (badgeNumber_ == 0) {
+        if (digit == 0) return;
+        // 7, 8 and 9 cannot start a two-digit badge (the maximum is 64).
+        if (digit >= 7) {
+            EngineOutcome commit = CommitAt(digit - 1);
+            commit.eaten = true;
+            commit.badgeInput = true;
+            out = commit;
+            return;
+        }
+        badgeNumber_ = digit;
+        return;
+    }
+    const int value = badgeNumber_ * 10 + digit;
+    badgeNumber_ = 0;
+    if (value >= 1 && value <= kPageSize) {
+        EngineOutcome commit = CommitAt(value - 1);
+        commit.eaten = true;
+        commit.badgeInput = true;
+        out = commit;
+    }
+}
+
+EngineOutcome Engine::CommitPendingBadge() {
+    EngineOutcome out;
+    const int value = badgeNumber_;
+    badgeNumber_ = 0;
+    if (value < 1 || value > kPageSize) return out;
+    out = CommitAt(value - 1);
+    if (out.eaten) out.badgeInput = true;
     return out;
 }
 
@@ -702,6 +762,17 @@ EngineOutcome Engine::CommitAt(int localIndex) {
 EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
     EngineOutcome out;
     if (in.ctrl || in.alt) return out;
+
+    if (in.shift && IsDigitKey(in.vk) && HasVisibleGrid()) {
+        HandleBadgeDigit(in.vk, out);
+        return out;
+    }
+    if (badgeNumber_ > 0 && HasVisibleGrid() &&
+        (in.vk == VK_SPACE || in.vk == VK_RETURN)) {
+        out = CommitPendingBadge();
+        return out;
+    }
+    badgeNumber_ = 0;
 
     if (symbolsOpen_) {
         if (in.shift && in.vk == VK_TAB) {
@@ -801,6 +872,8 @@ EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
 
     if (in.vk == VK_BACK) {
         if (buffer_.empty()) return out;
+        out.removedKey = symbolKeys_.empty() ? 0 : symbolKeys_.back();
+        if (!symbolKeys_.empty()) symbolKeys_.pop_back();
         buffer_.pop_back();
         if (buffer_.empty()) {
             ClearComposition();
@@ -890,7 +963,7 @@ EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
 
     std::wstring symbol;
     if (MapBopomofo(in.vk, symbol)) {
-        HandleSymbol(symbol, out);
+        HandleSymbol(symbol, in.vk, out);
         return out;
     }
     return out;

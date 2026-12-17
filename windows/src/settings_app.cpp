@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
 
 #include "settings.h"
 
@@ -25,6 +26,8 @@ constexpr int IDC_PREVIEW = 1012;
 constexpr int IDC_STATUS = 1013;
 constexpr int IDC_FONT_FAMILY = 1014;
 constexpr int IDC_VIRTUAL_KEYBOARD = 1015;
+constexpr int IDC_BADGE_COLOR = 1016;
+constexpr int IDC_BADGE_SWATCH = 1017;
 
 int Scale(int value, int dpi) {
     return MulDiv(value, dpi, 96);
@@ -42,9 +45,14 @@ struct AppState {
     HWND fontCombo = nullptr;
     HWND preview = nullptr;
     HWND virtualKeyboardCheck = nullptr;
+    HWND badgeColorButton = nullptr;
+    HWND badgeSwatch = nullptr;
     HWND status = nullptr;
     HFONT uiFont = nullptr;
     HFONT previewFont = nullptr;
+    HBRUSH badgeBrush = nullptr;
+    COLORREF badgeColor = kDefaultCandidateBadgeColor;
+    COLORREF customColors[16] = {};
     int dpi = 96;
     std::vector<std::wstring> fontFamilies;
 };
@@ -125,6 +133,40 @@ void PopulateFontFamilies(const std::wstring& selected) {
     SendMessageW(g_app.fontCombo, CB_SETCURSEL, static_cast<WPARAM>(selectedIndex), 0);
 }
 
+std::wstring BadgeColorText(COLORREF color) {
+    wchar_t buffer[16] = {};
+    swprintf_s(buffer, L"#%02X%02X%02X", GetRValue(color), GetGValue(color),
+               GetBValue(color));
+    return buffer;
+}
+
+void UpdateBadgeSwatch() {
+    if (g_app.badgeSwatch != nullptr) {
+        const std::wstring text = BadgeColorText(g_app.badgeColor);
+        SetWindowTextW(g_app.badgeSwatch, text.c_str());
+    }
+    if (g_app.badgeBrush != nullptr) {
+        DeleteObject(g_app.badgeBrush);
+        g_app.badgeBrush = nullptr;
+    }
+    g_app.badgeBrush = CreateSolidBrush(g_app.badgeColor);
+    if (g_app.badgeSwatch != nullptr) {
+        InvalidateRect(g_app.badgeSwatch, nullptr, TRUE);
+    }
+}
+
+void ChooseBadgeColor(HWND owner) {
+    CHOOSECOLORW chooser{};
+    chooser.lStructSize = sizeof(chooser);
+    chooser.hwndOwner = owner;
+    chooser.rgbResult = g_app.badgeColor;
+    chooser.lpCustColors = g_app.customColors;
+    chooser.Flags = CC_FULLOPEN | CC_RGBINIT;
+    if (!ChooseColorW(&chooser)) return;
+    g_app.badgeColor = NormalizeCandidateBadgeColor(chooser.rgbResult);
+    UpdateBadgeSwatch();
+}
+
 void UpdatePreview() {
     if (g_app.slider == nullptr || g_app.preview == nullptr) return;
     const int size = ClampCandidateFontSize(SliderValue());
@@ -154,6 +196,7 @@ void SaveCurrentSettings() {
     settings.scriptMode = SelectedScriptMode();
     settings.candidateFontSize = ClampCandidateFontSize(SliderValue());
     settings.candidateFontFamily = SelectedFontFamily();
+    settings.candidateBadgeColor = NormalizeCandidateBadgeColor(g_app.badgeColor);
     settings.showVirtualKeyboard =
         g_app.virtualKeyboardCheck != nullptr &&
         SendMessageW(g_app.virtualKeyboardCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -197,7 +240,7 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
         L"提示：默认“繁体”模式不显示简体候选，因此找不到“务”等字；需要输入简体请选择“简体”或“繁简”。",
         SS_LEFT, 0, 20, 150, 440, 34);
 
-    add(L"BUTTON", L"候选字外观", BS_GROUPBOX, 0, 16, 192, 448, 182);
+    add(L"BUTTON", L"候选字外观", BS_GROUPBOX, 0, 16, 192, 448, 214);
     add(L"STATIC", L"候选字体：", SS_LEFT, 0, 30, 220, 80, 20);
     g_app.fontCombo = add(L"COMBOBOX", L"",
                           CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
@@ -209,12 +252,18 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
     g_app.fontValue = add(L"STATIC", L"21 px", SS_LEFT, IDC_FONT_VALUE, 386, 260, 60, 20);
     g_app.preview = add(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | WS_BORDER,
                         IDC_PREVIEW, 30, 296, 420, 64);
+    add(L"STATIC", L"候选角标颜色：", SS_LEFT, 0, 30, 370, 108, 20);
+    g_app.badgeColorButton = add(L"BUTTON", L"选择颜色…", BS_PUSHBUTTON | WS_TABSTOP,
+                                 IDC_BADGE_COLOR, 144, 364, 100, 26);
+    g_app.badgeSwatch = add(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | WS_BORDER,
+                            IDC_BADGE_SWATCH, 254, 366, 72, 22);
+    add(L"STATIC", L"数字 1–64 角标", SS_LEFT, 0, 334, 370, 120, 20);
     g_app.virtualKeyboardCheck = add(
         L"BUTTON", L"展示虚拟键盘（候选窗上方显示按键，按键按色表循环高亮）",
-        BS_AUTOCHECKBOX | WS_TABSTOP, IDC_VIRTUAL_KEYBOARD, 30, 382, 420, 24);
-    g_app.status = add(L"STATIC", L"设置保存后立即生效。", SS_LEFT, IDC_STATUS, 16, 414, 448, 22);
-    add(L"BUTTON", L"保存", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 278, 448, 88, 30);
-    add(L"BUTTON", L"关闭", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 376, 448, 88, 30);
+        BS_AUTOCHECKBOX | WS_TABSTOP, IDC_VIRTUAL_KEYBOARD, 30, 414, 420, 24);
+    g_app.status = add(L"STATIC", L"设置保存后立即生效。", SS_LEFT, IDC_STATUS, 16, 444, 448, 22);
+    add(L"BUTTON", L"保存", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 278, 476, 88, 30);
+    add(L"BUTTON", L"关闭", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 376, 476, 88, 30);
 
     if (g_app.slider != nullptr) {
         SendMessageW(g_app.slider, TBM_SETRANGE, TRUE,
@@ -237,6 +286,8 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
         SendMessageW(g_app.virtualKeyboardCheck, BM_SETCHECK,
                      initial.showVirtualKeyboard ? BST_CHECKED : BST_UNCHECKED, 0);
     }
+    g_app.badgeColor = NormalizeCandidateBadgeColor(initial.candidateBadgeColor);
+    UpdateBadgeSwatch();
     UpdatePreview();
 }
 
@@ -254,6 +305,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 DeleteObject(g_app.uiFont);
                 g_app.uiFont = nullptr;
             }
+            if (g_app.badgeBrush != nullptr) {
+                DeleteObject(g_app.badgeBrush);
+                g_app.badgeBrush = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
         case WM_COMMAND: {
@@ -264,6 +319,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             }
             if (id == IDC_FONT_FAMILY) {
                 if (HIWORD(wParam) == CBN_SELCHANGE) UpdatePreview();
+                return 0;
+            }
+            if (id == IDC_BADGE_COLOR && HIWORD(wParam) == BN_CLICKED) {
+                ChooseBadgeColor(hwnd);
                 return 0;
             }
             if (id == IDOK) {
@@ -288,6 +347,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 SetBkMode(dc, OPAQUE);
                 SetBkColor(dc, RGB(255, 255, 255));
                 return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
+            }
+            if (control != nullptr && GetDlgCtrlID(control) == IDC_BADGE_SWATCH &&
+                g_app.badgeBrush != nullptr) {
+                const int luminance = (GetRValue(g_app.badgeColor) * 299 +
+                                       GetGValue(g_app.badgeColor) * 587 +
+                                       GetBValue(g_app.badgeColor) * 114) /
+                                      1000;
+                SetBkMode(dc, OPAQUE);
+                SetBkColor(dc, g_app.badgeColor);
+                SetTextColor(dc, luminance > 150 ? RGB(0, 0, 0) : RGB(255, 255, 255));
+                return reinterpret_cast<LRESULT>(g_app.badgeBrush);
             }
             SetBkMode(dc, TRANSPARENT);
             return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
@@ -358,7 +428,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if (RegisterClassExW(&wc) == 0) return 1;
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rect{0, 0, Scale(480, g_app.dpi), Scale(500, g_app.dpi)};
+    RECT rect{0, 0, Scale(480, g_app.dpi), Scale(528, g_app.dpi)};
     AdjustWindowRectEx(&rect, style, FALSE, 0);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);

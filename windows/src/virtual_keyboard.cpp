@@ -253,8 +253,23 @@ bool VirtualKeyboard::Create(HINSTANCE instance) {
 void VirtualKeyboard::ResetHighlights() {
     colorIndex_ = -1;
     for (int& color : keyColors_) color = -1;
-    highlightOrder_.clear();
+    highlightSteps_.clear();
     if (hwnd_ != nullptr && visible_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+bool VirtualKeyboard::RemoveHighlight(uint32_t vk) {
+    const auto it = std::find_if(
+        highlightSteps_.begin(), highlightSteps_.end(),
+        [vk](const HighlightStep& step) { return step.vk == vk; });
+    if (it == highlightSteps_.end()) return false;
+    highlightSteps_.erase(it);
+    for (int& color : keyColors_) color = -1;
+    for (const HighlightStep& step : highlightSteps_) {
+        if (step.vk < std::size(keyColors_)) keyColors_[step.vk] = step.color;
+    }
+    colorIndex_ = highlightSteps_.empty() ? -1 : highlightSteps_.back().color;
+    if (hwnd_ != nullptr && visible_) InvalidateRect(hwnd_, nullptr, FALSE);
+    return true;
 }
 
 void VirtualKeyboard::Destroy() {
@@ -455,9 +470,11 @@ bool VirtualKeyboard::Highlight(uint32_t vk) {
     if (FindKey(vk) == nullptr) return false;
     colorIndex_ = NextVirtualKeyColor(colorIndex_);
     if (vk < std::size(keyColors_)) keyColors_[vk] = colorIndex_;
-    const auto existing = std::find(highlightOrder_.begin(), highlightOrder_.end(), vk);
-    if (existing != highlightOrder_.end()) highlightOrder_.erase(existing);
-    highlightOrder_.push_back(vk);
+    highlightSteps_.erase(
+        std::remove_if(highlightSteps_.begin(), highlightSteps_.end(),
+                       [vk](const HighlightStep& step) { return step.vk == vk; }),
+        highlightSteps_.end());
+    highlightSteps_.push_back(HighlightStep{vk, colorIndex_});
     if (hwnd_ != nullptr && visible_) InvalidateRect(hwnd_, nullptr, FALSE);
     return true;
 }
@@ -570,13 +587,13 @@ void VirtualKeyboard::Paint(HDC target) {
     }
 
     // Connect highlighted keys with arrows in press order.
-    for (size_t index = 1; index < highlightOrder_.size(); ++index) {
-        const uint32_t fromVk = highlightOrder_[index - 1];
-        const uint32_t toVk = highlightOrder_[index];
+    for (size_t index = 1; index < highlightSteps_.size(); ++index) {
+        const uint32_t fromVk = highlightSteps_[index - 1].vk;
+        const uint32_t toVk = highlightSteps_[index].vk;
         if (fromVk >= std::size(keyRects) || toVk >= std::size(keyRects)) continue;
         if (!hasKeyRect[fromVk] || !hasKeyRect[toVk]) continue;
-        const int colorIndex = (fromVk < std::size(keyColors_)) ? keyColors_[fromVk] : -1;
-        DrawArrow(memDc_, keyRects[fromVk], keyRects[toVk], colorIndex, dpi_);
+        DrawArrow(memDc_, keyRects[fromVk], keyRects[toVk],
+                  highlightSteps_[index - 1].color, dpi_);
     }
 
     HPEN oldPen = static_cast<HPEN>(SelectObject(memDc_, borderPen_));

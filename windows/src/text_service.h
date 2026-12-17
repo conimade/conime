@@ -109,6 +109,9 @@ private:
     void UpdateAnchor(ITfContext* context, TfEditCookie ec);
     void UpdateCandidateWindow();
     void UpdateVirtualKeyboard(const WindowState& state);
+    void StartBadgeTimer();
+    void StopBadgeTimer();
+    void CommitPendingBadge();
 
     std::atomic<ULONG> refCount_{1};
     Microsoft::WRL::ComPtr<ITfThreadMgr> threadMgr_;

@@ -8,6 +8,8 @@
 #endif
 #include <windows.h>
 
+#include "settings.h"
+
 #include <functional>
 #include <string>
 #include <vector>
@@ -42,6 +44,7 @@ public:
     void SetJoinEdge(WindowJoinEdge edge);
     void SetSettingsChangedCallback(std::function<void()> callback);
     void SetItemClickedCallback(std::function<void(int)> callback);
+    void SetTimerCallback(std::function<void()> callback);
 
 private:
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -65,6 +68,7 @@ private:
     int dpi_ = 96;
     int candidateFontSize_ = 21;
     std::wstring candidateFontFamily_ = L"Microsoft JhengHei UI";
+    COLORREF candidateBadgeColor_ = kDefaultCandidateBadgeColor;
     int width_ = 0;
     int height_ = 0;
     int pad_ = 0;
@@ -75,6 +79,7 @@ private:
     int radius_ = 0;
     HFONT candidateFont_ = nullptr;
     HFONT headerFont_ = nullptr;
+    HFONT badgeFont_ = nullptr;
     HBRUSH backgroundBrush_ = nullptr;
     HBRUSH cellBrush_ = nullptr;
     HBRUSH selectedBrush_ = nullptr;
@@ -97,6 +102,7 @@ private:
     bool hasAnchor_ = false;
     std::function<void()> settingsChangedCallback_;
     std::function<void(int)> itemClickedCallback_;
+    std::function<void()> timerCallback_;
 };
 
 }  // namespace conime_win

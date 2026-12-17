@@ -56,6 +56,10 @@ public:
     // Returns false when vk has no key on the virtual keyboard.
     bool Highlight(uint32_t vk);
 
+    // Removes the highlight and arrow connections for a key whose input was
+    // deleted with Backspace, rolling the colour cycle back if it was the last.
+    bool RemoveHighlight(uint32_t vk);
+
     // Clears every key highlight and arrow, and restarts the colour cycle at 赤.
     void ResetHighlights();
 
@@ -97,9 +101,13 @@ private:
     HBRUSH colorBrushes_[kVirtualKeyColorCount] = {};
     HPEN borderPen_ = nullptr;
     HPEN keyPen_ = nullptr;
+    struct HighlightStep {
+        uint32_t vk = 0;
+        int color = -1;
+    };
     int colorIndex_ = -1;
     int keyColors_[256] = {};
-    std::vector<uint32_t> highlightOrder_;
+    std::vector<HighlightStep> highlightSteps_;
     std::wstring title_;
     int page_ = 0;
     int pageCount_ = 0;

@@ -103,6 +103,7 @@ bool CandidateWindow::Create(HINSTANCE instance) {
     }
     candidateFontSize_ = LoadCandidateFontSize();
     candidateFontFamily_ = LoadCandidateFontFamily();
+    candidateBadgeColor_ = LoadCandidateBadgeColor();
     UpdateMetrics(96);
     return true;
 }
@@ -129,6 +130,10 @@ void CandidateWindow::Destroy() {
     if (headerFont_ != nullptr) {
         DeleteObject(headerFont_);
         headerFont_ = nullptr;
+    }
+    if (badgeFont_ != nullptr) {
+        DeleteObject(badgeFont_);
+        badgeFont_ = nullptr;
     }
     if (backgroundBrush_ != nullptr) {
         DeleteObject(backgroundBrush_);
@@ -180,6 +185,10 @@ void CandidateWindow::UpdateMetrics(int dpi) {
         DeleteObject(headerFont_);
         headerFont_ = nullptr;
     }
+    if (badgeFont_ != nullptr) {
+        DeleteObject(badgeFont_);
+        badgeFont_ = nullptr;
+    }
     candidateFont_ = CreateFontW(
         -scaledFont, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -190,6 +199,11 @@ void CandidateWindow::UpdateMetrics(int dpi) {
         -Scale(12, dpi_), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft JhengHei UI");
+    badgeFont_ = CreateFontW(
+        -std::max(Scale(8, dpi_), scaledFont * 5 / 12), 0, 0, 0, FW_NORMAL,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+        L"Microsoft JhengHei UI");
 
     if (hwnd_ != nullptr) {
         HRGN region = CreateWindowRegion(width_, height_, radius_, joinEdge_);
@@ -281,13 +295,20 @@ void CandidateWindow::Hide() {
 void CandidateWindow::ReloadSettings() {
     const int fontSize = LoadCandidateFontSize();
     const std::wstring fontFamily = LoadCandidateFontFamily();
-    if (fontSize == candidateFontSize_ && fontFamily == candidateFontFamily_) return;
+    const COLORREF badgeColor = LoadCandidateBadgeColor();
+    if (fontSize == candidateFontSize_ && fontFamily == candidateFontFamily_ &&
+        badgeColor == candidateBadgeColor_) {
+        return;
+    }
+    const bool metricsChanged =
+        fontSize != candidateFontSize_ || fontFamily != candidateFontFamily_;
     candidateFontSize_ = fontSize;
     candidateFontFamily_ = fontFamily;
+    candidateBadgeColor_ = badgeColor;
     if (hwnd_ == nullptr) return;
-    UpdateMetrics(dpi_);
+    if (metricsChanged) UpdateMetrics(dpi_);
     if (visible_) {
-        PositionAndShow();
+        if (metricsChanged) PositionAndShow();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -298,6 +319,10 @@ void CandidateWindow::SetSettingsChangedCallback(std::function<void()> callback)
 
 void CandidateWindow::SetItemClickedCallback(std::function<void(int)> callback) {
     itemClickedCallback_ = std::move(callback);
+}
+
+void CandidateWindow::SetTimerCallback(std::function<void()> callback) {
+    timerCallback_ = std::move(callback);
 }
 
 void CandidateWindow::PositionAndShow() {
@@ -395,7 +420,22 @@ void CandidateWindow::Paint(HDC target) {
         const bool hasItem = index < itemCount_ && items_ != nullptr;
         const bool isSelected = hasItem && index == selected_;
         FillRect(memDc_, &cell, isSelected ? selectedBrush_ : cellBrush_);
+
+        // Every one of the 64 cells shows its 1-64 badge number in the
+        // configured highlight colour. Empty cells on the last page keep their
+        // number so the grid always maps to Shift+number selection.
+        if (badgeFont_ != nullptr) SelectObject(memDc_, badgeFont_);
+        SetTextColor(memDc_, isSelected ? kSelectedTextColor : candidateBadgeColor_);
+        const std::wstring badge = std::to_wstring(index + 1);
+        RECT badgeRect = cell;
+        badgeRect.left += Scale(3, dpi_);
+        badgeRect.top += Scale(1, dpi_);
+        badgeRect.right -= Scale(2, dpi_);
+        badgeRect.bottom = cell.top + Scale(16, dpi_);
+        DrawTextW(memDc_, badge.c_str(), static_cast<int>(badge.size()), &badgeRect,
+                  DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
         if (!hasItem) continue;
+        if (candidateFont_ != nullptr) SelectObject(memDc_, candidateFont_);
         const std::wstring& text = (*items_)[static_cast<size_t>(pageStart_ + index)];
         SetTextColor(memDc_, isSelected ? kSelectedTextColor : kTextColor);
         DrawTextW(memDc_, text.c_str(), static_cast<int>(text.size()), &cell,
@@ -433,6 +473,9 @@ LRESULT CandidateWindow::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
         case WM_ERASEBKGND:
             return 1;
+        case WM_TIMER:
+            if (timerCallback_) timerCallback_();
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(hwnd_, &ps);
