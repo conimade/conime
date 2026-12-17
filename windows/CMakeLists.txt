@@ -154,7 +154,7 @@ endfunction()
 conime_copy_runtime_assets(conime_tsf)
 
 enable_testing()
-add_executable(engine_tests tests/engine_tests.cpp)
+add_executable(engine_tests tests/engine_tests.cpp src/virtual_keyboard.cpp)
 target_compile_definitions(engine_tests PRIVATE UNICODE _UNICODE NOMINMAX)
 target_compile_options(engine_tests PRIVATE /O2 /W4 /permissive- /utf-8)
 target_link_libraries(engine_tests PRIVATE conime_engine)

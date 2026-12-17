@@ -16,6 +16,14 @@ constexpr int kGridCols = 8;
 constexpr int kGridRows = 8;
 constexpr int kPageSize = kGridCols * kGridRows;
 
+// Longitude/latitude badge coordinates for a page-local cell: longitude runs
+// horizontally 1-8 (column), latitude vertically 1-8 (row).
+constexpr int BadgeColumnForIndex(int localIndex) { return localIndex % kGridCols + 1; }
+constexpr int BadgeRowForIndex(int localIndex) { return localIndex / kGridCols + 1; }
+constexpr int LocalIndexForBadge(int column, int row) {
+    return (row - 1) * kGridCols + (column - 1);
+}
+
 enum class ScriptMode : uint8_t {
     Simplified = 0,
     Traditional = 1,
@@ -34,6 +42,9 @@ struct EngineOutcome {
     bool eaten = false;
     bool badgeInput = false;
     uint32_t removedKey = 0;
+    bool removedKeyStillUsed = false;
+    uint32_t replacedKey = 0;
+    bool replacedKeyStillUsed = false;
     std::wstring commitText;
     std::wstring newBuffer;
 };
@@ -68,13 +79,12 @@ public:
     // Commits the item at the given page-local cell index (0..63) directly,
     // for mouse clicks on the candidate/symbol grid.
     EngineOutcome CommitAt(int localIndex);
-    // Shift+digit badge entry: single digits 1-6 stay pending while Shift is
-    // held so the user can type a two-digit badge such as 16;
-    // CommitPendingBadge commits the pending single-digit selection when Shift
-    // is released (or Space/Enter confirms it).
-    bool HasPendingBadge() const { return badgeNumber_ > 0; }
-    EngineOutcome CommitPendingBadge();
-    void CancelPendingBadge() { badgeNumber_ = 0; }
+    // Candidate/symbol badges use longitude/latitude grid coordinates:
+    // the horizontal column is longitude 1-8 (first digit) and the vertical
+    // row is latitude 1-8 (second digit), so badge "16" is column 1, row 6.
+    // While Shift is held a first digit 1-8 stays pending until the second.
+    bool HasPendingBadge() const { return badgeColumn_ > 0; }
+    void CancelPendingBadge() { badgeColumn_ = 0; }
     WindowState GetWindowState() const;
     void Reset();
 
@@ -147,7 +157,7 @@ private:
     size_t selected_ = 0;
     int page_ = 0;
     bool navActive_ = false;
-    int badgeNumber_ = 0;
+    int badgeColumn_ = 0;
 
     bool symbolsOpen_ = false;
     std::vector<std::wstring> symbols_;

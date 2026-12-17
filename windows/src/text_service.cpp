@@ -15,8 +15,6 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr UINT_PTR kBadgeTimerId = 0xC01;
-
 bool FileExists(const std::wstring& path) {
     const DWORD attributes = GetFileAttributesW(path.c_str());
     return attributes != INVALID_FILE_ATTRIBUTES &&
@@ -190,18 +188,6 @@ HRESULT TextService::Activate(ITfThreadMgr* threadMgr, TfClientId clientId) {
         engine_.ReloadScriptMode();
         UpdateCandidateWindow();
     });
-    window_.SetTimerCallback([this]() {
-        if (!engine_.HasPendingBadge()) {
-            StopBadgeTimer();
-            return;
-        }
-        // Commit the pending single-digit badge once Shift is no longer held.
-        // Polling covers hosts that do not deliver Shift key-up to the service.
-        const bool shiftDown =
-            (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0 ||
-            (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
-        if (!shiftDown) CommitPendingBadge();
-    });
     window_.SetItemClickedCallback([this](int index) {
         const EngineOutcome outcome = engine_.CommitAt(index);
         if (!outcome.eaten) return;
@@ -232,12 +218,11 @@ STDMETHODIMP TextService::Deactivate() {
     engine_.Reset();
 
     context_.Reset();
-    StopBadgeTimer();
     window_.SetSettingsChangedCallback(nullptr);
     window_.SetItemClickedCallback(nullptr);
-    window_.SetTimerCallback(nullptr);
     window_.Hide();
     keyboard_.Hide();
+    keyboard_.ResetHighlights();
     window_.SetJoinEdge(WindowJoinEdge::kNone);
     keyboard_.Destroy();
     window_.Destroy();
@@ -254,7 +239,6 @@ STDMETHODIMP TextService::Deactivate() {
 
 STDMETHODIMP TextService::OnSetFocus(BOOL foreground) {
     if (!foreground) {
-        StopBadgeTimer();
         engine_.CancelPendingBadge();
         window_.Hide();
         keyboard_.Hide();
@@ -283,7 +267,7 @@ STDMETHODIMP TextService::OnTestKeyUp(ITfContext* /*context*/, WPARAM wParam,
     return S_OK;
 }
 
-STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM /*lParam*/,
+STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM lParam,
                                     BOOL* eaten) {
     if (eaten == nullptr) return E_POINTER;
     *eaten = FALSE;
@@ -292,6 +276,16 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM /
     engine_.ReloadScriptMode();
     const KeyInput input = BuildKeyInput(wParam);
     if (!engine_.CanHandle(input)) return S_OK;
+
+    // Ignore auto-repeat of the first coordinate digit so holding Shift+1
+    // does not accidentally commit badge 11 before the latitude digit.
+    const bool repeated = (lParam & (1LL << 30)) != 0;
+    if (repeated && input.shift && input.vk >= '0' && input.vk <= '9' &&
+        engine_.HasPendingBadge()) {
+        if (input.vk < 256) eatenKeys_[input.vk] = true;
+        *eaten = TRUE;
+        return S_OK;
+    }
 
     if (context != nullptr) SetActiveContext(context);
 
@@ -311,14 +305,14 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM /
         }
     } else if (input.vk == VK_BACK && outcome.removedKey != 0) {
         // Backspace removed one key input: drop that key's highlight and line.
-        keyboard_.RemoveHighlight(outcome.removedKey);
-    } else if (!outcome.badgeInput) {
-        keyboard_.Highlight(input.vk);
-    }
-    if (engine_.HasPendingBadge()) {
-        StartBadgeTimer();
+        // If an earlier symbol still came from the same key, keep its highlight.
+        if (!outcome.removedKeyStillUsed) keyboard_.RemoveHighlight(outcome.removedKey);
     } else {
-        StopBadgeTimer();
+        // A tone replacement supersedes the previous tone key's highlight.
+        if (outcome.replacedKey != 0 && !outcome.replacedKeyStillUsed) {
+            keyboard_.RemoveHighlight(outcome.replacedKey);
+        }
+        if (!outcome.badgeInput) keyboard_.Highlight(input.vk);
     }
 
     // Navigation keys (Tab/arrows/page keys) only move the highlight. Avoid
@@ -340,12 +334,11 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext* /*context*/, WPARAM wParam, LPARAM
     const bool matched = wParam < 256 && eatenKeys_[wParam];
     if (matched) eatenKeys_[wParam] = false;
     *eaten = matched ? TRUE : FALSE;
-    // Releasing Shift finishes a pending single-digit badge selection such as
-    // Shift+2; the timer in UpdateCandidateWindow is a fallback if the host
-    // does not deliver Shift key-up to the text service.
+    // Releasing Shift before the second coordinate digit cancels the pending
+    // longitude/latitude badge entry.
     if (active_ && engine_.HasPendingBadge() &&
         (wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT)) {
-        CommitPendingBadge();
+        engine_.CancelPendingBadge();
     }
     return S_OK;
 }
@@ -625,7 +618,6 @@ void TextService::UpdateAnchor(ITfContext* context, TfEditCookie ec) {
 
 void TextService::UpdateCandidateWindow() {
     if (!active_ || window_.hwnd() == nullptr) {
-        StopBadgeTimer();
         engine_.CancelPendingBadge();
         window_.Hide();
         keyboard_.Hide();
@@ -635,7 +627,6 @@ void TextService::UpdateCandidateWindow() {
     }
     const WindowState state = engine_.GetWindowState();
     if (!state.visible) {
-        StopBadgeTimer();
         engine_.CancelPendingBadge();
         window_.Hide();
         keyboard_.Hide();
@@ -688,25 +679,5 @@ void TextService::UpdateVirtualKeyboard(const WindowState& state) {
     }
 }
 
-void TextService::StartBadgeTimer() {
-    if (window_.hwnd() == nullptr) return;
-    SetTimer(window_.hwnd(), kBadgeTimerId, 30, nullptr);
-}
-
-void TextService::StopBadgeTimer() {
-    if (window_.hwnd() != nullptr) KillTimer(window_.hwnd(), kBadgeTimerId);
-}
-
-void TextService::CommitPendingBadge() {
-    StopBadgeTimer();
-    const EngineOutcome outcome = engine_.CommitPendingBadge();
-    if (!outcome.eaten) {
-        UpdateCandidateWindow();
-        return;
-    }
-    if (!outcome.commitText.empty()) keyboard_.ResetHighlights();
-    RequestEdit(outcome.commitText, outcome.newBuffer, !outcome.newBuffer.empty());
-    UpdateCandidateWindow();
-}
 
 }  // namespace conime_win

@@ -257,7 +257,7 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
                                  IDC_BADGE_COLOR, 144, 364, 100, 26);
     g_app.badgeSwatch = add(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | WS_BORDER,
                             IDC_BADGE_SWATCH, 254, 366, 72, 22);
-    add(L"STATIC", L"数字 1–64 角标", SS_LEFT, 0, 334, 370, 120, 20);
+    add(L"STATIC", L"经纬角标 1–8 × 1–8", SS_LEFT, 0, 330, 370, 126, 20);
     g_app.virtualKeyboardCheck = add(
         L"BUTTON", L"展示虚拟键盘（候选窗上方显示按键，按键按色表循环高亮）",
         BS_AUTOCHECKBOX | WS_TABSTOP, IDC_VIRTUAL_KEYBOARD, 30, 414, 420, 24);

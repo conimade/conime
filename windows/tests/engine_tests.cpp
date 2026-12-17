@@ -78,6 +78,17 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(NextVirtualKeyColor(7) == 0);
     CHECK(NormalizeCandidateBadgeColor(RGB(1, 2, 3)) == RGB(1, 2, 3));
     CHECK((NormalizeCandidateBadgeColor(0xAA123456u) & 0xFF000000u) == 0);
+    {
+        VirtualKeyboard keyboard;
+        CHECK(keyboard.Highlight('1'));
+        CHECK(keyboard.Highlight('U'));
+        CHECK(keyboard.Highlight('Q'));
+        CHECK(keyboard.RemoveHighlight('Q'));
+        CHECK(!keyboard.RemoveHighlight('Q'));
+        CHECK(keyboard.RemoveHighlight('U'));
+        keyboard.ResetHighlights();
+        CHECK(!keyboard.RemoveHighlight('1'));
+    }
 
     wchar_t tempPath[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tempPath);
@@ -244,13 +255,15 @@ int wmain(int argc, wchar_t** argv) {
         {
             Type(engine, {'1', 'U', '3'});
             CHECK(engine.Buffer() == std::wstring(kㄅ) + kㄧ + kTone3);
-            Press(engine, '4');
+            EngineOutcome out = Press(engine, '4');
             CHECK(engine.Buffer() == std::wstring(kㄅ) + kㄧ + kTone4);
+            CHECK(out.replacedKey == '3');
+            CHECK(!out.replacedKeyStillUsed);
             WindowState state = engine.GetWindowState();
             CHECK(state.visible && state.items != nullptr && !state.items->empty());
             const std::wstring expected = (*state.items)[0];
 
-            EngineOutcome out = Press(engine, '1');
+            out = Press(engine, '1');
             CHECK(out.eaten);
             CHECK(out.commitText == expected);
             CHECK(out.newBuffer == std::wstring(kㄅ));
@@ -301,6 +314,15 @@ int wmain(int argc, wchar_t** argv) {
             out = Press(engine, VK_BACK);
             CHECK(!out.eaten);
 
+            // Replacing a tone supersedes its key; Backspace drops the new one.
+            Type(engine, {'1', 'U', '3'});
+            out = Press(engine, '4');
+            CHECK(out.replacedKey == '3' && !out.replacedKeyStillUsed);
+            out = Press(engine, VK_BACK);
+            CHECK(out.eaten && out.removedKey == '4');
+            CHECK(engine.Buffer() == std::wstring(kㄅ) + kㄧ);
+            Press(engine, VK_ESCAPE);
+
             Press(engine, '1');
             out = Press(engine, VK_ESCAPE);
             CHECK(out.eaten);
@@ -310,12 +332,19 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(!out.eaten);
         }
 
-        // ---------------------------------------------------------- Shift+digit badge selection
+        // ---------------------------------------------------------- Shift+digit coordinate badge selection
         {
+            CHECK(BadgeColumnForIndex(0) == 1 && BadgeRowForIndex(0) == 1);
+            CHECK(BadgeColumnForIndex(LocalIndexForBadge(1, 6)) == 1);
+            CHECK(BadgeRowForIndex(LocalIndexForBadge(1, 6)) == 6);
+            CHECK(LocalIndexForBadge(2, 3) == 17);
+
             Press(engine, '1');
             WindowState state = engine.GetWindowState();
             CHECK(state.visible && !state.symbols && state.itemCount == 64);
-            const std::wstring item16 = (*state.items)[state.pageStart + 15];
+            // Badge "16" = longitude 1 (column 1), latitude 6 (row 6).
+            const std::wstring item16 =
+                (*state.items)[state.pageStart + LocalIndexForBadge(1, 6)];
             EngineOutcome out = engine.HandleKey(Key('1', true));
             CHECK(out.eaten);
             CHECK(out.badgeInput);
@@ -328,58 +357,72 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(!engine.IsComposing());
             CHECK(!engine.HasPendingBadge());
 
-            // A single digit 1-6 stays pending so it can become a tens digit;
-            // releasing Shift / timer commits the pending single-digit choice.
+            // Badge "23" = longitude 2 (column 2), latitude 3 (row 3).
             Press(engine, '1');
             state = engine.GetWindowState();
-            const std::wstring item2 = (*state.items)[state.pageStart + 1];
+            const std::wstring item23 =
+                (*state.items)[state.pageStart + LocalIndexForBadge(2, 3)];
             out = Press(engine, '2', true);
             CHECK(out.eaten && out.badgeInput && out.commitText.empty());
             CHECK(engine.HasPendingBadge());
-            out = engine.CommitPendingBadge();
-            CHECK(out.eaten);
-            CHECK(out.commitText == item2);
+            out = Press(engine, '3', true);
+            CHECK(out.eaten && out.badgeInput && out.commitText == item23);
             CHECK(!engine.IsComposing());
-
-            // 7-9 cannot start a two-digit badge (max 64) and commit directly.
-            Press(engine, '1');
-            state = engine.GetWindowState();
-            const std::wstring item8 = (*state.items)[state.pageStart + 7];
-            out = Press(engine, '8', true);
-            CHECK(out.eaten && out.commitText == item8);
-            CHECK(!engine.IsComposing());
-
-            // Values above 64 are ignored and leave the composition open.
-            Press(engine, '1');
-            out = Press(engine, '6', true);
-            CHECK(out.eaten && out.commitText.empty() && engine.HasPendingBadge());
-            out = Press(engine, '5', true);
-            CHECK(out.eaten && out.commitText.empty());
-            CHECK(engine.IsComposing());
             CHECK(!engine.HasPendingBadge());
-            CHECK(!engine.CommitPendingBadge().eaten);
+
+            // Only digits 1-8 are valid on either axis.
+            Press(engine, '1');
+            out = Press(engine, '0', true);
+            CHECK(out.eaten && out.badgeInput && out.commitText.empty());
+            CHECK(!engine.HasPendingBadge() && engine.IsComposing());
+            out = Press(engine, '9', true);
+            CHECK(out.eaten && out.badgeInput && out.commitText.empty());
+            CHECK(!engine.HasPendingBadge() && engine.IsComposing());
             Press(engine, VK_ESCAPE);
 
-            // Space confirms a pending single-digit badge selection.
+            // Invalid second digit cancels the pending longitude.
             Press(engine, '1');
-            state = engine.GetWindowState();
-            const std::wstring item3 = (*state.items)[state.pageStart + 2];
-            out = Press(engine, '3', true);
+            out = Press(engine, '1', true);
             CHECK(out.commitText.empty() && engine.HasPendingBadge());
-            out = Press(engine, VK_SPACE);
-            CHECK(out.eaten && out.commitText == item3);
-            CHECK(!engine.IsComposing());
+            out = Press(engine, '0', true);
+            CHECK(out.eaten && out.badgeInput && out.commitText.empty());
+            CHECK(!engine.HasPendingBadge() && engine.IsComposing());
+            out = Press(engine, '9', true);
+            CHECK(out.eaten && out.badgeInput && out.commitText.empty());
+            CHECK(!engine.HasPendingBadge() && engine.IsComposing());
+            Press(engine, VK_ESCAPE);
 
-            // The symbol palette shares the 64-cell badge numbering.
+            // Cancelling (e.g. releasing Shift) discards a half-typed badge.
+            Press(engine, '1');
+            out = Press(engine, '1', true);
+            CHECK(out.commitText.empty() && engine.HasPendingBadge());
+            engine.CancelPendingBadge();
+            CHECK(!engine.HasPendingBadge() && engine.IsComposing());
+
+            // The symbol palette shares the same longitude/latitude badges.
+            Press(engine, VK_ESCAPE);
             Press(engine, VK_TAB, true);
             state = engine.GetWindowState();
             CHECK(engine.IsSymbolsOpen() && state.symbols);
-            const std::wstring symbol16 = (*state.items)[15];
+            const std::wstring symbol16 = (*state.items)[LocalIndexForBadge(1, 6)];
             out = Press(engine, '1', true);
-            CHECK(out.commitText.empty());
+            CHECK(out.commitText.empty() && engine.HasPendingBadge());
             out = Press(engine, '6', true);
             CHECK(out.eaten && out.commitText == symbol16);
             CHECK(!engine.IsSymbolsOpen());
+
+            // Empty cells on the last page have no target but valid coordinate
+            // digits are still swallowed and leave the palette open.
+            Press(engine, VK_TAB, true);
+            for (int i = 0; i < 7; ++i) Press(engine, VK_OEM_PLUS);
+            state = engine.GetWindowState();
+            CHECK(state.page == 7 && state.itemCount == 29);
+            out = Press(engine, '1', true);
+            CHECK(out.commitText.empty() && engine.HasPendingBadge());
+            out = Press(engine, '6', true);
+            CHECK(out.eaten && out.badgeInput && out.commitText.empty());
+            CHECK(!engine.HasPendingBadge() && engine.IsSymbolsOpen());
+            Press(engine, VK_ESCAPE);
         }
 
         // ---------------------------------------------------------- symbols palette

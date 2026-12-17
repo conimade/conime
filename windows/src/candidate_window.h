@@ -44,7 +44,6 @@ public:
     void SetJoinEdge(WindowJoinEdge edge);
     void SetSettingsChangedCallback(std::function<void()> callback);
     void SetItemClickedCallback(std::function<void(int)> callback);
-    void SetTimerCallback(std::function<void()> callback);
 
 private:
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -102,7 +101,6 @@ private:
     bool hasAnchor_ = false;
     std::function<void()> settingsChangedCallback_;
     std::function<void(int)> itemClickedCallback_;
-    std::function<void()> timerCallback_;
 };
 
 }  // namespace conime_win

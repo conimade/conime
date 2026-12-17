@@ -200,7 +200,7 @@ void CandidateWindow::UpdateMetrics(int dpi) {
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft JhengHei UI");
     badgeFont_ = CreateFontW(
-        -std::max(Scale(8, dpi_), scaledFont * 5 / 12), 0, 0, 0, FW_NORMAL,
+        -std::max(Scale(9, dpi_), scaledFont * 5 / 12), 0, 0, 0, FW_NORMAL,
         FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
         L"Microsoft JhengHei UI");
@@ -321,9 +321,6 @@ void CandidateWindow::SetItemClickedCallback(std::function<void(int)> callback) 
     itemClickedCallback_ = std::move(callback);
 }
 
-void CandidateWindow::SetTimerCallback(std::function<void()> callback) {
-    timerCallback_ = std::move(callback);
-}
 
 void CandidateWindow::PositionAndShow() {
     if (hwnd_ == nullptr || !visible_) return;
@@ -421,25 +418,28 @@ void CandidateWindow::Paint(HDC target) {
         const bool isSelected = hasItem && index == selected_;
         FillRect(memDc_, &cell, isSelected ? selectedBrush_ : cellBrush_);
 
-        // Every one of the 64 cells shows its 1-64 badge number in the
-        // configured highlight colour. Empty cells on the last page keep their
-        // number so the grid always maps to Shift+number selection.
-        if (badgeFont_ != nullptr) SelectObject(memDc_, badgeFont_);
-        SetTextColor(memDc_, isSelected ? kSelectedTextColor : candidateBadgeColor_);
-        const std::wstring badge = std::to_wstring(index + 1);
-        RECT badgeRect = cell;
-        badgeRect.left += Scale(3, dpi_);
-        badgeRect.top += Scale(1, dpi_);
-        badgeRect.right -= Scale(2, dpi_);
-        badgeRect.bottom = cell.top + Scale(16, dpi_);
-        DrawTextW(memDc_, badge.c_str(), static_cast<int>(badge.size()), &badgeRect,
-                  DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
         if (!hasItem) continue;
         if (candidateFont_ != nullptr) SelectObject(memDc_, candidateFont_);
         const std::wstring& text = (*items_)[static_cast<size_t>(pageStart_ + index)];
         SetTextColor(memDc_, isSelected ? kSelectedTextColor : kTextColor);
         DrawTextW(memDc_, text.c_str(), static_cast<int>(text.size()), &cell,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        // Top-right badge shows the cell's longitude/latitude grid coordinate:
+        // first digit = column (经线 1-8), second digit = row (纬线 1-8), e.g.
+        // "16" is column 1, row 6, in the configured highlight colour.
+        if (badgeFont_ != nullptr) SelectObject(memDc_, badgeFont_);
+        SetTextColor(memDc_, isSelected ? kSelectedTextColor : candidateBadgeColor_);
+        const wchar_t badge[2] = {
+            static_cast<wchar_t>(L'0' + BadgeColumnForIndex(index)),
+            static_cast<wchar_t>(L'0' + BadgeRowForIndex(index))};
+        RECT badgeRect = cell;
+        badgeRect.left += Scale(2, dpi_);
+        badgeRect.top += Scale(1, dpi_);
+        badgeRect.right -= Scale(3, dpi_);
+        badgeRect.bottom = cell.top + Scale(16, dpi_);
+        DrawTextW(memDc_, badge, 2, &badgeRect,
+                  DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     HPEN oldPen = static_cast<HPEN>(SelectObject(memDc_, borderPen_));
@@ -473,9 +473,6 @@ LRESULT CandidateWindow::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
         case WM_ERASEBKGND:
             return 1;
-        case WM_TIMER:
-            if (timerCallback_) timerCallback_();
-            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(hwnd_, &ps);

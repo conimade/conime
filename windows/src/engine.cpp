@@ -472,7 +472,7 @@ void Engine::ClearComposition() {
     selected_ = 0;
     page_ = 0;
     navActive_ = false;
-    badgeNumber_ = 0;
+    badgeColumn_ = 0;
 }
 
 void Engine::ResetNavigation() {
@@ -558,8 +558,14 @@ void Engine::HandleSymbol(const std::wstring& symbol, uint32_t vk, EngineOutcome
             next.pop_back();
             next += symbol;
             if (TrySetBuffer(next)) {
+                const uint32_t previous = symbolKeys_.empty() ? 0 : symbolKeys_.back();
                 if (symbolKeys_.empty()) symbolKeys_.push_back(vk);
                 else symbolKeys_.back() = vk;
+                out.replacedKey = previous;
+                out.replacedKeyStillUsed =
+                    previous != 0 &&
+                    std::find(symbolKeys_.begin(), symbolKeys_.end(), previous) !=
+                        symbolKeys_.end();
             }
             return;
         }
@@ -643,7 +649,7 @@ void Engine::OpenSymbols() {
     symbolPage_ = 0;
     symbolSelected_ = 0;
     symbolNavActive_ = false;
-    badgeNumber_ = 0;
+    badgeColumn_ = 0;
 }
 
 void Engine::CloseSymbols() {
@@ -651,7 +657,7 @@ void Engine::CloseSymbols() {
     symbolPage_ = 0;
     symbolSelected_ = 0;
     symbolNavActive_ = false;
-    badgeNumber_ = 0;
+    badgeColumn_ = 0;
 }
 
 void Engine::Reset() {
@@ -699,37 +705,23 @@ void Engine::HandleBadgeDigit(uint32_t vk, EngineOutcome& out) {
     out.eaten = true;
     out.badgeInput = true;
     const int digit = static_cast<int>(vk - '0');
-    if (badgeNumber_ == 0) {
-        if (digit == 0) return;
-        // 7, 8 and 9 cannot start a two-digit badge (the maximum is 64).
-        if (digit >= 7) {
-            EngineOutcome commit = CommitAt(digit - 1);
-            commit.eaten = true;
-            commit.badgeInput = true;
-            out = commit;
-            return;
-        }
-        badgeNumber_ = digit;
+    if (digit < 1 || digit > kGridCols) {
+        // Coordinates only use digits 1-8 on both axes.
+        badgeColumn_ = 0;
         return;
     }
-    const int value = badgeNumber_ * 10 + digit;
-    badgeNumber_ = 0;
-    if (value >= 1 && value <= kPageSize) {
-        EngineOutcome commit = CommitAt(value - 1);
-        commit.eaten = true;
-        commit.badgeInput = true;
-        out = commit;
+    if (badgeColumn_ == 0) {
+        // First digit = longitude (column), wait for the latitude digit.
+        badgeColumn_ = digit;
+        return;
     }
-}
-
-EngineOutcome Engine::CommitPendingBadge() {
-    EngineOutcome out;
-    const int value = badgeNumber_;
-    badgeNumber_ = 0;
-    if (value < 1 || value > kPageSize) return out;
-    out = CommitAt(value - 1);
-    if (out.eaten) out.badgeInput = true;
-    return out;
+    const int column = badgeColumn_;
+    const int row = digit;
+    badgeColumn_ = 0;
+    EngineOutcome commit = CommitAt(LocalIndexForBadge(column, row));
+    commit.eaten = true;
+    commit.badgeInput = true;
+    out = commit;
 }
 
 EngineOutcome Engine::CommitAt(int localIndex) {
@@ -767,12 +759,7 @@ EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
         HandleBadgeDigit(in.vk, out);
         return out;
     }
-    if (badgeNumber_ > 0 && HasVisibleGrid() &&
-        (in.vk == VK_SPACE || in.vk == VK_RETURN)) {
-        out = CommitPendingBadge();
-        return out;
-    }
-    badgeNumber_ = 0;
+    badgeColumn_ = 0;
 
     if (symbolsOpen_) {
         if (in.shift && in.vk == VK_TAB) {
@@ -874,6 +861,10 @@ EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
         if (buffer_.empty()) return out;
         out.removedKey = symbolKeys_.empty() ? 0 : symbolKeys_.back();
         if (!symbolKeys_.empty()) symbolKeys_.pop_back();
+        out.removedKeyStillUsed =
+            out.removedKey != 0 &&
+            std::find(symbolKeys_.begin(), symbolKeys_.end(), out.removedKey) !=
+                symbolKeys_.end();
         buffer_.pop_back();
         if (buffer_.empty()) {
             ClearComposition();
