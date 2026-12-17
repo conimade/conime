@@ -696,10 +696,9 @@ EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
                 if (count > 0) {
                     if (!symbolNavActive_) {
                         symbolNavActive_ = true;
-                        symbolSelected_ = 0;
-                    } else {
-                        symbolSelected_ = std::min(symbolSelected_ + 1, count - 1);
+                        if (symbolSelected_ < 0 || symbolSelected_ >= count) symbolSelected_ = 0;
                     }
+                    symbolSelected_ = (symbolSelected_ + 1) % count;
                 }
                 break;
             }
@@ -745,6 +744,21 @@ EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
     };
 
     if (in.shift && in.vk == VK_TAB) {
+        if (!buffer_.empty() && !candidates_.empty()) {
+            const int total = static_cast<int>(candidates_.size());
+            const int pageStart = page_ * kPageSize;
+            const int pageEnd = std::min(pageStart + kPageSize, total);
+            const int count = pageEnd - pageStart;
+            if (count > 0) {
+                navActive_ = true;
+                int local = static_cast<int>(selected_) - pageStart;
+                if (local < 0 || local >= count) local = 0;
+                local = (local - 1 + count) % count;
+                selected_ = static_cast<size_t>(pageStart + local);
+            }
+            out.eaten = true;
+            return out;
+        }
         if (!buffer_.empty()) out.commitText = finalizeCurrent();
         OpenSymbols();
         out.eaten = true;
@@ -788,11 +802,19 @@ EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
             const int total = static_cast<int>(candidates_.size());
             const int pageStart = page_ * kPageSize;
             const int pageEnd = std::min(pageStart + kPageSize, total);
-            if (!navActive_) {
-                navActive_ = true;
-                selected_ = static_cast<size_t>(pageStart);
-            } else if (static_cast<int>(selected_) + 1 < pageEnd) {
-                selected_++;
+            const int count = pageEnd - pageStart;
+            if (count > 0) {
+                if (!navActive_) {
+                    navActive_ = true;
+                    if (selected_ < static_cast<size_t>(pageStart) ||
+                        selected_ >= static_cast<size_t>(pageEnd)) {
+                        selected_ = static_cast<size_t>(pageStart);
+                    }
+                }
+                int local = static_cast<int>(selected_) - pageStart;
+                if (local < 0 || local >= count) local = 0;
+                local = (local + 1) % count;
+                selected_ = static_cast<size_t>(pageStart + local);
             }
         }
         out.eaten = true;

@@ -314,14 +314,20 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM /
 
     if (context != nullptr) SetActiveContext(context);
 
+    const std::wstring previousBuffer = engine_.Buffer();
     const EngineOutcome outcome = engine_.HandleKey(input);
     if (!outcome.eaten) return S_OK;
 
     if (input.vk < 256) eatenKeys_[input.vk] = true;
     *eaten = TRUE;
 
-    if (!outcome.commitText.empty() || !outcome.newBuffer.empty() ||
-        composition_ != nullptr || engine_.IsSymbolsOpen()) {
+    // Navigation keys (Tab/arrows/page keys) only move the highlight. Avoid
+    // rewriting the composition for them, otherwise some hosts recompute the
+    // caret rectangle and make the candidate window jump on every key press.
+    const bool bufferChanged = outcome.newBuffer != previousBuffer;
+    const bool needEdit = !outcome.commitText.empty() || bufferChanged ||
+                          (composition_ == nullptr && !outcome.newBuffer.empty());
+    if (needEdit) {
         RequestEdit(outcome.commitText, outcome.newBuffer, !outcome.newBuffer.empty());
     }
     UpdateCandidateWindow();

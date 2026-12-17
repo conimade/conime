@@ -157,26 +157,26 @@ int wmain(int argc, wchar_t** argv) {
             Press(engine, '1');
             WindowState state = engine.GetWindowState();
             CHECK(state.items->size() > 16);
-            const std::wstring index1 = (*state.items)[1];
+            const std::wstring chosen = (*state.items)[2];
 
-            Press(engine, VK_TAB);
-            state = engine.GetWindowState();
-            CHECK(state.selected == 0);
             Press(engine, VK_TAB);
             state = engine.GetWindowState();
             CHECK(state.selected == 1);
+            Press(engine, VK_TAB);
+            state = engine.GetWindowState();
+            CHECK(state.selected == 2);
             Press(engine, VK_RIGHT);
-            CHECK(engine.GetWindowState().selected == 2);
+            CHECK(engine.GetWindowState().selected == 3);
             Press(engine, VK_DOWN);
-            CHECK(engine.GetWindowState().selected == 10);
+            CHECK(engine.GetWindowState().selected == 11);
             Press(engine, VK_LEFT);
-            CHECK(engine.GetWindowState().selected == 9);
+            CHECK(engine.GetWindowState().selected == 10);
             Press(engine, VK_UP);
-            CHECK(engine.GetWindowState().selected == 1);
+            CHECK(engine.GetWindowState().selected == 2);
 
             EngineOutcome out = Press(engine, VK_SPACE);
             CHECK(out.eaten);
-            CHECK(out.commitText == index1);
+            CHECK(out.commitText == chosen);
             CHECK(!engine.IsComposing());
         }
 
@@ -212,6 +212,20 @@ int wmain(int argc, wchar_t** argv) {
             CHECK((*state.items)[state.pageStart + state.selected] == secondPageFirst);
             out = Press(engine, VK_SPACE);
             CHECK(out.commitText == secondPageFirst);
+        }
+
+        // ---------------------------------------------------------- Tab wraps
+        {
+            Press(engine, '1');
+            WindowState state = engine.GetWindowState();
+            CHECK(state.page == 0 && state.itemCount == 64 && state.selected == 0);
+            for (int i = 0; i < 63; ++i) Press(engine, VK_TAB);
+            CHECK(engine.GetWindowState().selected == 63);
+            Press(engine, VK_TAB);
+            CHECK(engine.GetWindowState().selected == 0);
+            Press(engine, VK_TAB);
+            CHECK(engine.GetWindowState().selected == 1);
+            Press(engine, VK_ESCAPE);
         }
 
         // ---------------------------------------------------------- tones and auto-commit
@@ -307,17 +321,17 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(!engine.IsComposing());
 
             Press(engine, VK_TAB);
-            CHECK(engine.GetWindowState().selected == 0);
+            CHECK(engine.GetWindowState().selected == 1);
             Press(engine, VK_TAB);
-            CHECK(engine.GetWindowState().selected == 1);
+            CHECK(engine.GetWindowState().selected == 2);
             Press(engine, VK_RIGHT);
-            CHECK(engine.GetWindowState().selected == 2);
+            CHECK(engine.GetWindowState().selected == 3);
             Press(engine, VK_DOWN);
-            CHECK(engine.GetWindowState().selected == 10);
+            CHECK(engine.GetWindowState().selected == 11);
             Press(engine, VK_UP);
-            CHECK(engine.GetWindowState().selected == 2);
+            CHECK(engine.GetWindowState().selected == 3);
             Press(engine, VK_LEFT);
-            CHECK(engine.GetWindowState().selected == 1);
+            CHECK(engine.GetWindowState().selected == 2);
 
             out = Press(engine, VK_OEM_PLUS);
             CHECK(out.eaten);
@@ -372,15 +386,25 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(!engine.IsSymbolsOpen());
             CHECK(!engine.IsComposing());
 
-            // Opening the palette while composing commits the current syllable.
+            // Shift+Tab while composing cycles candidate selection backwards.
             Press(engine, '1');
             state = engine.GetWindowState();
-            const std::wstring pending = (*state.items)[0];
+            CHECK(state.selected == 0 && state.itemCount == 64);
             out = Press(engine, VK_TAB, true);
             CHECK(out.eaten);
-            CHECK(out.commitText == pending);
-            CHECK(out.newBuffer.empty());
-            CHECK(!engine.IsComposing());
+            CHECK(out.commitText.empty());
+            CHECK(engine.IsComposing());
+            CHECK(!engine.IsSymbolsOpen());
+            CHECK(engine.GetWindowState().selected == 63);
+            out = Press(engine, VK_TAB, true);
+            CHECK(out.eaten);
+            CHECK(engine.GetWindowState().selected == 62);
+            Press(engine, VK_TAB);
+            CHECK(engine.GetWindowState().selected == 63);
+            Press(engine, VK_ESCAPE);
+            // From idle Shift+Tab still opens the palette.
+            out = Press(engine, VK_TAB, true);
+            CHECK(out.eaten);
             CHECK(engine.IsSymbolsOpen());
             out = Press(engine, VK_TAB, true);
             CHECK(out.eaten);
@@ -514,8 +538,10 @@ int wmain(int argc, wchar_t** argv) {
                 const WindowState state = engine.GetWindowState();
                 const int index = findCandidate(state, target);
                 if (index < 0 || index >= kPageSize) return false;
-                Press(engine, VK_TAB);
-                for (int i = 0; i < index; ++i) Press(engine, VK_RIGHT);
+                if (index > 0) {
+                    Press(engine, VK_TAB);
+                    for (int i = 1; i < index; ++i) Press(engine, VK_RIGHT);
+                }
                 const WindowState selected = engine.GetWindowState();
                 return selected.selected == index && selected.items != nullptr &&
                        (*selected.items)[static_cast<size_t>(selected.pageStart + index)] == target;
@@ -570,7 +596,6 @@ int wmain(int argc, wchar_t** argv) {
                 Press(learn, VK_TAB);
                 Press(learn, VK_TAB);
                 Press(learn, VK_TAB);
-                Press(learn, VK_TAB);
                 CHECK(learn.GetWindowState().selected == 3);
                 const EngineOutcome out = Press(learn, VK_SPACE);
                 CHECK(out.commitText == chosen);
@@ -602,8 +627,10 @@ int wmain(int argc, wchar_t** argv) {
                     }
                 }
                 if (index < 0 || index >= kPageSize) return false;
-                Press(target, VK_TAB);
-                for (int i = 0; i < index; ++i) Press(target, VK_RIGHT);
+                if (index > 0) {
+                    Press(target, VK_TAB);
+                    for (int i = 1; i < index; ++i) Press(target, VK_RIGHT);
+                }
                 const EngineOutcome out = Press(target, VK_SPACE);
                 return out.commitText == text;
             };
@@ -621,7 +648,6 @@ int wmain(int argc, wchar_t** argv) {
                 candidateB = (*state.items)[1];
 
                 Press(learn, VK_TAB);
-                Press(learn, VK_RIGHT);
                 EngineOutcome out = Press(learn, VK_SPACE);
                 CHECK(out.commitText == candidateB);
 
