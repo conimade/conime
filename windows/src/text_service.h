@@ -15,6 +15,7 @@
 
 #include "candidate_window.h"
 #include "engine.h"
+#include "virtual_keyboard.h"
 
 namespace conime_win {
 
@@ -109,6 +110,7 @@ private:
     void CaretAfterRange(ITfContext* context, TfEditCookie ec, ITfRange* range);
     void UpdateAnchor(ITfContext* context, TfEditCookie ec);
     void UpdateCandidateWindow();
+    void UpdateVirtualKeyboard();
 
     std::atomic<ULONG> refCount_{1};
     Microsoft::WRL::ComPtr<ITfThreadMgr> threadMgr_;
@@ -120,6 +122,7 @@ private:
     Microsoft::WRL::ComPtr<ITfComposition> composition_;
     Engine engine_;
     CandidateWindow window_;
+    VirtualKeyboard keyboard_;
     RECT anchor_{};
     bool hasAnchor_ = false;
     bool active_ = false;

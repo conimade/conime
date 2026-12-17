@@ -53,6 +53,7 @@ target_link_libraries(conime_engine PUBLIC conime_core conime_config advapi32)
 
 add_library(conime_tsf SHARED
     src/candidate_window.cpp
+    src/virtual_keyboard.cpp
     src/text_service.cpp
     src/register.cpp
     src/dllmain.cpp

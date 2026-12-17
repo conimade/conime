@@ -1,5 +1,6 @@
 #include "engine.h"
 #include "settings.h"
+#include "virtual_keyboard.h"
 
 #include <windows.h>
 
@@ -70,6 +71,11 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(NormalizeCandidateFontFamily(L"   ") == std::wstring(kDefaultCandidateFontFamily));
     CHECK(NormalizeCandidateFontFamily(L"  SimSun  ") == L"SimSun");
     CHECK(NormalizeCandidateFontFamily(std::wstring(64, L'A')).size() == LF_FACESIZE - 1);
+    CHECK(NextVirtualKeyColor(-1) == 0);
+    CHECK(NextVirtualKeyColor(0) == 1);
+    CHECK(NextVirtualKeyColor(5) == 6);
+    CHECK(NextVirtualKeyColor(6) == 0);
+    CHECK(NextVirtualKeyColor(7) == 0);
 
     wchar_t tempPath[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tempPath);

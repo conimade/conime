@@ -82,6 +82,14 @@
 - 在候选窗或符号面板上鼠标右键同样直接打开“Conime 设置”。
 - 托盘程序只维护隐藏消息窗口和图标，不加载字典，不参与输入路径。
 
+### 虚拟键盘（可选）
+
+- 在“Conime 设置”勾选“展示虚拟键盘”并保存后（`HKCU\Software\Conime\IME\ShowVirtualKeyboard=1`，默认关闭），候选窗显示时会在其正上方并排显示同宽的完整 QWERTY 虚拟键盘；上方空间不足时自动改放到候选窗下方。
+- 虚拟键盘按 4 行排列（数字行、QWERTY、ASDF、ZXCV），每个注音/声调键同时标注拉丁键名与注音符号，未映射键（`=`）灰显。
+- 每次输入法实际处理且键盘上有对应键帽的按键（注音、声调、标点以及组字时的 `-`/`=` 翻页键等）都会按固定色表依次高亮对应虚拟键，并循环推进颜色：赤 → 橙 → 黄 → 绿 → 青 → 蓝 → 紫 → 赤……。
+- 高亮状态与色表顺序在本次输入法激活期间持续累积，不会因为组合上屏、取消、切换窗口或失焦而重置；输入法停用或重新激活后从赤色重新开始。
+- 候选窗隐藏（无候选或符号面板关闭）时虚拟键盘随之隐藏；该项设置与其他设置一样即时广播生效。
+
 ### 设置界面（`conime_settings.exe`）
 
 安装后可从开始菜单、托盘图标右键或候选窗右键打开 **Conime 设置**，或直接运行 `C:\Program Files\Conime\conime_settings.exe`。原生 Win32 界面，无额外运行时：
@@ -89,7 +97,8 @@
 - **中文简繁模式**：简体 / 繁体（默认）/ 繁简 / 简繁四选一，带候选字形预览。
 - **候选字体**：下拉选择系统已安装字体（默认 `Microsoft JhengHei UI`，自动排除 `@` 竖排字体），实时预览。
 - **候选字大小**：14–30 逻辑像素（96 DPI 基准，默认 21），滑块实时预览，候选窗格子与字体同步缩放。
-- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode`、`CandidateFontSize` 与 `CandidateFontFamily`），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
+- **展示虚拟键盘**：复选框，开启后在候选窗上方显示虚拟键盘并按色表高亮按键（默认关闭）。
+- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode`、`CandidateFontSize`、`CandidateFontFamily` 与 `ShowVirtualKeyboard`），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
 - 支持高 DPI 系统缩放；可用 `Tab` 在控件间切换，`Enter` 保存，`Esc` 关闭。
 
 ## 构建
@@ -195,10 +204,11 @@ windows/
   src/
     engine.h / engine.cpp     可移植注音输入状态机：缓冲、声调替换、自动上屏、
                               8×8 分页、Tab/方向键导航、鼠标点击直上屏、符号面板、标点、学习、简繁模式
-    settings.h / settings.cpp 设置注册表读写（ScriptMode、CandidateFontSize、CandidateFontFamily）、变更广播、打开设置与托盘助手
-    settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字体下拉、候选字大小滑块与预览，单实例）
+    settings.h / settings.cpp 设置注册表读写（ScriptMode、CandidateFontSize、CandidateFontFamily、ShowVirtualKeyboard）、变更广播、打开设置与托盘助手
+    settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字体下拉、候选字大小滑块与预览、虚拟键盘开关，单实例）
     tray_app.cpp              通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）
     candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、左键点字上屏、右键打开设置）
+    virtual_keyboard.h/.cpp   原生 Win32/GDI 虚拟键盘窗口（完整 QWERTY + 注音标注、候选窗上方同宽对齐、按键赤橙黄绿青蓝紫循环高亮）
     text_service.h/.cpp       TSF 文本服务：ITfTextInputProcessorEx、ITfKeyEventSink、
                               ITfThreadMgrEventSink、ITfCompositionSink、ITfEditSession
     register.cpp              DllRegisterServer / DllUnregisterServer（机器级 COM + TSF 配置）与 DllInstall(user)（用户级语言配置）
@@ -237,6 +247,7 @@ windows/
 - `com_smoke`：DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过。
 - DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`、`DllInstall`。
 - 设置界面自动化验证：启动 `conime_settings.exe`，切换简繁单选项、拖动滑块、点击保存后，预览标签更新且 `HKCU\Software\Conime\IME` 的 `ScriptMode` / `CandidateFontSize` / `CandidateFontFamily` 正确写入；重新打开时能读取已保存值。
+- 虚拟键盘验证：在设置界面勾选“展示虚拟键盘”并保存后，`HKCU\Software\Conime\IME\ShowVirtualKeyboard=1` 正确写入；在新启动的 TSF 宿主（RichEdit）窗口中输入 `1`、`U`、`4`、`1`、`6`，候选窗上方实测显示同宽虚拟键盘（候选字号 21 时 412×424 + 412×157，字号 30 时 556×568 + 556×177，左边缘对齐、间距 4px），各键依次以赤、橙、黄、绿、青、蓝、紫高亮对应键帽并循环回到赤色，组字时 `=` 翻页键同样高亮；按 `Space` 上屏后候选窗与虚拟键盘同时隐藏。
 
 **已在 Windows 记事本（新版 Notepad / RichEdit）完成真实端到端验证**：
 

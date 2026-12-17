@@ -23,6 +23,7 @@ struct AppSettings {
     std::wstring scriptMode = L"tc";
     int candidateFontSize = kDefaultCandidateFontSize;
     std::wstring candidateFontFamily = kDefaultCandidateFontFamily;
+    bool showVirtualKeyboard = false;
 };
 
 int ClampCandidateFontSize(int size);
@@ -32,9 +33,11 @@ std::wstring NormalizeCandidateFontFamily(const std::wstring& value);
 AppSettings LoadSettings();
 int LoadCandidateFontSize();
 std::wstring LoadCandidateFontFamily();
+bool LoadShowVirtualKeyboard();
 bool SaveScriptMode(const std::wstring& value);
 bool SaveCandidateFontSize(int size);
 bool SaveCandidateFontFamily(const std::wstring& family);
+bool SaveShowVirtualKeyboard(bool show);
 bool SaveSettings(const AppSettings& settings);
 
 UINT SettingsChangedMessage();

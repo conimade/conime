@@ -187,6 +187,8 @@ HRESULT TextService::ActivateInternal(ITfThreadMgr* threadMgr, TfClientId client
         Deactivate();
         return E_FAIL;
     }
+    // The virtual keyboard is optional; activation continues without it.
+    keyboard_.Create(g_hModule);
     window_.SetSettingsChangedCallback([this]() {
         engine_.ReloadScriptMode();
         UpdateCandidateWindow();
@@ -270,6 +272,8 @@ STDMETHODIMP TextService::Deactivate() {
     window_.SetSettingsChangedCallback(nullptr);
     window_.SetItemClickedCallback(nullptr);
     window_.Hide();
+    keyboard_.Hide();
+    keyboard_.Destroy();
     window_.Destroy();
     engine_.Shutdown();
     threadMgr_.Reset();
@@ -285,6 +289,7 @@ STDMETHODIMP TextService::Deactivate() {
 STDMETHODIMP TextService::OnSetFocus(BOOL foreground) {
     if (!foreground) {
         window_.Hide();
+        keyboard_.Hide();
     } else {
         engine_.ReloadScriptMode();
         UpdateCandidateWindow();
@@ -327,6 +332,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM /
 
     if (input.vk < 256) eatenKeys_[input.vk] = true;
     *eaten = TRUE;
+    keyboard_.Highlight(input.vk);
 
     // Navigation keys (Tab/arrows/page keys) only move the highlight. Avoid
     // rewriting the composition for them, otherwise some hosts recompute the
@@ -625,15 +631,33 @@ void TextService::UpdateAnchor(ITfContext* context, TfEditCookie ec) {
 void TextService::UpdateCandidateWindow() {
     if (!active_ || window_.hwnd() == nullptr) {
         window_.Hide();
+        keyboard_.Hide();
         return;
     }
     const WindowState state = engine_.GetWindowState();
     if (!state.visible) {
         window_.Hide();
+        keyboard_.Hide();
         return;
     }
     RECT anchor = anchor_;
     window_.Update(state, hasAnchor_ ? &anchor : nullptr);
+    UpdateVirtualKeyboard();
+}
+
+void TextService::UpdateVirtualKeyboard() {
+    if (keyboard_.hwnd() == nullptr) return;
+    if (!LoadShowVirtualKeyboard()) {
+        keyboard_.Hide();
+        return;
+    }
+    RECT candidate{};
+    if (window_.hwnd() == nullptr || !IsWindowVisible(window_.hwnd()) ||
+        !GetWindowRect(window_.hwnd(), &candidate)) {
+        keyboard_.Hide();
+        return;
+    }
+    keyboard_.Show(candidate, GetDpiForWindow(window_.hwnd()));
 }
 
 }  // namespace conime_win

@@ -24,6 +24,7 @@ constexpr int IDC_FONT_VALUE = 1011;
 constexpr int IDC_PREVIEW = 1012;
 constexpr int IDC_STATUS = 1013;
 constexpr int IDC_FONT_FAMILY = 1014;
+constexpr int IDC_VIRTUAL_KEYBOARD = 1015;
 
 int Scale(int value, int dpi) {
     return MulDiv(value, dpi, 96);
@@ -40,6 +41,7 @@ struct AppState {
     HWND fontValue = nullptr;
     HWND fontCombo = nullptr;
     HWND preview = nullptr;
+    HWND virtualKeyboardCheck = nullptr;
     HWND status = nullptr;
     HFONT uiFont = nullptr;
     HFONT previewFont = nullptr;
@@ -152,6 +154,9 @@ void SaveCurrentSettings() {
     settings.scriptMode = SelectedScriptMode();
     settings.candidateFontSize = ClampCandidateFontSize(SliderValue());
     settings.candidateFontFamily = SelectedFontFamily();
+    settings.showVirtualKeyboard =
+        g_app.virtualKeyboardCheck != nullptr &&
+        SendMessageW(g_app.virtualKeyboardCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (SaveSettings(settings)) {
         NotifySettingsChanged();
         SetWindowTextW(g_app.status, L"已保存，设置立即生效。");
@@ -204,9 +209,12 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
     g_app.fontValue = add(L"STATIC", L"21 px", SS_LEFT, IDC_FONT_VALUE, 386, 260, 60, 20);
     g_app.preview = add(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | WS_BORDER,
                         IDC_PREVIEW, 30, 296, 420, 64);
-    g_app.status = add(L"STATIC", L"设置保存后立即生效。", SS_LEFT, IDC_STATUS, 16, 386, 448, 22);
-    add(L"BUTTON", L"保存", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 278, 420, 88, 30);
-    add(L"BUTTON", L"关闭", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 376, 420, 88, 30);
+    g_app.virtualKeyboardCheck = add(
+        L"BUTTON", L"展示虚拟键盘（候选窗上方显示按键，按键按色表循环高亮）",
+        BS_AUTOCHECKBOX | WS_TABSTOP, IDC_VIRTUAL_KEYBOARD, 30, 382, 420, 24);
+    g_app.status = add(L"STATIC", L"设置保存后立即生效。", SS_LEFT, IDC_STATUS, 16, 414, 448, 22);
+    add(L"BUTTON", L"保存", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 278, 448, 88, 30);
+    add(L"BUTTON", L"关闭", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 376, 448, 88, 30);
 
     if (g_app.slider != nullptr) {
         SendMessageW(g_app.slider, TBM_SETRANGE, TRUE,
@@ -225,6 +233,10 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
     if (selected != nullptr) SendMessageW(selected, BM_SETCHECK, BST_CHECKED, 0);
 
     PopulateFontFamilies(initial.candidateFontFamily);
+    if (g_app.virtualKeyboardCheck != nullptr) {
+        SendMessageW(g_app.virtualKeyboardCheck, BM_SETCHECK,
+                     initial.showVirtualKeyboard ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
     UpdatePreview();
 }
 
@@ -346,7 +358,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if (RegisterClassExW(&wc) == 0) return 1;
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rect{0, 0, Scale(480, g_app.dpi), Scale(472, g_app.dpi)};
+    RECT rect{0, 0, Scale(480, g_app.dpi), Scale(500, g_app.dpi)};
     AdjustWindowRectEx(&rect, style, FALSE, 0);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
