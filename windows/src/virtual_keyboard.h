@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace conime_win {
 
@@ -51,10 +52,11 @@ public:
     // Highlights the virtual key for vk and advances the colour cycle. Keys
     // stay highlighted until a character is committed or the service is
     // deactivated; pressing the same key again moves it to the newest colour.
+    // Consecutive highlighted keys are connected with arrows in press order.
     // Returns false when vk has no key on the virtual keyboard.
     bool Highlight(uint32_t vk);
 
-    // Clears every key highlight and restarts the colour cycle at 赤.
+    // Clears every key highlight and arrow, and restarts the colour cycle at 赤.
     void ResetHighlights();
 
 private:
@@ -97,6 +99,7 @@ private:
     HPEN keyPen_ = nullptr;
     int colorIndex_ = -1;
     int keyColors_[256] = {};
+    std::vector<uint32_t> highlightOrder_;
     std::wstring title_;
     int page_ = 0;
     int pageCount_ = 0;

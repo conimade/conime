@@ -5,6 +5,7 @@
 #include "settings.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cwctype>
 #include <iterator>
@@ -120,6 +121,79 @@ int ComputeKeyboardHeight(int width, int dpi) {
            (kRowCount - 1) * gap;
 }
 
+POINT KeyCenter(const RECT& rect) {
+    return POINT{(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2};
+}
+
+// Point where the ray from center toward target leaves rect.
+POINT RectEdgeToward(const RECT& rect, POINT center, POINT target) {
+    const double dx = static_cast<double>(target.x - center.x);
+    const double dy = static_cast<double>(target.y - center.y);
+    if (dx == 0.0 && dy == 0.0) return center;
+    const double halfW = std::max(1.0, static_cast<double>(rect.right - rect.left) / 2.0);
+    const double halfH = std::max(1.0, static_cast<double>(rect.bottom - rect.top) / 2.0);
+    const double tx = dx != 0.0 ? halfW / std::fabs(dx) : 1e30;
+    const double ty = dy != 0.0 ? halfH / std::fabs(dy) : 1e30;
+    const double t = std::min(std::min(tx, ty), 1.0);
+    return POINT{static_cast<int>(std::lround(center.x + dx * t)),
+                 static_cast<int>(std::lround(center.y + dy * t))};
+}
+
+COLORREF ArrowColor(int colorIndex) {
+    // Yellow is too pale against the key background; use a deeper gold.
+    if (colorIndex == 2) return RGB(196, 148, 0);
+    if (colorIndex < 0 || colorIndex >= kVirtualKeyColorCount) return kColorTable[0];
+    return kColorTable[colorIndex];
+}
+
+void DrawArrow(HDC dc, const RECT& fromRect, const RECT& toRect, int colorIndex, int dpi) {
+    const POINT fromCenter = KeyCenter(fromRect);
+    const POINT toCenter = KeyCenter(toRect);
+    if (fromCenter.x == toCenter.x && fromCenter.y == toCenter.y) return;
+
+    const POINT fromEdge = RectEdgeToward(fromRect, fromCenter, toCenter);
+    POINT tail{static_cast<int>(std::lround(fromCenter.x + (fromEdge.x - fromCenter.x) * 0.5)),
+               static_cast<int>(std::lround(fromCenter.y + (fromEdge.y - fromCenter.y) * 0.5))};
+    const POINT tip = RectEdgeToward(toRect, toCenter, fromCenter);
+
+    const double dx = static_cast<double>(tip.x - tail.x);
+    const double dy = static_cast<double>(tip.y - tail.y);
+    const double length = std::hypot(dx, dy);
+    if (length < 2.0) return;
+    const double ux = dx / length;
+    const double uy = dy / length;
+    const int headLength = std::max(4, std::min(Scale(8, dpi), static_cast<int>(length * 0.55)));
+    const int headHalf = std::max(2, headLength * 5 / 10);
+    const POINT base{
+        static_cast<int>(std::lround(tip.x - ux * headLength)),
+        static_cast<int>(std::lround(tip.y - uy * headLength))};
+    const POINT wingA{
+        static_cast<int>(std::lround(base.x - uy * headHalf)),
+        static_cast<int>(std::lround(base.y + ux * headHalf))};
+    const POINT wingB{
+        static_cast<int>(std::lround(base.x + uy * headHalf)),
+        static_cast<int>(std::lround(base.y - ux * headHalf))};
+
+    const COLORREF color = ArrowColor(colorIndex);
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, Scale(2, dpi)), color);
+    HBRUSH brush = CreateSolidBrush(color);
+    if (pen == nullptr || brush == nullptr) {
+        if (pen != nullptr) DeleteObject(pen);
+        if (brush != nullptr) DeleteObject(brush);
+        return;
+    }
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    MoveToEx(dc, tail.x, tail.y, nullptr);
+    LineTo(dc, base.x, base.y);
+    POINT head[3] = {wingA, wingB, tip};
+    Polygon(dc, head, 3);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
 const KeyDef* FindKey(uint32_t vk) {
     for (const RowDef& row : kRows) {
         for (int index = 0; index < row.count; ++index) {
@@ -179,6 +253,7 @@ bool VirtualKeyboard::Create(HINSTANCE instance) {
 void VirtualKeyboard::ResetHighlights() {
     colorIndex_ = -1;
     for (int& color : keyColors_) color = -1;
+    highlightOrder_.clear();
     if (hwnd_ != nullptr && visible_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -380,6 +455,9 @@ bool VirtualKeyboard::Highlight(uint32_t vk) {
     if (FindKey(vk) == nullptr) return false;
     colorIndex_ = NextVirtualKeyColor(colorIndex_);
     if (vk < std::size(keyColors_)) keyColors_[vk] = colorIndex_;
+    const auto existing = std::find(highlightOrder_.begin(), highlightOrder_.end(), vk);
+    if (existing != highlightOrder_.end()) highlightOrder_.erase(existing);
+    highlightOrder_.push_back(vk);
     if (hwnd_ != nullptr && visible_) InvalidateRect(hwnd_, nullptr, FALSE);
     return true;
 }
@@ -429,6 +507,8 @@ void VirtualKeyboard::Paint(HDC target) {
               DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     const int keysTop = pad_ + headerHeight_ + headerGap_;
+    RECT keyRects[256] = {};
+    bool hasKeyRect[256] = {};
     for (int rowIndex = 0; rowIndex < kRowCount; ++rowIndex) {
         const RowDef& row = kRows[rowIndex];
         const int rowWidth = row.count * keyWidth_ + (row.count - 1) * gap_;
@@ -443,6 +523,10 @@ void VirtualKeyboard::Paint(HDC target) {
                 0};
             rect.right = rect.left + keyWidth_;
             rect.bottom = rect.top + keyHeight_;
+            if (key.vk < std::size(keyRects)) {
+                keyRects[key.vk] = rect;
+                hasKeyRect[key.vk] = true;
+            }
 
             const bool mapped = key.zhuyin != nullptr;
             const int keyColor = key.vk < std::size(keyColors_) ? keyColors_[key.vk] : -1;
@@ -483,6 +567,16 @@ void VirtualKeyboard::Paint(HDC target) {
             DrawTextW(memDc_, key.latin, -1, &labelRect,
                       DT_RIGHT | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX);
         }
+    }
+
+    // Connect highlighted keys with arrows in press order.
+    for (size_t index = 1; index < highlightOrder_.size(); ++index) {
+        const uint32_t fromVk = highlightOrder_[index - 1];
+        const uint32_t toVk = highlightOrder_[index];
+        if (fromVk >= std::size(keyRects) || toVk >= std::size(keyRects)) continue;
+        if (!hasKeyRect[fromVk] || !hasKeyRect[toVk]) continue;
+        const int colorIndex = (fromVk < std::size(keyColors_)) ? keyColors_[fromVk] : -1;
+        DrawArrow(memDc_, keyRects[fromVk], keyRects[toVk], colorIndex, dpi_);
     }
 
     HPEN oldPen = static_cast<HPEN>(SelectObject(memDc_, borderPen_));
