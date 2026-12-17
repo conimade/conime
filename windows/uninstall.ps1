@@ -52,6 +52,10 @@ foreach ($file in @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt')) {
     }
 }
 if (Test-Path -LiteralPath $InstallDir) {
+    Get-ChildItem -LiteralPath $InstallDir -Filter 'conime_tsf.dll.old-*' -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+}
+if (Test-Path -LiteralPath $InstallDir) {
     $remaining = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
     if ($remaining.Count -eq 0) {
         Remove-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue

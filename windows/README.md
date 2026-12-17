@@ -98,19 +98,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
 脚本会：
 
 1. 若没有 Release 产物则先执行构建（`-NoBuild` 可禁止自动构建）。
-2. 复制 `conime_tsf.dll`、`conime_core.bin`、`symbols.txt` 到 `C:\Program Files\Conime`（可用 `-InstallDir` 修改）。
+2. 复制 `conime_tsf.dll`、`conime_core.bin`、`symbols.txt` 到 `C:\Program Files\Conime`（可用 `-InstallDir` 修改）。若旧版 DLL 正被进程占用，脚本会先在 NTFS 上将其改名为 `conime_tsf.dll.old-*` 再写入新版（新启动的进程立即加载新版，旧文件在下次安装/卸载时清理）。
 3. 调用 64 位 `regsvr32 /s` 执行 DLL 自注册：
    - COM 类 `{529D6494-4925-46AA-A966-EA9BD225A763}`，Apartment 线程模型；
    - TSF 类别 `GUID_TFCAT_TIP_KEYBOARD`；
-   - 语言配置：中文（繁体，台湾）`0x0404`（配置 GUID `{371E2706-9033-47EA-BF6D-7A520C2951F3}`）与中文（简体，中国）`0x0804`（配置 GUID `{64C62EC6-9A2B-4FC9-8EEE-D3CE78AEFFC8}`）。
+   - 语言配置：中文（繁体，台湾）`0x0404`（配置 GUID `{371E2706-9033-47EA-BF6D-7A520C2951F3}`）与中文（简体，中国）`0x0804`（配置 GUID `{64C62EC6-9A2B-4FC9-8EEE-D3CE78AEFFC8}`）；
+   - 通过 `input.dll!InstallLayoutOrTip` 把两个配置加入当前用户的输入法列表并启用（`RegisterProfile` 使用 `bEnabledByDefault=FALSE`），同时保留已有的其他输入法。卸载时使用 `InstallLayoutOrTip(..., 0x1)` 从用户列表移除。
 
 启用步骤：
 
-1. 打开 **设置 > 时间和语言 > 语言和区域**，添加或选择“中文（繁体，台湾）”或“中文（简体，中国）”。
-2. 在该语言的“语言选项 / 键盘”中添加 **Conime 注音輸入法**。
-3. 用任务栏语言栏或 `Win+Space` 切换到 Conime 即可在记事本、浏览器、Office 等 TSF 应用中使用。
-
-> 若 Windows 正在使用旧版 DLL 的进程，覆盖复制可能失败；请关闭已加载输入法的应用或重启后重新运行安装脚本。
+1. 安装脚本执行后，当前用户语言列表中应已出现 **Conime 注音输入法**（简体中文）和 **Conime 注音輸入法**（繁体中文）。如语言列表未刷新，可在 **设置 > 时间和语言 > 语言和区域** 中确认/添加对应语言与键盘。
+2. 用任务栏语言栏或按 `Win+Space` 切换到 Conime。
+3. 切换到 Conime 后即可在记事本、浏览器、Office 等 TSF 应用中使用；若某应用在安装前已启动，重启该应用以加载新版 DLL。
 
 卸载：
 
@@ -163,10 +162,15 @@ windows/
 - `com_smoke`：DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过。
 - DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`。
 
-**尚未在本机完成**：管理员权限下的 TSF 注册、语言栏启用以及在真实应用中的键盘输入验证（当前会话无管理员权限，未执行安装）。运行 `install.ps1` 后建议重点验证：
+**已在 Windows 记事本（新版 Notepad / RichEdit）完成真实端到端验证**：
 
-1. 记事本 / WordPad：`1`、`u`、`4` 组字与 `Space` 上屏；`Tab` 选字、`-`/`=` 翻页；`Esc` 取消。
-2. 浏览器输入框（Chrome / Edge）与 Office：composition 文本替换、上屏无残留注音、无重复字符。
-3. `Shift+Tab` 符号面板、`Shift+,` / `Shift+.` / `Shift+/` 标点、`-` 空闲输入 ㄦ 与组字中翻页的冲突行为。
-4. 不同 DPI 缩放（100% / 150% / 200%）下候选窗的位置、尺寸，以及多显示器 / 任务栏遮挡时的定位。
-5. 切换窗口、最小化、Win+Space 切换输入法时的组合清理与候选窗隐藏。
+- 通过提权的 `windows\install.ps1` 安装到 `C:\Program Files\Conime`；`Win+Space` 切换到 Conime 后，记事本加载 `C:\Program Files\Conime\conime_tsf.dll`。
+- 输入 `1` `u` `4` 显示组合文本 `ㄅㄧˋ` 与 8×8 候选窗（`1/5` 页），`Space` 上屏首选字并隐藏候选窗。
+- `Tab` 开始选字、方向键移动、`Space` 上屏所选候选；`-` 空闲输入 ㄦ、组字中 `=`/`-` 翻页；`Esc` 取消并清空组合文本。
+- `Shift+,` / `Shift+.` / `Shift+/` 直接输出 `,` `.` `?`；`Shift+Tab` 打开 8×8 符号面板（`1/8` 页，477 项），`Tab` + `Space` 上屏所选符号。
+
+仍建议在其他宿主中补充验证：
+
+1. 浏览器输入框（Chrome / Edge）与 Office：composition 文本替换、上屏无残留注音、无重复字符。
+2. 不同 DPI 缩放（100% / 150% / 200%）下候选窗的位置、尺寸，以及多显示器 / 任务栏遮挡时的定位。
+3. 切换窗口、最小化、Win+Space 切换输入法时的组合清理与候选窗隐藏。

@@ -45,13 +45,33 @@ if ($missing.Count -gt 0) {
 }
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+Get-ChildItem -LiteralPath $InstallDir -Filter 'conime_tsf.dll.old-*' -ErrorAction SilentlyContinue |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 foreach ($file in $required) {
     $src = Join-Path $sourceDir $file
     $dst = Join-Path $InstallDir $file
+    $backup = $null
+    if ($file -eq 'conime_tsf.dll' -and (Test-Path -LiteralPath $dst)) {
+        # A loaded DLL cannot be overwritten but can be renamed on NTFS. Move
+        # the old image aside so explorer or other TSF hosts can keep running
+        # while new processes load the updated DLL.
+        $backup = $dst + '.old-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+        try {
+            Move-Item -LiteralPath $dst -Destination $backup -Force -ErrorAction Stop
+        } catch {
+            $backup = $null
+        }
+    }
     try {
-        Copy-Item -LiteralPath $src -Destination $dst -Force
+        Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
     } catch {
+        if ($backup -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $dst)) {
+            Move-Item -LiteralPath $backup -Destination $dst -Force -ErrorAction SilentlyContinue
+        }
         throw ('复制 ' + $file + ' 失败，可能有正在使用旧版 DLL 的程序。请关闭使用中的程序（或重启）后重试。原始错误: ' + $_.Exception.Message)
+    }
+    if ($backup) {
+        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
     }
 }
 
