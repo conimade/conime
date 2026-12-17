@@ -94,13 +94,8 @@ TextService::~TextService() {
 
 STDMETHODIMP TextService::QueryInterface(REFIID riid, void** ppv) {
     if (ppv == nullptr) return E_POINTER;
-    if (riid == IID_IUnknown || riid == IID_ITfTextInputProcessorEx ||
-        riid == IID_ITfTextInputProcessor) {
-        *ppv = static_cast<ITfTextInputProcessorEx*>(this);
-    } else if (riid == IID_ITfKeyEventSink) {
-        *ppv = static_cast<ITfKeyEventSink*>(this);
-    } else if (riid == IID_ITfThreadMgrEventSink) {
-        *ppv = static_cast<ITfThreadMgrEventSink*>(this);
+    if (riid == IID_IUnknown || IsEqualGUID(riid, kIidConimeImpl)) {
+        *ppv = static_cast<IConimeImpl*>(this);
     } else if (riid == IID_ITfCompositionSink) {
         *ppv = static_cast<ITfCompositionSink*>(this);
     } else {
@@ -169,7 +164,7 @@ void TextService::SetActiveContext(ITfContext* context) {
     for (bool& key : eatenKeys_) key = false;
 }
 
-HRESULT TextService::ActivateInternal(ITfThreadMgr* threadMgr, TfClientId clientId) {
+HRESULT TextService::Activate(ITfThreadMgr* threadMgr, TfClientId clientId) {
     if (active_) Deactivate();
     if (threadMgr == nullptr) return E_INVALIDARG;
 
@@ -203,45 +198,11 @@ HRESULT TextService::ActivateInternal(ITfThreadMgr* threadMgr, TfClientId client
 
     active_ = true;
     RefreshContextFromFocus();
-
-    ComPtr<ITfKeystrokeMgr> keystrokeMgr;
-    HRESULT hr = threadMgr_.As(&keystrokeMgr);
-    if (FAILED(hr) || keystrokeMgr == nullptr) {
-        Deactivate();
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    hr = keystrokeMgr->AdviseKeyEventSink(clientId_,
-                                          static_cast<ITfKeyEventSink*>(this),
-                                          TRUE);
-    if (FAILED(hr)) {
-        Deactivate();
-        return hr;
-    }
-    keystrokeMgr_ = keystrokeMgr;
-    keySinkAdvised_ = true;
-
-    ComPtr<ITfSource> source;
-    if (SUCCEEDED(threadMgr_.As(&source)) && source != nullptr) {
-        hr = source->AdviseSink(IID_ITfThreadMgrEventSink,
-                                static_cast<ITfThreadMgrEventSink*>(this),
-                                &threadSinkCookie_);
-        if (FAILED(hr)) {
-            threadSinkCookie_ = TF_INVALID_COOKIE;
-        }
-    } else {
-        Deactivate();
-        return E_FAIL;
-    }
     return S_OK;
 }
 
-STDMETHODIMP TextService::Activate(ITfThreadMgr* threadMgr, TfClientId clientId) {
-    return ActivateInternal(threadMgr, clientId);
-}
-
-STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* threadMgr, TfClientId clientId,
-                                     DWORD /*flags*/) {
-    return ActivateInternal(threadMgr, clientId);
+STDMETHODIMP_(BOOL) TextService::IsComposing() {
+    return composition_ != nullptr ? TRUE : FALSE;
 }
 
 STDMETHODIMP TextService::Deactivate() {
@@ -255,19 +216,6 @@ STDMETHODIMP TextService::Deactivate() {
     composition_.Reset();
     engine_.Reset();
 
-    if (keySinkAdvised_ && keystrokeMgr_ != nullptr &&
-        clientId_ != TF_CLIENTID_NULL) {
-        keystrokeMgr_->UnadviseKeyEventSink(clientId_);
-    }
-    keySinkAdvised_ = false;
-    keystrokeMgr_.Reset();
-    if (threadMgr_ != nullptr && threadSinkCookie_ != TF_INVALID_COOKIE) {
-        ComPtr<ITfSource> source;
-        if (SUCCEEDED(threadMgr_.As(&source)) && source != nullptr) {
-            source->UnadviseSink(threadSinkCookie_);
-        }
-    }
-    threadSinkCookie_ = TF_INVALID_COOKIE;
     context_.Reset();
     window_.SetSettingsChangedCallback(nullptr);
     window_.SetItemClickedCallback(nullptr);
@@ -373,7 +321,8 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* /*documentMgr*/) {
     return S_OK;
 }
 
-STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* /*previous*/) {
+STDMETHODIMP TextService::OnThreadSetFocus(ITfDocumentMgr* focus,
+                                            ITfDocumentMgr* /*previous*/) {
     ComPtr<ITfContext> context;
     if (focus != nullptr) {
         ComPtr<ITfDocumentMgr> document;

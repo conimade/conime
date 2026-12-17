@@ -16,7 +16,7 @@
 
 ## Windows 版（TSF）
 
-`windows/` 目录提供原生 C++ TSF 输入法 DLL，复用同一 C++17 字典核心与 `conime_core.bin`，候选窗为 8×8 网格（`Tab` / 方向键选择、`Space` 上屏、`-` / `=` 翻页、`Shift+Tab` 符号面板），并附带原生 Win32 设置界面（简繁四模式、候选字体选择、候选字大小 14–30 px 调节与可选的候选窗上方同宽虚拟键盘）和通知区域托盘图标（右键或候选窗右键打开设置），候选窗支持鼠标左键点字直接上屏；常用候选按使用次数自动排到前面。运行 `windows\package_msi.ps1` 可生成 `Conime-<version>-x64.msi`（x64，支持静默安装、升级与卸载，默认保留用户设置与学习数据）。构建、安装、MSI 打包与按键说明见 [windows/README.md](windows/README.md)。
+`windows/` 目录提供原生 C++ TSF 输入法 DLL，复用同一 C++17 字典核心与 `conime_core.bin`，候选窗为 8×8 网格（`Tab` / 方向键选择、`Space` 上屏、`-` / `=` 翻页、`Shift+Tab` 符号面板），并附带原生 Win32 设置界面（简繁四模式、候选字体选择、候选字大小 14–30 px 调节与可选的候选窗上方同宽虚拟键盘）和通知区域托盘图标（右键或候选窗右键打开设置），候选窗支持鼠标左键点字直接上屏；常用候选按使用次数自动排到前面。`conime_tsf.dll` 为稳定加载壳，输入逻辑位于版本化实现 DLL（`conime_tsf_impl_<hash>.dll`），更新实现并广播设置后可被已启动的宿主热重载；首次从旧单体 DLL 升级仍需重启旧宿主。运行 `windows\package_msi.ps1` 可生成 `Conime-<version>-x64.msi`（x64，支持静默安装、升级与卸载，默认保留用户设置与学习数据）。构建、安装、MSI 打包与按键说明见 [windows/README.md](windows/README.md)。
 
 ## 功能
 

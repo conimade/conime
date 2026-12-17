@@ -1,7 +1,7 @@
 #include <windows.h>
 #include <unknwn.h>
 
-#include "text_service.h"
+#include "shell_service.h"
 #include "tsf_guids.h"
 
 #include <atomic>
@@ -47,7 +47,7 @@ public:
         if (ppv == nullptr) return E_POINTER;
         *ppv = nullptr;
         if (outer != nullptr) return CLASS_E_NOAGGREGATION;
-        auto* service = new (std::nothrow) conime_win::TextService();
+        auto* service = new (std::nothrow) conime_win::ShellTextService();
         if (service == nullptr) return E_OUTOFMEMORY;
         const HRESULT hr = service->QueryInterface(riid, ppv);
         service->Release();
@@ -99,5 +99,6 @@ STDAPI DllGetClassObject(REFCLSID clsid, REFIID riid, LPVOID* ppv) {
 }
 
 STDAPI DllCanUnloadNow(void) {
-    return g_liveObjects.load() == 0 ? S_OK : S_FALSE;
+    conime_win::CleanupRetiredModules();
+    return (g_liveObjects.load() == 0 && !conime_win::HasRetiredModules()) ? S_OK : S_FALSE;
 }

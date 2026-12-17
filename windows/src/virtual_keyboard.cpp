@@ -3,12 +3,32 @@
 #include "virtual_keyboard.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cwctype>
 #include <iterator>
+
+#include <cstdio>
 
 namespace conime_win {
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"ConimeVirtualKeyboardWindowClass";
+
+std::wstring MakeWindowClass(const wchar_t* base, HINSTANCE instance) {
+    wchar_t path[MAX_PATH * 4] = {};
+    const DWORD length = GetModuleFileNameW(instance, path, static_cast<DWORD>(std::size(path)));
+    if (length == 0 || length >= std::size(path)) return base;
+    uint64_t hash = 1469598103934665603ull;
+    for (DWORD i = 0; i < length; ++i) {
+        hash ^= static_cast<uint64_t>(towlower(path[i]));
+        hash *= 1099511628211ull;
+    }
+    wchar_t suffix[32] = {};
+    swprintf_s(suffix, L"_%016llX", static_cast<unsigned long long>(hash));
+    return std::wstring(base) + suffix;
+}
+
+
 constexpr COLORREF kBackgroundColor = RGB(238, 242, 247);
 constexpr COLORREF kKeyColor = RGB(255, 255, 255);
 constexpr COLORREF kDisabledKeyColor = RGB(233, 236, 240);
@@ -110,7 +130,8 @@ bool VirtualKeyboard::Create(HINSTANCE instance) {
     wc.lpfnWndProc = StaticWndProc;
     wc.hInstance = instance_;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = kWindowClass;
+    class_name_ = MakeWindowClass(kWindowClass, instance_);
+    wc.lpszClassName = class_name_.c_str();
     if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         return false;
     }
@@ -126,7 +147,7 @@ bool VirtualKeyboard::Create(HINSTANCE instance) {
 
     hwnd_ = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-        kWindowClass, L"", WS_POPUP, 0, 0, 0, 0,
+        class_name_.c_str(), L"", WS_POPUP, 0, 0, 0, 0,
         nullptr, nullptr, instance_, this);
     if (hwnd_ == nullptr) {
         Destroy();
@@ -184,6 +205,10 @@ void VirtualKeyboard::Destroy() {
     if (keyPen_ != nullptr) {
         DeleteObject(keyPen_);
         keyPen_ = nullptr;
+    }
+    if (!class_name_.empty() && instance_ != nullptr) {
+        UnregisterClassW(class_name_.c_str(), instance_);
+        class_name_.clear();
     }
     memWidth_ = 0;
     memHeight_ = 0;

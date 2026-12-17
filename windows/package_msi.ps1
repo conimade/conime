@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $sourceDir = Join-Path $here 'build\bin'
-$required = @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe', 'conime_tray.exe')
+$required = @('conime_tsf.dll', 'conime_tsf_impl.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe', 'conime_tray.exe')
 
 if (-not $NoBuild) {
     $buildArgs = @{ Config = $Config }
@@ -97,13 +97,17 @@ New-Item -ItemType Directory -Path $objDir -Force | Out-Null
 $wxs = Join-Path $here 'installer\Conime.wxs'
 $license = Join-Path $here 'installer\License.rtf'
 $localization = Join-Path $here 'installer\Conime.zh-cn.wxl'
+$implSource = Join-Path $sourceDir 'conime_tsf_impl.dll'
+$implHash = (Get-FileHash -LiteralPath $implSource -Algorithm SHA256).Hash.ToLowerInvariant()
+$implFileName = 'conime_tsf_impl_' + $implHash.Substring(0, 12) + '.dll'
+
 $wixobj = Join-Path $objDir 'Conime.wixobj'
 $msiPath = Join-Path $OutputDir ('Conime-' + $Version + '-x64.msi')
 $candle = Join-Path $wixDir 'candle.exe'
 $light = Join-Path $wixDir 'light.exe'
 $uiExtension = Join-Path $wixDir 'WixUIExtension.dll'
 
-& $candle -nologo -arch x64 "-dSourceDir=$sourceDir" "-dProductVersion=$Version" "-dLicenseRtf=$license" -out $wixobj $wxs
+& $candle -nologo -arch x64 "-dSourceDir=$sourceDir" "-dProductVersion=$Version" "-dLicenseRtf=$license" "-dImplFileName=$implFileName" -out $wixobj $wxs
 if ($LASTEXITCODE -ne 0) { throw 'candle.exe 编译 WiX 源失败。' }
 
 & $light -nologo -ext $uiExtension -loc $localization -sw1076 -out $msiPath $wixobj

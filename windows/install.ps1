@@ -44,7 +44,7 @@ if (-not (Test-Administrator)) {
 
 $builder = Join-Path $PSScriptRoot 'build.ps1'
 $sourceDir = Join-Path $PSScriptRoot 'build\bin'
-$required = @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe', 'conime_tray.exe')
+$required = @('conime_tsf.dll', 'conime_tsf_impl.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe', 'conime_tray.exe')
 
 $missing = @($required | Where-Object { -not (Test-Path (Join-Path $sourceDir $_)) })
 if ($missing.Count -gt 0) {
@@ -63,9 +63,15 @@ Get-Process -Name 'conime_tray' -ErrorAction SilentlyContinue |
     Stop-Process -Force -ErrorAction SilentlyContinue
 Get-ChildItem -LiteralPath $InstallDir -Filter '*.old-*' -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+$implHash = (Get-FileHash -LiteralPath (Join-Path $sourceDir 'conime_tsf_impl.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
+$implFileName = 'conime_tsf_impl_' + $implHash.Substring(0, 12) + '.dll'
 foreach ($file in $required) {
     $src = Join-Path $sourceDir $file
-    $dst = Join-Path $InstallDir $file
+    if ($file -eq 'conime_tsf_impl.dll') {
+        $dst = Join-Path $InstallDir $implFileName
+    } else {
+        $dst = Join-Path $InstallDir $file
+    }
     if (Test-Path -LiteralPath $dst) {
         $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
         $dstHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
@@ -97,6 +103,15 @@ foreach ($file in $required) {
         Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
     }
 }
+
+# Keep old implementation copies only while an old process still has them
+# mapped. New processes follow the HKLM pointer to the freshly installed file.
+Get-ChildItem -LiteralPath $InstallDir -Filter 'conime_tsf_impl*.dll' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -ne $implFileName } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+$implKey = 'HKLM:\Software\Conime\IME'
+New-Item -Path $implKey -Force | Out-Null
+Set-ItemProperty -Path $implKey -Name 'ImplementationDll' -Value $implFileName -Type String -Force
 
 $regsvr = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
     Join-Path $env:SystemRoot 'Sysnative\regsvr32.exe'
@@ -152,5 +167,13 @@ Write-Host '启用方式:'
 Write-Host '  1. 打开 设置 > 时间和语言 > 语言和区域，添加/选择 中文(繁体，台湾) 或 中文(简体，中国)。'
 Write-Host '  2. 在语言选项的“键盘”中添加 Conime 注音輸入法。'
 Write-Host '  3. 在任务栏语言栏或按 Win+Space 切换到 Conime。'
+try {
+    $settingsMessage = 0
+    if (-not ('ConimeBroadcast' -as [type])) {
+        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class ConimeBroadcast { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern uint RegisterWindowMessage(string s); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); }'
+    }
+    $settingsMessage = [ConimeBroadcast]::RegisterWindowMessage('ConimeSettingsChangedMessage')
+    [void][ConimeBroadcast]::PostMessage([IntPtr]0xFFFF, $settingsMessage, [IntPtr]::Zero, [IntPtr]::Zero)
+} catch {}
 Write-Host ''
 Write-Host '默认输出繁体中文；打开“Conime 设置”或右键托盘图标/候选窗可切换简体/繁体/繁简/简繁并调整候选字大小，也可使用 windows\set-script-mode.ps1。'

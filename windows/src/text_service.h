@@ -15,6 +15,7 @@
 
 #include "candidate_window.h"
 #include "engine.h"
+#include "impl_api.h"
 #include "virtual_keyboard.h"
 
 namespace conime_win {
@@ -43,9 +44,7 @@ private:
     bool hasBuffer_ = false;
 };
 
-class TextService final : public ITfTextInputProcessorEx,
-                          public ITfKeyEventSink,
-                          public ITfThreadMgrEventSink,
+class TextService final : public IConimeImpl,
                           public ITfCompositionSink {
 public:
     TextService();
@@ -56,13 +55,12 @@ public:
     STDMETHODIMP_(ULONG) AddRef() override;
     STDMETHODIMP_(ULONG) Release() override;
 
-    // ITfTextInputProcessor / ITfTextInputProcessorEx
+    // IConimeImpl
     STDMETHODIMP Activate(ITfThreadMgr* threadMgr, TfClientId clientId) override;
     STDMETHODIMP Deactivate() override;
-    STDMETHODIMP ActivateEx(ITfThreadMgr* threadMgr, TfClientId clientId,
-                            DWORD flags) override;
+    STDMETHODIMP_(BOOL) IsComposing() override;
 
-    // ITfKeyEventSink
+    // IConimeImpl key sink callbacks
     STDMETHODIMP OnSetFocus(BOOL foreground) override;
     STDMETHODIMP OnTestKeyDown(ITfContext* context, WPARAM wParam, LPARAM lParam,
                                BOOL* eaten) override;
@@ -74,14 +72,15 @@ public:
                          BOOL* eaten) override;
     STDMETHODIMP OnPreservedKey(ITfContext* context, REFGUID guid, BOOL* eaten) override;
 
-    // ITfThreadMgrEventSink
+    // IConimeImpl thread manager event sink callbacks
     STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr* documentMgr) override;
     STDMETHODIMP OnUninitDocumentMgr(ITfDocumentMgr* documentMgr) override;
-    STDMETHODIMP OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* previous) override;
+    STDMETHODIMP OnThreadSetFocus(ITfDocumentMgr* focus,
+                                  ITfDocumentMgr* previous) override;
     STDMETHODIMP OnPushContext(ITfContext* context) override;
     STDMETHODIMP OnPopContext(ITfContext* context) override;
 
-    // ITfCompositionSink
+    // IConimeImpl composition callback (also implements ITfCompositionSink)
     STDMETHODIMP OnCompositionTerminated(TfEditCookie ec,
                                          ITfComposition* composition) override;
 
@@ -89,7 +88,6 @@ private:
     friend class EditSession;
 
     static KeyInput BuildKeyInput(WPARAM wParam);
-    HRESULT ActivateInternal(ITfThreadMgr* threadMgr, TfClientId clientId);
     void RefreshContextFromFocus();
     void SetActiveContext(ITfContext* context);
     std::wstring ResolveAssetDirectory() const;
@@ -114,10 +112,7 @@ private:
 
     std::atomic<ULONG> refCount_{1};
     Microsoft::WRL::ComPtr<ITfThreadMgr> threadMgr_;
-    Microsoft::WRL::ComPtr<ITfKeystrokeMgr> keystrokeMgr_;
     TfClientId clientId_ = TF_CLIENTID_NULL;
-    bool keySinkAdvised_ = false;
-    DWORD threadSinkCookie_ = TF_INVALID_COOKIE;
     Microsoft::WRL::ComPtr<ITfContext> context_;
     Microsoft::WRL::ComPtr<ITfComposition> composition_;
     Engine engine_;

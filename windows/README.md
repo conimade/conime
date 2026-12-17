@@ -4,6 +4,15 @@
 
 > 当前状态：Windows 工程、引擎测试与 DLL COM 冒烟测试已通过；真实 TSF 注册与各软件兼容性需要管理员安装后在目标应用（记事本、Edge、Chrome、Office、终端等）中逐一手动验证。详见文末“验证状态”。
 
+### 稳定加载壳与可热重载实现 DLL
+
+- TSF 注册的 `conime_tsf.dll` 是稳定加载壳，只包含 COM 类工厂、TSF/COM 注册逻辑、TSF sink 注册与私有的 `IConimeImpl` ABI 转发；实际输入法逻辑位于独立实现 DLL `conime_tsf_impl_<hash>.dll`（文件名取 `conime_tsf_impl.dll` 的 SHA256 前 12 位十六进制）。
+- 壳运行时从 `HKLM\Software\Conime\IME` 的 `ImplementationDll` 值（仅文件名，相对壳所在目录）加载当前实现。安装或升级脚本把新实现安装为新的版本化文件名并更新该指针，不再覆盖正在被旧进程映射的 DLL。
+- 设置保存广播 `ConimeSettingsChangedMessage` 会通知正在运行的壳立即检查指针；指针变化时壳在同一进程内创建并激活新实现，再停用并释放旧实现。若当前正在组字（`IsComposing()` 为真），切换会延迟到上屏或取消后的按键释放/下一次焦点或窗口消息时执行，不丢失正在组合的文本。
+- 旧实现对象全部释放（包括异步 `ITfEditSession`）后才卸载旧实现 DLL；卸载时若仍有引用，会进入退休队列，在后续操作或 `DllCanUnloadNow` 时回收。
+- 从旧的单体 `conime_tsf.dll` 升级到本架构时，升级前已经启动并加载旧 DLL 的进程必须重启一次；进入新架构后，仅更新实现 DLL 时，已启动的宿主无需重启。若将来修改壳本身（`conime_tsf.dll`），仍需要重启已加载旧壳的宿主。
+- 实现在运行时会刷新读取 `ShowVirtualKeyboard` 等用户设置，因此同一轮设置广播既会触发热重载检查，也会即时生效现有候选窗设置。
+
 ## 功能与按键
 
 ### 注音组字（台湾标准/大千键位）
@@ -111,7 +120,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\build.ps1 -Test
 
 - 构建类型默认 `Release`（可用 `-Config Debug`）。
 - 增量产物位于 `windows\build\bin\`：
-  - `conime_tsf.dll`：x64 TSF 文本服务 DLL
+  - `conime_tsf.dll`：x64 TSF 稳定加载壳（COM/TSF 注册与转发）
+  - `conime_tsf_impl.dll`：可热重载的 TSF/输入法实现 DLL（安装时改名为版本化文件名）
   - `conime_settings.exe`：原生 Win32 设置界面
   - `conime_tray.exe`：通知区域托盘图标程序
   - `conime_core.bin`：mmap 字典数据（从 `app/src/main/assets/conime_core.bin` 复制）
@@ -150,12 +160,12 @@ msiexec /x windows\build\dist\Conime-1.2.0-x64.msi /qn
 
 MSI 行为：
 
-1. 将 `conime_tsf.dll`、`conime_core.bin`、`symbols.txt`、`conime_settings.exe`、`conime_tray.exe` 安装到 `C:\Program Files\Conime`（64 位 per-machine，CAB 内嵌），并注册到“应用和功能”。
+1. 将 `conime_tsf.dll`、版本化实现 DLL（`conime_tsf_impl_<hash>.dll`）、`conime_core.bin`、`symbols.txt`、`conime_settings.exe`、`conime_tray.exe` 安装到 `C:\Program Files\Conime`（64 位 per-machine，CAB 内嵌），写入 `HKLM\Software\Conime\IME\ImplementationDll` 指向当前实现，并注册到“应用和功能”。
 2. 安装/升级前停止正在运行的 `conime_tray.exe`；安装后以提权方式（`Impersonate="no"`）调用 64 位 `regsvr32 /s` 注册机器级 COM 与两个 TSF 语言配置（`0x0404`、`0x0804`），再以安装用户身份调用 `regsvr32 /n /i:user /s` 把它们加入当前用户输入法列表；卸载前停止托盘，先以用户身份移除当前用户配置，再以提权方式反注册机器级配置。这样双击 MSI 经 UAC 提权（MSI_LUA）安装、修复或升级时，机器级注册不会因模拟普通权限用户而失败。
 3. 在“所有用户”开始菜单创建“Conime 设置”快捷方式，写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ConimeTray` 自启动项。
 4. 不在提权安装过程中直接启动托盘，避免托盘以管理员权限运行；下次登录时会由 `Run` 项启动，打开“Conime 设置”时也会自动拉起托盘（也可手动运行 `conime_tray.exe`）。
 5. 固定 `UpgradeCode` 并启用 `MajorUpgrade`：安装更高版本会先卸载旧版本再安装，同版本重装也会替换；降级会被拒绝。升级与卸载默认保留 `%APPDATA%\Conime` 学习数据和 `HKCU\Software\Conime\IME` 设置；需要清空用户数据时运行 `windows\uninstall.ps1 -PurgeData` 或手动删除。
-6. 与脚本安装不同，MSI 使用 Windows Installer 的标准文件替换；若 `conime_tsf.dll` 正被记事本、浏览器、Office 等宿主占用，升级/卸载可能需要关闭这些程序或重启。
+6. 与脚本安装不同，MSI 使用 Windows Installer 的标准文件替换；若 `conime_tsf.dll` 正被记事本、浏览器、Office 等宿主占用，升级/卸载可能需要关闭这些程序或重启。新架构下仅实现 DLL 与指针更新可由已加载新壳的进程热切换，但 MSI 仍需处理壳文件和被占用文件的延迟替换。
 
 > 从旧的 `install.ps1` 安装迁移到 MSI 时，建议先运行 `windows\uninstall.ps1` 卸载脚本版，再安装 MSI，避免开始菜单出现两个快捷方式。
 
@@ -170,7 +180,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
 脚本会：
 
 1. 若没有 Release 产物则先执行构建（`-NoBuild` 可禁止自动构建）。
-2. 停止正在运行的旧托盘程序，复制 `conime_tsf.dll`、`conime_settings.exe`、`conime_tray.exe`、`conime_core.bin`、`symbols.txt` 到 `C:\Program Files\Conime`（可用 `-InstallDir` 修改）。若旧版 DLL/设置程序正被进程占用，脚本会先在 NTFS 上将其改名为 `*.old-*` 再写入新版（新启动的进程立即加载新版，旧文件在下次安装/卸载时清理）。
+2. 停止正在运行的旧托盘程序，复制 `conime_tsf.dll`、`conime_settings.exe`、`conime_tray.exe`、`conime_core.bin`、`symbols.txt` 到 `C:\Program Files\Conime`（可用 `-InstallDir` 修改），并把 `conime_tsf_impl.dll` 安装为 `conime_tsf_impl_<hash>.dll`，更新 `HKLM\Software\Conime\IME\ImplementationDll` 指针。旧实现副本只会在未被占用时清理；若旧版 DLL/设置程序正被进程占用，脚本会先在 NTFS 上将其改名为 `*.old-*` 再写入新版。安装结束后广播 `ConimeSettingsChangedMessage` 让已加载新壳的进程尝试热重载（从旧单体 DLL 升级时，已启动进程仍需重启一次）。
 3. 调用 64 位 `regsvr32 /s` 执行 DLL 机器级自注册，再调用 `regsvr32 /n /i:user /s` 完成当前用户配置注册：
    - COM 类 `{529D6494-4925-46AA-A966-EA9BD225A763}`，Apartment 线程模型；
    - TSF 类别 `GUID_TFCAT_TIP_KEYBOARD`；
@@ -193,7 +203,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\uninstall.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\uninstall.ps1 -PurgeData
 ```
 
-卸载会停止托盘程序、删除 `ConimeTray` 启动项、反注册 COM/TSF 配置、删除开始菜单快捷方式与安装目录中由脚本复制的五个文件；默认保留用户学习数据与设置。
+卸载会停止托盘程序、删除 `ConimeTray` 启动项、反注册 COM/TSF 配置、删除开始菜单快捷方式、版本化实现 DLL 与 `ImplementationDll` 指针，并移除安装目录中由脚本复制的文件；默认保留用户学习数据与设置。
 
 ## 架构与文件
 
@@ -209,10 +219,14 @@ windows/
     tray_app.cpp              通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）
     candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、左键点字上屏、右键打开设置）
     virtual_keyboard.h/.cpp   原生 Win32/GDI 虚拟键盘窗口（完整 QWERTY + 注音标注、候选窗上方同宽对齐、按键赤橙黄绿青蓝紫循环高亮）
-    text_service.h/.cpp       TSF 文本服务：ITfTextInputProcessorEx、ITfKeyEventSink、
-                              ITfThreadMgrEventSink、ITfCompositionSink、ITfEditSession
+    impl_api.h                壳与实现 DLL 的私有版本化 ABI（IConimeImpl 与导出函数类型）
+    shell_service.h/.cpp      稳定壳 ShellTextService：TSF/COM 接收端、TSF sink 注册、IConimeImpl 转发、
+                              设置广播监听窗口、热重载/延迟切换与退休 DLL 回收
+    impl_entry.cpp            实现 DLL 入口：DllMain、ConimeImplAbiVersion/Create/CanUnloadNow 导出
+    text_service.h/.cpp       实现 DLL 内的输入法逻辑：IConimeImpl、ITfCompositionSink、ITfEditSession、
+                              引擎/候选窗/虚拟键盘衔接
     register.cpp              DllRegisterServer / DllUnregisterServer（机器级 COM + TSF 配置）与 DllInstall(user)（用户级语言配置）
-    dllmain.cpp               DllMain、DllGetClassObject、DllCanUnloadNow、COM 类工厂
+    dllmain.cpp               壳的 DllMain、DllGetClassObject、DllCanUnloadNow、COM 类工厂
     tsf_guids.h               CLSID / Profile GUID / 语言 ID
   tests/
     engine_tests.cpp          无窗口引擎行为测试（组字、翻页、导航、符号面板、标点、简繁、学习持久化与词频排序）
@@ -231,6 +245,7 @@ windows/
 
 - 字典通过 `CreateFileMapping` / `MapViewOfFile` 只读映射 `conime_core.bin`，不复制到堆；`Core::Candidates` 直接扫描 mmap 数据。
 - 静态链接 MSVC 运行时（`/MT`），DLL 仅依赖系统 `ole32/advapi32/user32/gdi32/shell32/kernel32`，不需要 VC Redistributable。
+- `conime_tsf.dll` 壳保持 TSF 注册与 COM 身份不变；实现 DLL 以版本化文件名加载，因此升级时不会覆盖已加载文件。壳通过隐藏顶层窗口接收设置广播并检查 `HKLM\Software\Conime\IME\ImplementationDll`；切换前先创建并激活新实现，失败则保留旧实现并在 5 秒内不重复尝试同一失败文件。候选窗/虚拟键盘窗口类名带模块路径哈希后缀，避免新旧实现 DLL 在同一进程内同时注册同名窗口类冲突。
 - 组合文本使用原生 TSF composition（`ITfContextComposition::StartComposition` + `ITfInsertAtSelection` 的 `TF_IAS_QUERYONLY` 定位），按键后通过同步 `ITfEditSession` 替换组合文本或结束组合并上屏；宿主拒绝同步会话时退回异步会话。
 - 候选窗为 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` 弹出窗口，不抢焦点；使用缓存的内存 DC/位图、字体、画刷与画笔，仅在状态变化时重绘并定位到组合文本/光标矩形附近。
 - 通过 `GetDpiForWindow` 与 `WM_DPICHANGED` 适配高 DPI，窗口尺寸和字体随 DPI 缩放。
@@ -244,10 +259,12 @@ windows/
 - `windows\build.ps1 -Test`：MSVC x64 Release 构建通过，无编译警告（工程源码）。
 - MSI 验证：`windows\package_msi.ps1 -NoBuild` 生成 `Conime-1.2.0-x64.msi`；管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中出现 `zh-Hant-TW` / `zh-Hans-CN` 的 Conime 配置，开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
 - `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式/字体名归一化检查。
-- `com_smoke`：DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过。
+- `com_smoke`：壳 DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过；并加载实现 DLL 校验 `ConimeImplAbiVersion == 1`、`ConimeImplCreate`、`IConimeImpl` 的 `IUnknown`/`IsComposing`、引用计数与 `ConimeImplCanUnloadNow`。
 - DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`、`DllInstall`。
 - 设置界面自动化验证：启动 `conime_settings.exe`，切换简繁单选项、拖动滑块、点击保存后，预览标签更新且 `HKCU\Software\Conime\IME` 的 `ScriptMode` / `CandidateFontSize` / `CandidateFontFamily` 正确写入；重新打开时能读取已保存值。
 - 虚拟键盘验证：在设置界面勾选“展示虚拟键盘”并保存后，`HKCU\Software\Conime\IME\ShowVirtualKeyboard=1` 正确写入；在新启动的 TSF 宿主（RichEdit）窗口中输入 `1`、`U`、`4`、`1`、`6`，候选窗上方实测显示同宽虚拟键盘（候选字号 21 时 412×424 + 412×157，字号 30 时 556×568 + 556×177，左边缘对齐、间距 4px），各键依次以赤、橙、黄、绿、青、蓝、紫高亮对应键帽并循环回到赤色，组字时 `=` 翻页键同样高亮；按 `Space` 上屏后候选窗与虚拟键盘同时隐藏。
+
+- 热重载验证：在独立 RichEdit TSF 宿主进程中确认启动即加载壳 `conime_tsf.dll` 与版本化实现 `conime_tsf_impl_<hash>.dll`，输入 `1`/`U`/`4` 显示候选窗与虚拟键盘；空闲时切换 `ImplementationDll` 并发送 `ConimeSettingsChangedMessage` 广播，同一 PID 内模块从旧实现切换到新实现且旧实现被卸载；组字中切换并广播时旧实现保持加载、候选窗与组合文本保持，`Space` 上屏后（按键释放时）切换到新实现且上屏内容无丢失；仅改指针不广播时下一次按键前切换；取消组合（`Esc`）后同样延迟切换；最后恢复正式实现文件指针并验证输入正常。
 
 **已在 Windows 记事本（新版 Notepad / RichEdit）完成真实端到端验证**：
 

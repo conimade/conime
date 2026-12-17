@@ -2,9 +2,11 @@
 #include <msctf.h>
 #include <objbase.h>
 
+#include "impl_api.h"
 #include "tsf_guids.h"
 
 #include <cstdio>
+#include <string>
 
 namespace {
 
@@ -104,6 +106,49 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(canUnloadNow() == S_OK);
 
     CHECK(FreeLibrary(module) != FALSE);
+
+    // Verify the replaceable implementation DLL exports the private ABI used by
+    // the stable shell and can be created/released without activating TSF.
+    std::wstring shellPath(argv[1]);
+    const size_t slash = shellPath.find_last_of(L"\\/");
+    const std::wstring implPath = (slash == std::wstring::npos ? std::wstring(L".")
+                                                               : shellPath.substr(0, slash)) +
+                                  L"\\conime_tsf_impl.dll";
+    HMODULE implModule = LoadLibraryExW(implPath.c_str(), nullptr,
+                                        LOAD_WITH_ALTERED_SEARCH_PATH);
+    CHECK(implModule != nullptr);
+    if (implModule != nullptr) {
+        auto abiVersion = reinterpret_cast<conime_win::ConimeImplAbiVersionFn>(
+            GetProcAddress(implModule, "ConimeImplAbiVersion"));
+        auto createImpl = reinterpret_cast<conime_win::ConimeImplCreateFn>(
+            GetProcAddress(implModule, "ConimeImplCreate"));
+        auto canUnloadImpl = reinterpret_cast<conime_win::ConimeImplCanUnloadNowFn>(
+            GetProcAddress(implModule, "ConimeImplCanUnloadNow"));
+        CHECK(abiVersion != nullptr);
+        CHECK(createImpl != nullptr);
+        CHECK(canUnloadImpl != nullptr);
+        if (abiVersion != nullptr && createImpl != nullptr && canUnloadImpl != nullptr) {
+            CHECK(abiVersion() == conime_win::kConimeImplAbiVersion);
+            CHECK(canUnloadImpl() == S_OK);
+            conime_win::IConimeImpl* service = nullptr;
+            hr = createImpl(&service);
+            CHECK(hr == S_OK);
+            CHECK(service != nullptr);
+            if (service != nullptr) {
+                CHECK(canUnloadImpl() == S_FALSE);
+                CHECK(service->IsComposing() == FALSE);
+                IUnknown* serviceUnknown = nullptr;
+                hr = service->QueryInterface(IID_IUnknown,
+                                             reinterpret_cast<void**>(&serviceUnknown));
+                CHECK(hr == S_OK);
+                CHECK(serviceUnknown != nullptr);
+                if (serviceUnknown != nullptr) serviceUnknown->Release();
+                service->Release();
+            }
+            CHECK(canUnloadImpl() == S_OK);
+        }
+        CHECK(FreeLibrary(implModule) != FALSE);
+    }
 
     if (g_failures == 0) {
         std::printf("com_smoke: all checks passed\n");

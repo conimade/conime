@@ -40,6 +40,7 @@ private:
     void Paint(HDC target);
     void PositionAndShow();
 
+    std::wstring class_name_;
     HWND hwnd_ = nullptr;
     HINSTANCE instance_ = nullptr;
     HDC memDc_ = nullptr;

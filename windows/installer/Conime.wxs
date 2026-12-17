@@ -29,6 +29,17 @@
           <Component Id="ConimeTsfDll" Guid="72FEDD76-563C-4C39-80FB-2166A96912B2" Win64="yes">
             <File Id="ConimeTsfDllFile" Name="conime_tsf.dll" Source="$(var.SourceDir)\conime_tsf.dll" KeyPath="yes" />
           </Component>
+          <Component Id="ConimeTsfImplDll" Guid="08A9F67B-6574-4616-98E1-054B08E735D3" Win64="yes">
+            <File Id="ConimeTsfImplDllFile" Name="$(var.ImplFileName)" Source="$(var.SourceDir)\conime_tsf_impl.dll" KeyPath="yes" />
+          </Component>
+          <Component Id="ConimeTsfImplPointer" Guid="4F3BC8A1-A237-456B-8DE8-6F87B6E1FEB9" Win64="yes">
+            <RegistryValue Root="HKLM"
+                           Key="Software\Conime\IME"
+                           Name="ImplementationDll"
+                           Type="string"
+                           Value="$(var.ImplFileName)"
+                           KeyPath="yes" />
+          </Component>
           <Component Id="ConimeCoreData" Guid="1BC8A384-682A-4A49-BCC2-32E2DE97EE58" Win64="yes">
             <File Id="ConimeCoreDataFile" Name="conime_core.bin" Source="$(var.SourceDir)\conime_core.bin" KeyPath="yes" />
           </Component>
@@ -71,6 +82,8 @@
 
     <Feature Id="ConimeFeature" Title="Conime 注音输入法" Level="1">
       <ComponentRef Id="ConimeTsfDll" />
+      <ComponentRef Id="ConimeTsfImplDll" />
+      <ComponentRef Id="ConimeTsfImplPointer" />
       <ComponentRef Id="ConimeCoreData" />
       <ComponentRef Id="ConimeSymbols" />
       <ComponentRef Id="ConimeSettings" />

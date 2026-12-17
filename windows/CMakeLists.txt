@@ -51,10 +51,35 @@ target_compile_definitions(conime_engine PUBLIC UNICODE _UNICODE NOMINMAX WIN32_
 target_compile_options(conime_engine PRIVATE /O2 /W4 /permissive- /utf-8)
 target_link_libraries(conime_engine PUBLIC conime_core conime_config advapi32)
 
-add_library(conime_tsf SHARED
+# Replaceable implementation DLL. The resident conime_tsf.dll shell loads
+# versioned copies of this DLL by name and can swap them without restarting
+# host applications.
+add_library(conime_tsf_impl SHARED
     src/candidate_window.cpp
     src/virtual_keyboard.cpp
     src/text_service.cpp
+    src/impl_entry.cpp
+)
+target_include_directories(conime_tsf_impl PRIVATE src)
+target_compile_definitions(conime_tsf_impl PRIVATE
+    UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00
+)
+target_compile_options(conime_tsf_impl PRIVATE /O2 /W4 /permissive- /utf-8)
+target_link_libraries(conime_tsf_impl PRIVATE
+    conime_engine conime_core
+    ole32 advapi32 user32 gdi32 shell32
+)
+set_target_properties(conime_tsf_impl PROPERTIES
+    OUTPUT_NAME "conime_tsf_impl"
+    PREFIX ""
+    SUFFIX ".dll"
+)
+
+# Stable TSF/COM shell that is registered with Windows. It owns the TSF sink
+# registrations and forwards them to the hot-reloadable implementation DLL.
+add_library(conime_tsf SHARED
+    src/shell_service.cpp
     src/register.cpp
     src/dllmain.cpp
 )
@@ -65,8 +90,8 @@ target_compile_definitions(conime_tsf PRIVATE
 )
 target_compile_options(conime_tsf PRIVATE /O2 /W4 /permissive- /utf-8)
 target_link_libraries(conime_tsf PRIVATE
-    conime_engine conime_core
-    ole32 advapi32 user32 gdi32 shell32
+    conime_config
+    ole32 advapi32 user32 shell32
 )
 # DllGetClassObject and DllCanUnloadNow are predeclared by combaseapi.h.
 if(MSVC)
@@ -141,5 +166,5 @@ target_include_directories(com_smoke PRIVATE src)
 target_compile_definitions(com_smoke PRIVATE UNICODE _UNICODE NOMINMAX)
 target_compile_options(com_smoke PRIVATE /O2 /W4 /permissive- /utf-8)
 target_link_libraries(com_smoke PRIVATE ole32)
-add_dependencies(com_smoke conime_tsf)
+add_dependencies(com_smoke conime_tsf conime_tsf_impl)
 add_test(NAME com_smoke COMMAND com_smoke "$<TARGET_FILE:conime_tsf>")

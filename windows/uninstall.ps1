@@ -51,6 +51,10 @@ $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if (Test-Path -LiteralPath $runKey) {
     Remove-ItemProperty -Path $runKey -Name 'ConimeTray' -ErrorAction SilentlyContinue
 }
+$implKey = 'HKLM:\Software\Conime\IME'
+if (Test-Path -LiteralPath $implKey) {
+    Remove-ItemProperty -Path $implKey -Name 'ImplementationDll' -ErrorAction SilentlyContinue
+}
 foreach ($file in @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe', 'conime_tray.exe')) {
     $path = Join-Path $InstallDir $file
     if (Test-Path -LiteralPath $path) {
@@ -64,6 +68,11 @@ foreach ($file in @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt', 'conime_
 if (Test-Path -LiteralPath $InstallDir) {
     Get-ChildItem -LiteralPath $InstallDir -Filter '*.old-*' -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    Get-ChildItem -LiteralPath $InstallDir -Filter 'conime_tsf_impl*.dll' -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop }
+            catch { Write-Warning ('Could not remove ' + $_.FullName + '; it may still be in use.') }
+        }
 }
 $startMenu = [Environment]::GetFolderPath('Programs')
 if ($startMenu) {
