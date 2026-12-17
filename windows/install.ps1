@@ -161,11 +161,11 @@ Write-Host 'Conime 注音输入法已安装并注册。'
 Write-Host ('  DLL: ' + $dllPath)
 Write-Host ('  设置: ' + $settingsExe + '（开始菜单“Conime 设置”）')
 Write-Host ('  托盘: ' + $trayExe + '（右键托盘图标可打开设置）')
-Write-Host '  已注册语言配置: 中文(繁体，台湾) 与 中文(简体，中国)'
+Write-Host '  已注册语言配置: 中文(简体，中国)（简繁输出在“Conime 设置”中切换）'
 Write-Host ''
 Write-Host '启用方式:'
-Write-Host '  1. 打开 设置 > 时间和语言 > 语言和区域，添加/选择 中文(繁体，台湾) 或 中文(简体，中国)。'
-Write-Host '  2. 在语言选项的“键盘”中添加 Conime 注音輸入法。'
+Write-Host '  1. 打开 设置 > 时间和语言 > 语言和区域，添加/选择 中文(简体，中国)。'
+Write-Host '  2. 在语言选项的“键盘”中添加 Conime 注音输入法。'
 Write-Host '  3. 在任务栏语言栏或按 Win+Space 切换到 Conime。'
 try {
     $settingsMessage = 0

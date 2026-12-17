@@ -108,7 +108,7 @@ private:
     void CaretAfterRange(ITfContext* context, TfEditCookie ec, ITfRange* range);
     void UpdateAnchor(ITfContext* context, TfEditCookie ec);
     void UpdateCandidateWindow();
-    void UpdateVirtualKeyboard();
+    void UpdateVirtualKeyboard(const WindowState& state);
 
     std::atomic<ULONG> refCount_{1};
     Microsoft::WRL::ComPtr<ITfThreadMgr> threadMgr_;

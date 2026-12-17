@@ -30,14 +30,32 @@ public:
     void Destroy();
     HWND hwnd() const { return hwnd_; }
 
-    // Places the keyboard directly above candidateRect (screen coordinates),
-    // matching its width. Falls back below when there is no room above.
-    void Show(const RECT& candidateRect, int dpi);
+    // Places the keyboard flush above candidateRect (screen coordinates),
+    // matching its width. It always stays above the candidate window; callers
+    // reserve HeightFor() above the candidate so it never needs to flip below.
+    // The composition/page header is drawn at the top of the keyboard so it
+    // stays above the keys instead of sitting between the keys and candidates.
+    void Show(const RECT& candidateRect, int dpi, const std::wstring& title,
+              int page, int pageCount);
     void Hide();
 
-    // Highlights the virtual key for vk and advances the colour cycle.
+    // Height the keyboard would occupy for a candidate window of the given
+    // width at the given DPI, without changing the current layout.
+    int HeightFor(int candidateWidth, int dpi) const;
+
+    // Which side of the candidate window the keyboard is attached to, so both
+    // windows can square their touching corners and join without a gap.
+    enum class Attachment { kNone, kAbove };
+    Attachment attachment() const { return attachment_; }
+
+    // Highlights the virtual key for vk and advances the colour cycle. Keys
+    // stay highlighted until a character is committed or the service is
+    // deactivated; pressing the same key again moves it to the newest colour.
     // Returns false when vk has no key on the virtual keyboard.
     bool Highlight(uint32_t vk);
+
+    // Clears every key highlight and restarts the colour cycle at 赤.
+    void ResetHighlights();
 
 private:
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -66,8 +84,11 @@ private:
     int keyHeight_ = 0;
     int keyRadius_ = 0;
     int radius_ = 0;
+    int headerHeight_ = 0;
+    int headerGap_ = 0;
     HFONT keyFont_ = nullptr;
     HFONT labelFont_ = nullptr;
+    HFONT headerFont_ = nullptr;
     HBRUSH backgroundBrush_ = nullptr;
     HBRUSH keyBrush_ = nullptr;
     HBRUSH disabledBrush_ = nullptr;
@@ -75,10 +96,14 @@ private:
     HPEN borderPen_ = nullptr;
     HPEN keyPen_ = nullptr;
     int colorIndex_ = -1;
-    uint32_t activeVk_ = 0;
+    int keyColors_[256] = {};
+    std::wstring title_;
+    int page_ = 0;
+    int pageCount_ = 0;
     RECT candidateRect_{};
     bool hasCandidateRect_ = false;
     bool visible_ = false;
+    Attachment attachment_ = Attachment::kNone;
 };
 
 }  // namespace conime_win

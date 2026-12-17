@@ -93,10 +93,10 @@
 
 ### 虚拟键盘（可选）
 
-- 在“Conime 设置”勾选“展示虚拟键盘”并保存后（`HKCU\Software\Conime\IME\ShowVirtualKeyboard=1`，默认关闭），候选窗显示时会在其正上方并排显示同宽的完整 QWERTY 虚拟键盘；上方空间不足时自动改放到候选窗下方。
+- 在“Conime 设置”勾选“展示虚拟键盘”并保存后（`HKCU\Software\Conime\IME\ShowVirtualKeyboard=1`，默认关闭），候选窗显示时会在其正上方紧贴并排显示同宽的完整 QWERTY 虚拟键盘，并始终保持在上方（不会改放到候选窗下方）；靠近屏幕顶部时候选窗会为其预留上方空间并整体下移。两块窗口的接缝边均为直角（其余外角保持圆角），中间没有间隙；组合文本与页码标题绘制在虚拟键盘顶部。
 - 虚拟键盘按 4 行排列（数字行、QWERTY、ASDF、ZXCV），每个注音/声调键同时标注拉丁键名与注音符号，未映射键（`=`）灰显。
 - 每次输入法实际处理且键盘上有对应键帽的按键（注音、声调、标点以及组字时的 `-`/`=` 翻页键等）都会按固定色表依次高亮对应虚拟键，并循环推进颜色：赤 → 橙 → 黄 → 绿 → 青 → 蓝 → 紫 → 赤……。
-- 高亮状态与色表顺序在本次输入法激活期间持续累积，不会因为组合上屏、取消、切换窗口或失焦而重置；输入法停用或重新激活后从赤色重新开始。
+- 高亮状态与色表顺序在本次输入法激活期间持续累积，不会因为取消组合、切换窗口或失焦而重置；**有字上屏（空格/回车、数字选字、鼠标点击候选或符号、自动上屏新声母等）后，所有按键高亮清除，色表重新从赤色开始**；输入法停用或重新激活后同样从赤色重新开始。
 - 候选窗隐藏（无候选或符号面板关闭）时虚拟键盘随之隐藏；该项设置与其他设置一样即时广播生效。
 
 ### 设置界面（`conime_settings.exe`）
@@ -161,7 +161,7 @@ msiexec /x windows\build\dist\Conime-1.2.0-x64.msi /qn
 MSI 行为：
 
 1. 将 `conime_tsf.dll`、版本化实现 DLL（`conime_tsf_impl_<hash>.dll`）、`conime_core.bin`、`symbols.txt`、`conime_settings.exe`、`conime_tray.exe` 安装到 `C:\Program Files\Conime`（64 位 per-machine，CAB 内嵌），写入 `HKLM\Software\Conime\IME\ImplementationDll` 指向当前实现，并注册到“应用和功能”。
-2. 安装/升级前停止正在运行的 `conime_tray.exe`；安装后以提权方式（`Impersonate="no"`）调用 64 位 `regsvr32 /s` 注册机器级 COM 与两个 TSF 语言配置（`0x0404`、`0x0804`），再以安装用户身份调用 `regsvr32 /n /i:user /s` 把它们加入当前用户输入法列表；卸载前停止托盘，先以用户身份移除当前用户配置，再以提权方式反注册机器级配置。这样双击 MSI 经 UAC 提权（MSI_LUA）安装、修复或升级时，机器级注册不会因模拟普通权限用户而失败。
+2. 安装/升级前停止正在运行的 `conime_tray.exe`；安装后以提权方式（`Impersonate="no"`）调用 64 位 `regsvr32 /s` 注册机器级 COM 与简体中文 TSF 语言配置（`0x0804`，并清理旧版 `0x0404` 配置），再以安装用户身份调用 `regsvr32 /n /i:user /s` 把它加入当前用户输入法列表（列表中只保留一个 Conime 布局）；卸载前停止托盘，先以用户身份移除当前用户配置，再以提权方式反注册机器级配置。这样双击 MSI 经 UAC 提权（MSI_LUA）安装、修复或升级时，机器级注册不会因模拟普通权限用户而失败。
 3. 在“所有用户”开始菜单创建“Conime 设置”快捷方式，写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ConimeTray` 自启动项。
 4. 不在提权安装过程中直接启动托盘，避免托盘以管理员权限运行；下次登录时会由 `Run` 项启动，打开“Conime 设置”时也会自动拉起托盘（也可手动运行 `conime_tray.exe`）。
 5. 固定 `UpgradeCode` 并启用 `MajorUpgrade`：安装更高版本会先卸载旧版本再安装，同版本重装也会替换；降级会被拒绝。升级与卸载默认保留 `%APPDATA%\Conime` 学习数据和 `HKCU\Software\Conime\IME` 设置；需要清空用户数据时运行 `windows\uninstall.ps1 -PurgeData` 或手动删除。
@@ -184,14 +184,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
 3. 调用 64 位 `regsvr32 /s` 执行 DLL 机器级自注册，再调用 `regsvr32 /n /i:user /s` 完成当前用户配置注册：
    - COM 类 `{529D6494-4925-46AA-A966-EA9BD225A763}`，Apartment 线程模型；
    - TSF 类别 `GUID_TFCAT_TIP_KEYBOARD`；
-   - 语言配置：中文（繁体，台湾）`0x0404`（配置 GUID `{371E2706-9033-47EA-BF6D-7A520C2951F3}`）与中文（简体，中国）`0x0804`（配置 GUID `{64C62EC6-9A2B-4FC9-8EEE-D3CE78AEFFC8}`）；
-   - 通过 `input.dll!InstallLayoutOrTip` 把两个配置加入当前用户的输入法列表并启用（`RegisterProfile` 使用 `bEnabledByDefault=FALSE`），同时保留已有的其他输入法。卸载时先使用 `InstallLayoutOrTip(..., 0x1)` 从当前用户列表移除，再反注册机器级配置。
+   - 只注册一个简体中文语言配置：中文（简体，中国）`0x0804`（配置 GUID `{64C62EC6-9A2B-4FC9-8EEE-D3CE78AEFFC8}`，显示名“Conime 注音输入法”）；简繁输出改由“Conime 设置”的四种模式控制，不再额外注册繁体台湾 `0x0404` 配置，系统语言列表中只会出现一个 Conime 键盘布局；
+   - 从旧版升级时自动反注册并清理旧的繁体配置 `0x0404`（GUID `{371E2706-9033-47EA-BF6D-7A520C2951F3}`）、对应的 `HKLM` TSF 配置以及当前用户语言列表中的残留项；
+   - 通过 `input.dll!InstallLayoutOrTip` 把简体配置加入当前用户的输入法列表并启用（`RegisterProfile` 使用 `bEnabledByDefault=FALSE`），同时保留已有的其他输入法。卸载时先使用 `InstallLayoutOrTip(..., 0x1)` 从当前用户列表移除，再反注册机器级配置。
 4. 在当前用户开始菜单程序目录创建“Conime 设置.lnk”快捷方式。
 5. 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ConimeTray` 值，并启动 `conime_tray.exe`（非管理员运行时由普通权限父进程在提权安装结束后启动，避免托盘进程继承管理员权限）。
 
 启用步骤：
 
-1. 安装脚本执行后，当前用户语言列表中应已出现 **Conime 注音输入法**（简体中文）和 **Conime 注音輸入法**（繁体中文）。如语言列表未刷新，可在 **设置 > 时间和语言 > 语言和区域** 中确认/添加对应语言与键盘。
+1. 安装脚本执行后，当前用户语言列表中应只出现一个 **Conime 注音输入法**（简体中文）键盘布局（旧版注册的繁体台湾配置会被自动移除）。如语言列表未刷新，可在 **设置 > 时间和语言 > 语言和区域** 中确认/添加对应语言与键盘。
 2. 用任务栏语言栏或按 `Win+Space` 切换到 Conime。
 3. 切换到 Conime 后即可在记事本、浏览器、Office 等 TSF 应用中使用；若某应用在安装前已启动，重启该应用以加载新版 DLL。
 
@@ -218,14 +219,14 @@ windows/
     settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字体下拉、候选字大小滑块与预览、虚拟键盘开关，单实例）
     tray_app.cpp              通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）
     candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、左键点字上屏、右键打开设置）
-    virtual_keyboard.h/.cpp   原生 Win32/GDI 虚拟键盘窗口（完整 QWERTY + 注音标注、候选窗上方同宽对齐、按键赤橙黄绿青蓝紫循环高亮）
+    virtual_keyboard.h/.cpp   原生 Win32/GDI 虚拟键盘窗口（完整 QWERTY + 注音标注、始终紧贴候选窗上方同宽无缝拼接、按键赤橙黄绿青蓝紫循环高亮与上屏重置）
     impl_api.h                壳与实现 DLL 的私有版本化 ABI（IConimeImpl 与导出函数类型）
     shell_service.h/.cpp      稳定壳 ShellTextService：TSF/COM 接收端、TSF sink 注册、IConimeImpl 转发、
                               设置广播监听窗口、热重载/延迟切换与退休 DLL 回收
     impl_entry.cpp            实现 DLL 入口：DllMain、ConimeImplAbiVersion/Create/CanUnloadNow 导出
     text_service.h/.cpp       实现 DLL 内的输入法逻辑：IConimeImpl、ITfCompositionSink、ITfEditSession、
                               引擎/候选窗/虚拟键盘衔接
-    register.cpp              DllRegisterServer / DllUnregisterServer（机器级 COM + TSF 配置）与 DllInstall(user)（用户级语言配置）
+    register.cpp              DllRegisterServer / DllUnregisterServer（机器级 COM + TSF 配置）与 DllInstall(user)（用户级语言配置）；仅注册简体 0x0804 并清理旧版 0x0404
     dllmain.cpp               壳的 DllMain、DllGetClassObject、DllCanUnloadNow、COM 类工厂
     tsf_guids.h               CLSID / Profile GUID / 语言 ID
   tests/
@@ -257,12 +258,14 @@ windows/
 已在本机（Windows 10/11 内核 10.0.26300，非管理员会话）完成：
 
 - `windows\build.ps1 -Test`：MSVC x64 Release 构建通过，无编译警告（工程源码）。
-- MSI 验证：`windows\package_msi.ps1 -NoBuild` 生成 `Conime-1.2.0-x64.msi`；管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中出现 `zh-Hant-TW` / `zh-Hans-CN` 的 Conime 配置，开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
+- MSI 验证：`windows\package_msi.ps1 -NoBuild` 生成 `Conime-1.2.0-x64.msi`；管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中仅 `zh-Hans-CN` 出现一个 Conime 简体配置（旧版 `zh-Hant-TW`/`0x0404` 残留会被自动清理），开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
 - `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式/字体名归一化检查。
 - `com_smoke`：壳 DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过；并加载实现 DLL 校验 `ConimeImplAbiVersion == 1`、`ConimeImplCreate`、`IConimeImpl` 的 `IUnknown`/`IsComposing`、引用计数与 `ConimeImplCanUnloadNow`。
 - DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`、`DllInstall`。
 - 设置界面自动化验证：启动 `conime_settings.exe`，切换简繁单选项、拖动滑块、点击保存后，预览标签更新且 `HKCU\Software\Conime\IME` 的 `ScriptMode` / `CandidateFontSize` / `CandidateFontFamily` 正确写入；重新打开时能读取已保存值。
-- 虚拟键盘验证：在设置界面勾选“展示虚拟键盘”并保存后，`HKCU\Software\Conime\IME\ShowVirtualKeyboard=1` 正确写入；在新启动的 TSF 宿主（RichEdit）窗口中输入 `1`、`U`、`4`、`1`、`6`，候选窗上方实测显示同宽虚拟键盘（候选字号 21 时 412×424 + 412×157，字号 30 时 556×568 + 556×177，左边缘对齐、间距 4px），各键依次以赤、橙、黄、绿、青、蓝、紫高亮对应键帽并循环回到赤色，组字时 `=` 翻页键同样高亮；按 `Space` 上屏后候选窗与虚拟键盘同时隐藏。
+- 虚拟键盘验证：在设置界面勾选“展示虚拟键盘”并保存后，`HKCU\Software\Conime\IME\ShowVirtualKeyboard=1` 正确写入；在新启动的 TSF 宿主（RichEdit）窗口中输入 `1`、`U`、`4`、`1`、`6`，候选窗上方实测显示同宽虚拟键盘（当前候选字号 30 时实测候选窗 556×540、虚拟键盘 556×205，左边缘对齐、上下紧贴无间隙且接缝边为直角；靠近屏幕顶部时候选窗自动下移为其预留空间，键盘始终位于候选窗上方、间距为 0px），各键依次以赤、橙、黄、绿、青、蓝、紫高亮对应键帽并循环回到赤色，组字时 `=` 翻页键同样高亮；按 `Space`、数字选字或鼠标点击候选上屏后候选窗与虚拟键盘同时隐藏，高亮全部清空，下一次按键从赤色重新开始，而取消组合、失焦不会重置高亮。
+
+- 单一简体布局验证：运行新版 `windows\install.ps1 -NoBuild` 后 `Get-WinUserLanguageList` 中 `zh-Hant-TW` 不再带 Conime 配置，只有 `zh-Hans-CN` 保留一个简体 Conime 配置；`HKLM/HKCU\Software\Microsoft\CTF\TIP\{529D6494-...}` 仅剩 `0x0804`，`HKCU\Control Panel\International\User Profile` 下旧的 `0404:...` 值已被清理。
 
 - 热重载验证：在独立 RichEdit TSF 宿主进程中确认启动即加载壳 `conime_tsf.dll` 与版本化实现 `conime_tsf_impl_<hash>.dll`，输入 `1`/`U`/`4` 显示候选窗与虚拟键盘；空闲时切换 `ImplementationDll` 并发送 `ConimeSettingsChangedMessage` 广播，同一 PID 内模块从旧实现切换到新实现且旧实现被卸载；组字中切换并广播时旧实现保持加载、候选窗与组合文本保持，`Space` 上屏后（按键释放时）切换到新实现且上屏内容无丢失；仅改指针不广播时下一次按键前切换；取消组合（`Esc`）后同样延迟切换；最后恢复正式实现文件指针并验证输入正常。
 

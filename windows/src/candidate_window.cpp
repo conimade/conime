@@ -44,6 +44,25 @@ int Scale(int value, int dpi) {
     return MulDiv(value, dpi, 96);
 }
 
+HRGN CreateWindowRegion(int width, int height, int radius, WindowJoinEdge joinEdge) {
+    if (width <= 0 || height <= 0) return nullptr;
+    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1,
+                                     radius * 2, radius * 2);
+    if (region == nullptr) return nullptr;
+    if (joinEdge != WindowJoinEdge::kNone && radius > 0) {
+        const int r = std::min(radius, std::min(width, height));
+        const RECT square = joinEdge == WindowJoinEdge::kTop
+                                ? RECT{0, 0, width + 1, r + 1}
+                                : RECT{0, height - r, width + 1, height + 1};
+        HRGN strip = CreateRectRgn(square.left, square.top, square.right, square.bottom);
+        if (strip != nullptr) {
+            CombineRgn(region, region, strip, RGN_OR);
+            DeleteObject(strip);
+        }
+    }
+    return region;
+}
+
 }  // namespace
 
 CandidateWindow::CandidateWindow() = default;
@@ -135,6 +154,7 @@ void CandidateWindow::Destroy() {
         UnregisterClassW(class_name_.c_str(), instance_);
         class_name_.clear();
     }
+    joinEdge_ = WindowJoinEdge::kNone;
     memWidth_ = 0;
     memHeight_ = 0;
 }
@@ -149,8 +169,8 @@ void CandidateWindow::UpdateMetrics(int dpi) {
     headerHeight_ = Scale(24, dpi_);
     radius_ = Scale(12, dpi_);
     width_ = pad_ * 2 + kGridCols * cellWidth_ + (kGridCols - 1) * gap_;
-    height_ = pad_ * 2 + headerHeight_ + gap_ + kGridRows * cellHeight_ +
-              (kGridRows - 1) * gap_;
+    height_ = pad_ * 2 + (headerVisible_ ? headerHeight_ + gap_ : 0) +
+              kGridRows * cellHeight_ + (kGridRows - 1) * gap_;
 
     if (candidateFont_ != nullptr) {
         DeleteObject(candidateFont_);
@@ -172,9 +192,10 @@ void CandidateWindow::UpdateMetrics(int dpi) {
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft JhengHei UI");
 
     if (hwnd_ != nullptr) {
-        HRGN region = CreateRoundRectRgn(0, 0, width_ + 1, height_ + 1,
-                                         radius_ * 2, radius_ * 2);
-        if (region != nullptr) SetWindowRgn(hwnd_, region, TRUE);
+        HRGN region = CreateWindowRegion(width_, height_, radius_, joinEdge_);
+        if (region != nullptr && SetWindowRgn(hwnd_, region, TRUE) == 0) {
+            DeleteObject(region);
+        }
     }
     if (memBitmap_ != nullptr) {
         if (memDc_ != nullptr && oldBitmap_ != nullptr) {
@@ -185,6 +206,38 @@ void CandidateWindow::UpdateMetrics(int dpi) {
         memBitmap_ = nullptr;
         memWidth_ = 0;
         memHeight_ = 0;
+    }
+}
+
+int CandidateWindow::GridTop() const {
+    return pad_ + (headerVisible_ ? headerHeight_ + gap_ : 0);
+}
+
+void CandidateWindow::SetHeaderVisible(bool visible) {
+    if (headerVisible_ == visible) return;
+    headerVisible_ = visible;
+    if (hwnd_ == nullptr) return;
+    UpdateMetrics(dpi_);
+    if (visible_) {
+        PositionAndShow();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void CandidateWindow::SetReservedAbove(int pixels) {
+    pixels = std::max(0, pixels);
+    if (reservedAbove_ == pixels) return;
+    reservedAbove_ = pixels;
+    if (visible_) PositionAndShow();
+}
+
+void CandidateWindow::SetJoinEdge(WindowJoinEdge edge) {
+    if (joinEdge_ == edge) return;
+    joinEdge_ = edge;
+    if (hwnd_ == nullptr || width_ <= 0 || height_ <= 0) return;
+    HRGN region = CreateWindowRegion(width_, height_, radius_, joinEdge_);
+    if (region != nullptr && SetWindowRgn(hwnd_, region, TRUE) == 0) {
+        DeleteObject(region);
     }
 }
 
@@ -264,15 +317,17 @@ void CandidateWindow::PositionAndShow() {
         work = info.rcWork;
     }
     const int offset = Scale(4, dpi_);
+    const int minTop = work.top + reservedAbove_;
     int x = anchor.left;
     int y = anchor.bottom + offset;
-    if (x + width_ > work.right) x = work.right - width_;
-    if (x < work.left) x = work.left;
     if (y + height_ > work.bottom) y = anchor.top - height_ - offset;
-    if (y < work.top) y = work.top;
+    // Keep room above for the virtual keyboard; it must never flip below.
+    if (y < minTop) y = minTop;
     if (x + width_ > work.right) x = work.right - width_;
     if (x < work.left) x = work.left;
-    if (y + height_ > work.bottom) y = work.bottom - height_;
+    if (y + height_ > work.bottom && work.bottom - height_ >= minTop) {
+        y = work.bottom - height_;
+    }
     if (y < work.top) y = work.top;
 
     SetWindowPos(hwnd_, HWND_TOPMOST, x, y, width_, height_,
@@ -311,20 +366,22 @@ void CandidateWindow::Paint(HDC target) {
 
     // Header: composition buffer or palette name at left, page at right.
     SetBkMode(memDc_, TRANSPARENT);
-    if (headerFont_ != nullptr) SelectObject(memDc_, headerFont_);
-    SetTextColor(memDc_, kHeaderTextColor);
-    RECT headerLeft{pad_ + Scale(2, dpi_), pad_, width_ - pad_ - Scale(44, dpi_),
-                    pad_ + headerHeight_};
-    DrawTextW(memDc_, title_.c_str(), static_cast<int>(title_.size()), &headerLeft,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    std::wstring pageText = std::to_wstring(page_ + 1) + L"/" + std::to_wstring(std::max(1, pageCount_));
-    RECT headerRight{width_ - pad_ - Scale(48, dpi_), pad_, width_ - pad_,
-                     pad_ + headerHeight_};
-    DrawTextW(memDc_, pageText.c_str(), static_cast<int>(pageText.size()), &headerRight,
-              DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (headerVisible_) {
+        if (headerFont_ != nullptr) SelectObject(memDc_, headerFont_);
+        SetTextColor(memDc_, kHeaderTextColor);
+        RECT headerLeft{pad_ + Scale(2, dpi_), pad_, width_ - pad_ - Scale(44, dpi_),
+                        pad_ + headerHeight_};
+        DrawTextW(memDc_, title_.c_str(), static_cast<int>(title_.size()), &headerLeft,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        std::wstring pageText = std::to_wstring(page_ + 1) + L"/" + std::to_wstring(std::max(1, pageCount_));
+        RECT headerRight{width_ - pad_ - Scale(48, dpi_), pad_, width_ - pad_,
+                         pad_ + headerHeight_};
+        DrawTextW(memDc_, pageText.c_str(), static_cast<int>(pageText.size()), &headerRight,
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
 
     if (candidateFont_ != nullptr) SelectObject(memDc_, candidateFont_);
-    const int gridTop = pad_ + headerHeight_ + gap_;
+    const int gridTop = GridTop();
     for (int index = 0; index < kPageSize; ++index) {
         const int col = index % kGridCols;
         const int row = index / kGridCols;
@@ -390,7 +447,7 @@ LRESULT CandidateWindow::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONUP: {
             const int x = static_cast<short>(LOWORD(lParam));
             const int y = static_cast<short>(HIWORD(lParam));
-            const int gridTop = pad_ + headerHeight_ + gap_;
+            const int gridTop = GridTop();
             for (int index = 0; index < itemCount_ && index < kPageSize; ++index) {
                 const int col = index % kGridCols;
                 const int row = index / kGridCols;

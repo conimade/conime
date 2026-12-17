@@ -191,6 +191,7 @@ HRESULT TextService::Activate(ITfThreadMgr* threadMgr, TfClientId clientId) {
     window_.SetItemClickedCallback([this](int index) {
         const EngineOutcome outcome = engine_.CommitAt(index);
         if (!outcome.eaten) return;
+        if (!outcome.commitText.empty()) keyboard_.ResetHighlights();
         RequestEdit(outcome.commitText, outcome.newBuffer, !outcome.newBuffer.empty());
         UpdateCandidateWindow();
     });
@@ -221,6 +222,7 @@ STDMETHODIMP TextService::Deactivate() {
     window_.SetItemClickedCallback(nullptr);
     window_.Hide();
     keyboard_.Hide();
+    window_.SetJoinEdge(WindowJoinEdge::kNone);
     keyboard_.Destroy();
     window_.Destroy();
     engine_.Shutdown();
@@ -280,7 +282,15 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM /
 
     if (input.vk < 256) eatenKeys_[input.vk] = true;
     *eaten = TRUE;
-    keyboard_.Highlight(input.vk);
+    if (!outcome.commitText.empty()) {
+        // A character was committed: clear the highlight trail and restart the
+        // colour cycle at 赤. If this same key also starts a new syllable, it
+        // becomes the first 赤 key of the new cycle.
+        keyboard_.ResetHighlights();
+        if (!outcome.newBuffer.empty()) keyboard_.Highlight(input.vk);
+    } else {
+        keyboard_.Highlight(input.vk);
+    }
 
     // Navigation keys (Tab/arrows/page keys) only move the highlight. Avoid
     // rewriting the composition for them, otherwise some hosts recompute the
@@ -581,32 +591,59 @@ void TextService::UpdateCandidateWindow() {
     if (!active_ || window_.hwnd() == nullptr) {
         window_.Hide();
         keyboard_.Hide();
+        window_.SetJoinEdge(WindowJoinEdge::kNone);
         return;
     }
     const WindowState state = engine_.GetWindowState();
     if (!state.visible) {
         window_.Hide();
         keyboard_.Hide();
+        window_.SetJoinEdge(WindowJoinEdge::kNone);
         return;
     }
+    // The virtual keyboard renders the composition/page header above its keys,
+    // so the candidate window drops its own header and becomes a pure grid.
+    const bool showKeyboard = LoadShowVirtualKeyboard();
+    window_.SetHeaderVisible(!showKeyboard);
     RECT anchor = anchor_;
     window_.Update(state, hasAnchor_ ? &anchor : nullptr);
-    UpdateVirtualKeyboard();
+    if (showKeyboard && keyboard_.hwnd() != nullptr) {
+        RECT candidate{};
+        if (GetWindowRect(window_.hwnd(), &candidate)) {
+            const int keyboardHeight = keyboard_.HeightFor(
+                candidate.right - candidate.left, GetDpiForWindow(window_.hwnd()));
+            window_.SetReservedAbove(keyboardHeight);
+        }
+    } else {
+        window_.SetReservedAbove(0);
+    }
+    UpdateVirtualKeyboard(state);
 }
 
-void TextService::UpdateVirtualKeyboard() {
+void TextService::UpdateVirtualKeyboard(const WindowState& state) {
     if (keyboard_.hwnd() == nullptr) return;
     if (!LoadShowVirtualKeyboard()) {
         keyboard_.Hide();
+        window_.SetJoinEdge(WindowJoinEdge::kNone);
         return;
     }
     RECT candidate{};
     if (window_.hwnd() == nullptr || !IsWindowVisible(window_.hwnd()) ||
         !GetWindowRect(window_.hwnd(), &candidate)) {
         keyboard_.Hide();
+        window_.SetJoinEdge(WindowJoinEdge::kNone);
         return;
     }
-    keyboard_.Show(candidate, GetDpiForWindow(window_.hwnd()));
+    keyboard_.Show(candidate, GetDpiForWindow(window_.hwnd()), state.title,
+                   state.page, state.pageCount);
+    switch (keyboard_.attachment()) {
+        case VirtualKeyboard::Attachment::kAbove:
+            window_.SetJoinEdge(WindowJoinEdge::kTop);
+            break;
+        default:
+            window_.SetJoinEdge(WindowJoinEdge::kNone);
+            break;
+    }
 }
 
 }  // namespace conime_win

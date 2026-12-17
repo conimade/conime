@@ -18,8 +18,14 @@ struct ProfileDefinition {
 };
 
 const ProfileDefinition kProfiles[] = {
-    {kLangTaiwan, &kProfileGuidTaiwan, L"Conime 注音輸入法"},
     {kLangPrc, &kProfileGuidPrc, L"Conime 注音输入法"},
+};
+
+// Earlier builds also registered a Taiwanese profile. The output script is
+// now a Conime setting, so only one Simplified Chinese profile is registered
+// and the legacy profile is removed from machines upgraded from old builds.
+const ProfileDefinition kLegacyProfiles[] = {
+    {kLangTaiwan, &kProfileGuidTaiwan, L"Conime 注音輸入法"},
 };
 
 std::wstring GuidToString(REFGUID guid) {
@@ -122,11 +128,74 @@ HRESULT RegisterComKeys(const std::wstring& dllPath) {
     return S_OK;
 }
 
+std::wstring ProfileUserValueName(const ProfileDefinition& profile) {
+    wchar_t langid[16] = {};
+    swprintf_s(langid, L"%04X", static_cast<unsigned int>(profile.langid));
+    return std::wstring(langid) + L":" + GuidToString(kClsidConimeTextService) +
+           GuidToString(*profile.guid);
+}
+
+void DeleteUserProfileValue(const std::wstring& valueName) {
+    HKEY languages = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Control Panel\\International\\User Profile", 0,
+                      KEY_READ, &languages) != ERROR_SUCCESS) {
+        return;
+    }
+    for (DWORD index = 0;; ++index) {
+        wchar_t subkey[128] = {};
+        DWORD length = static_cast<DWORD>(std::size(subkey));
+        if (RegEnumKeyExW(languages, index, subkey, &length, nullptr, nullptr,
+                          nullptr, nullptr) != ERROR_SUCCESS) {
+            break;
+        }
+        const std::wstring languageKey =
+            std::wstring(L"Control Panel\\International\\User Profile\\") + subkey;
+        HKEY language = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, languageKey.c_str(), 0, KEY_SET_VALUE,
+                          &language) == ERROR_SUCCESS) {
+            RegDeleteValueW(language, valueName.c_str());
+            RegCloseKey(language);
+        }
+    }
+    RegCloseKey(languages);
+}
+
+void RemoveLegacyUserProfiles() {
+    const std::wstring tipKey = TipKey();
+    for (const ProfileDefinition& profile : kLegacyProfiles) {
+        CallInstallLayoutOrTip(ProfileInstallString(profile), 0x00000001);
+        // InstallLayoutOrTip can refuse after the machine profile is already
+        // gone; drop the user's language-list entry directly as well.
+        DeleteUserProfileValue(ProfileUserValueName(profile));
+        DeleteKeyTree(HKEY_CURRENT_USER,
+                      tipKey + L"\\LanguageProfile\\" + LangIdToKey(profile.langid));
+    }
+}
+
+void RemoveLegacyMachineProfiles(ITfInputProcessorProfiles* profiles,
+                                 ITfInputProcessorProfileMgr* profileMgr) {
+    const std::wstring tipKey = TipKey();
+    for (const ProfileDefinition& profile : kLegacyProfiles) {
+        if (profileMgr != nullptr) {
+            profileMgr->UnregisterProfile(kClsidConimeTextService, profile.langid,
+                                          *profile.guid, 0);
+        }
+        if (profiles != nullptr) {
+            profiles->RemoveLanguageProfile(kClsidConimeTextService, profile.langid,
+                                            *profile.guid);
+        }
+        DeleteKeyTree(HKEY_LOCAL_MACHINE,
+                      tipKey + L"\\LanguageProfile\\" + LangIdToKey(profile.langid));
+    }
+}
+
 HRESULT RegisterUserProfiles() {
     // Add the profiles to the current user's language input list. This is a
     // per-user operation and must run in the user's context, not as SYSTEM.
     // InstallLayoutOrTip refreshes per-user CTF state and can clear enabled
     // flags, so enable the profiles afterwards.
+    RemoveLegacyUserProfiles();
     for (const ProfileDefinition& profile : kProfiles) {
         CallInstallLayoutOrTip(ProfileInstallString(profile), 0);
     }
@@ -149,6 +218,9 @@ HRESULT RegisterUserProfiles() {
 
 HRESULT UnregisterUserProfiles() {
     for (const ProfileDefinition& profile : kProfiles) {
+        CallInstallLayoutOrTip(ProfileInstallString(profile), 0x00000001);
+    }
+    for (const ProfileDefinition& profile : kLegacyProfiles) {
         CallInstallLayoutOrTip(ProfileInstallString(profile), 0x00000001);
     }
     DeleteKeyTree(HKEY_CURRENT_USER, TipKey());
@@ -211,6 +283,7 @@ HRESULT RegisterTsfProfiles(const std::wstring& iconPath) {
                      profile.description);
         SetRegDword(HKEY_LOCAL_MACHINE, profileKey, L"Enable", 1);
     }
+    RemoveLegacyMachineProfiles(profiles.Get(), hasProfileMgr ? profileMgr.Get() : nullptr);
     return S_OK;
 }
 
@@ -220,20 +293,21 @@ HRESULT UnregisterTsfProfiles() {
                      CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&profiles));
 
     ComPtr<ITfInputProcessorProfileMgr> profileMgr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
+    const bool hasProfileMgr =
+        SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
                                    CLSCTX_INPROC_SERVER,
                                    IID_PPV_ARGS(&profileMgr))) &&
-        profileMgr != nullptr) {
-        for (const ProfileDefinition& profile : kProfiles) {
+        profileMgr != nullptr;
+    for (const ProfileDefinition& profile : kProfiles) {
+        if (hasProfileMgr) {
             profileMgr->UnregisterProfile(kClsidConimeTextService, profile.langid,
                                           *profile.guid, 0);
-        }
-    } else if (profiles != nullptr) {
-        for (const ProfileDefinition& profile : kProfiles) {
+        } else if (profiles != nullptr) {
             profiles->RemoveLanguageProfile(kClsidConimeTextService, profile.langid,
                                             *profile.guid);
         }
     }
+    RemoveLegacyMachineProfiles(profiles.Get(), hasProfileMgr ? profileMgr.Get() : nullptr);
 
     ComPtr<ITfCategoryMgr> categoryMgr;
     if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,

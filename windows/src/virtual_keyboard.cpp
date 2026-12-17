@@ -2,6 +2,8 @@
 
 #include "virtual_keyboard.h"
 
+#include "settings.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cwctype>
@@ -35,6 +37,7 @@ constexpr COLORREF kDisabledKeyColor = RGB(233, 236, 240);
 constexpr COLORREF kBorderColor = RGB(203, 211, 221);
 constexpr COLORREF kTextColor = RGB(31, 35, 40);
 constexpr COLORREF kMutedTextColor = RGB(140, 148, 160);
+constexpr COLORREF kHeaderTextColor = RGB(94, 104, 119);
 constexpr COLORREF kActiveTextColor = RGB(255, 255, 255);
 constexpr COLORREF kActiveDarkTextColor = RGB(64, 52, 0);
 
@@ -51,6 +54,7 @@ constexpr COLORREF kColorTable[kVirtualKeyColorCount] = {
 int Scale(int value, int dpi) {
     return MulDiv(value, dpi, 96);
 }
+
 
 struct KeyDef {
     uint32_t vk;
@@ -102,6 +106,19 @@ constexpr RowDef kRows[] = {
 
 constexpr int kRowCount = static_cast<int>(std::size(kRows));
 constexpr int kMaxColumns = 12;
+int ComputeKeyboardHeight(int width, int dpi) {
+    const int resolvedWidth = std::max(width, Scale(240, dpi));
+    const int pad = Scale(8, dpi);
+    const int gap = Scale(3, dpi);
+    const int content = resolvedWidth - pad * 2;
+    const int keyWidth = std::max(Scale(14, dpi),
+                                  (content - (kMaxColumns - 1) * gap) / kMaxColumns);
+    const int keyHeight = std::clamp(keyWidth * 11 / 10, Scale(22, dpi), Scale(38, dpi));
+    const int headerHeight = Scale(24, dpi);
+    const int headerGap = Scale(4, dpi);
+    return pad * 2 + headerHeight + headerGap + kRowCount * keyHeight +
+           (kRowCount - 1) * gap;
+}
 
 const KeyDef* FindKey(uint32_t vk) {
     for (const RowDef& row : kRows) {
@@ -114,7 +131,9 @@ const KeyDef* FindKey(uint32_t vk) {
 
 }  // namespace
 
-VirtualKeyboard::VirtualKeyboard() = default;
+VirtualKeyboard::VirtualKeyboard() {
+    ResetHighlights();
+}
 
 VirtualKeyboard::~VirtualKeyboard() {
     Destroy();
@@ -157,6 +176,12 @@ bool VirtualKeyboard::Create(HINSTANCE instance) {
     return true;
 }
 
+void VirtualKeyboard::ResetHighlights() {
+    colorIndex_ = -1;
+    for (int& color : keyColors_) color = -1;
+    if (hwnd_ != nullptr && visible_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void VirtualKeyboard::Destroy() {
     if (hwnd_ != nullptr) {
         DestroyWindow(hwnd_);
@@ -179,6 +204,10 @@ void VirtualKeyboard::Destroy() {
     if (labelFont_ != nullptr) {
         DeleteObject(labelFont_);
         labelFont_ = nullptr;
+    }
+    if (headerFont_ != nullptr) {
+        DeleteObject(headerFont_);
+        headerFont_ = nullptr;
     }
     if (backgroundBrush_ != nullptr) {
         DeleteObject(backgroundBrush_);
@@ -210,6 +239,8 @@ void VirtualKeyboard::Destroy() {
         UnregisterClassW(class_name_.c_str(), instance_);
         class_name_.clear();
     }
+    attachment_ = Attachment::kNone;
+    ResetHighlights();
     memWidth_ = 0;
     memHeight_ = 0;
 }
@@ -225,7 +256,9 @@ void VirtualKeyboard::UpdateMetrics(int dpi, int width) {
     keyWidth_ = std::max(Scale(14, dpi_),
                          (content - (kMaxColumns - 1) * gap_) / kMaxColumns);
     keyHeight_ = std::clamp(keyWidth_ * 11 / 10, Scale(22, dpi_), Scale(38, dpi_));
-    height_ = pad_ * 2 + kRowCount * keyHeight_ + (kRowCount - 1) * gap_;
+    headerHeight_ = Scale(24, dpi_);
+    headerGap_ = Scale(4, dpi_);
+    height_ = ComputeKeyboardHeight(width_, dpi_);
 
     if (keyFont_ != nullptr) {
         DeleteObject(keyFont_);
@@ -235,6 +268,10 @@ void VirtualKeyboard::UpdateMetrics(int dpi, int width) {
         DeleteObject(labelFont_);
         labelFont_ = nullptr;
     }
+    if (headerFont_ != nullptr) {
+        DeleteObject(headerFont_);
+        headerFont_ = nullptr;
+    }
     const int zhuyinSize = std::max(Scale(9, dpi_), keyWidth_ * 5 / 12);
     const int labelSize = std::max(Scale(7, dpi_), keyWidth_ * 3 / 10);
     keyFont_ = CreateFontW(
@@ -243,6 +280,10 @@ void VirtualKeyboard::UpdateMetrics(int dpi, int width) {
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft JhengHei UI");
     labelFont_ = CreateFontW(
         -labelSize, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft JhengHei UI");
+    headerFont_ = CreateFontW(
+        -Scale(12, dpi_), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft JhengHei UI");
 
@@ -263,10 +304,29 @@ void VirtualKeyboard::UpdateRegion() {
     if (hwnd_ == nullptr || width_ <= 0 || height_ <= 0) return;
     HRGN region = CreateRoundRectRgn(0, 0, width_ + 1, height_ + 1,
                                      radius_ * 2, radius_ * 2);
-    if (region != nullptr) SetWindowRgn(hwnd_, region, TRUE);
+    if (region == nullptr) return;
+    // The edge touching the candidate window is square so the two panels join
+    // seamlessly instead of leaving rounded notches on the seam.
+    if (attachment_ != Attachment::kNone && radius_ > 0) {
+        const int radius = std::min(radius_, std::min(width_, height_));
+        const RECT square{0, height_ - radius, width_ + 1, height_ + 1};
+        HRGN strip = CreateRectRgn(square.left, square.top, square.right, square.bottom);
+        if (strip != nullptr) {
+            CombineRgn(region, region, strip, RGN_OR);
+            DeleteObject(strip);
+        }
+    }
+    if (SetWindowRgn(hwnd_, region, TRUE) == 0) DeleteObject(region);
 }
 
-void VirtualKeyboard::Show(const RECT& candidateRect, int dpi) {
+int VirtualKeyboard::HeightFor(int candidateWidth, int dpi) const {
+    const int resolvedDpi = dpi > 0 ? dpi : dpi_;
+    if (candidateWidth <= 0) return 0;
+    return ComputeKeyboardHeight(candidateWidth, resolvedDpi);
+}
+
+void VirtualKeyboard::Show(const RECT& candidateRect, int dpi,
+                          const std::wstring& title, int page, int pageCount) {
     if (hwnd_ == nullptr) return;
     const int candidateWidth = candidateRect.right - candidateRect.left;
     if (candidateWidth <= 0) {
@@ -275,6 +335,9 @@ void VirtualKeyboard::Show(const RECT& candidateRect, int dpi) {
     }
     candidateRect_ = candidateRect;
     hasCandidateRect_ = true;
+    title_ = title;
+    page_ = page;
+    pageCount_ = pageCount;
     const int resolvedDpi = dpi > 0 ? dpi : dpi_;
     if (resolvedDpi != dpi_ || candidateWidth != width_) {
         UpdateMetrics(resolvedDpi, candidateWidth);
@@ -287,15 +350,18 @@ void VirtualKeyboard::Show(const RECT& candidateRect, int dpi) {
     if (monitor != nullptr && GetMonitorInfoW(monitor, &info)) {
         work = info.rcWork;
     }
-    const int offset = Scale(4, dpi_);
+    // Always sit flush above the candidate window. The candidate window
+    // reserves this height so it stays inside the work area; the touching
+    // edge is squared via the window region so there is no blank gap.
     int x = candidateRect.left;
-    int y = candidateRect.top - offset - height_;
-    if (y < work.top) y = candidateRect.bottom + offset;
+    int y = candidateRect.top - height_;
+    attachment_ = Attachment::kAbove;
     if (x + width_ > work.right) x = work.right - width_;
     if (x < work.left) x = work.left;
     if (y + height_ > work.bottom) y = work.bottom - height_;
     if (y < work.top) y = work.top;
 
+    UpdateRegion();
     SetWindowPos(hwnd_, HWND_TOPMOST, x, y, width_, height_,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     visible_ = true;
@@ -304,6 +370,7 @@ void VirtualKeyboard::Show(const RECT& candidateRect, int dpi) {
 
 void VirtualKeyboard::Hide() {
     visible_ = false;
+    attachment_ = Attachment::kNone;
     if (hwnd_ != nullptr && IsWindowVisible(hwnd_)) {
         ShowWindow(hwnd_, SW_HIDE);
     }
@@ -311,8 +378,8 @@ void VirtualKeyboard::Hide() {
 
 bool VirtualKeyboard::Highlight(uint32_t vk) {
     if (FindKey(vk) == nullptr) return false;
-    activeVk_ = vk;
     colorIndex_ = NextVirtualKeyColor(colorIndex_);
+    if (vk < std::size(keyColors_)) keyColors_[vk] = colorIndex_;
     if (hwnd_ != nullptr && visible_) InvalidateRect(hwnd_, nullptr, FALSE);
     return true;
 }
@@ -348,16 +415,25 @@ void VirtualKeyboard::Paint(HDC target) {
     FillRect(memDc_, &full, backgroundBrush_);
     SetBkMode(memDc_, TRANSPARENT);
 
-    const int colorIndex = std::clamp(colorIndex_, 0, kVirtualKeyColorCount - 1);
-    const bool hasActive = activeVk_ != 0 && colorIndex_ >= 0;
-    const COLORREF activeText =
-        colorIndex == 2 ? kActiveDarkTextColor : kActiveTextColor;
+    if (headerFont_ != nullptr) SelectObject(memDc_, headerFont_);
+    SetTextColor(memDc_, kHeaderTextColor);
+    RECT headerLeft{pad_ + Scale(2, dpi_), pad_, width_ - pad_ - Scale(44, dpi_),
+                    pad_ + headerHeight_};
+    DrawTextW(memDc_, title_.c_str(), static_cast<int>(title_.size()), &headerLeft,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    const std::wstring pageText = std::to_wstring(page_ + 1) + L"/" +
+                                  std::to_wstring(std::max(1, pageCount_));
+    RECT headerRight{width_ - pad_ - Scale(48, dpi_), pad_, width_ - pad_,
+                     pad_ + headerHeight_};
+    DrawTextW(memDc_, pageText.c_str(), static_cast<int>(pageText.size()), &headerRight,
+              DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
+    const int keysTop = pad_ + headerHeight_ + headerGap_;
     for (int rowIndex = 0; rowIndex < kRowCount; ++rowIndex) {
         const RowDef& row = kRows[rowIndex];
         const int rowWidth = row.count * keyWidth_ + (row.count - 1) * gap_;
         const int left = pad_ + (width_ - pad_ * 2 - rowWidth) / 2;
-        const int top = pad_ + rowIndex * (keyHeight_ + gap_);
+        const int top = keysTop + rowIndex * (keyHeight_ + gap_);
         for (int col = 0; col < row.count; ++col) {
             const KeyDef& key = row.keys[col];
             RECT rect{
@@ -369,8 +445,11 @@ void VirtualKeyboard::Paint(HDC target) {
             rect.bottom = rect.top + keyHeight_;
 
             const bool mapped = key.zhuyin != nullptr;
-            const bool active = hasActive && key.vk == activeVk_;
-            HBRUSH fill = active ? colorBrushes_[colorIndex]
+            const int keyColor = key.vk < std::size(keyColors_) ? keyColors_[key.vk] : -1;
+            const bool active = keyColor >= 0;
+            const COLORREF activeText =
+                keyColor == 2 ? kActiveDarkTextColor : kActiveTextColor;
+            HBRUSH fill = active ? colorBrushes_[keyColor]
                                  : (mapped ? keyBrush_ : disabledBrush_);
             HGDIOBJ oldPen = SelectObject(memDc_, keyPen_);
             HGDIOBJ oldBrush = SelectObject(memDc_, fill);
@@ -444,13 +523,16 @@ LRESULT VirtualKeyboard::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_DPICHANGED: {
             const int dpi = LOWORD(wParam);
             if (hasCandidateRect_) {
-                Show(candidateRect_, dpi);
+                Show(candidateRect_, dpi, title_, page_, pageCount_);
             } else {
                 UpdateMetrics(dpi, width_);
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
         }
+        case WM_RBUTTONUP:
+            OpenSettingsApp();
+            return 0;
         case WM_NCHITTEST:
             return HTCLIENT;
         default:
