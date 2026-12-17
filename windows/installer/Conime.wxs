@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="Conime 注音输入法"
+           Language="!(loc.LanguageLcid)"
+           Codepage="936"
+           Version="$(var.ProductVersion)"
+           Manufacturer="Conime"
+           UpgradeCode="91853D1E-F400-417E-9148-65B07BB5D7F5">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64"
+             InstallPrivileges="elevated"
+             Languages="!(loc.LanguageLcid)"
+             SummaryCodepage="!(loc.SummaryCodepage)" />
+    <MajorUpgrade DowngradeErrorMessage="已安装更高版本的 Conime 注音输入法，请先卸载后再安装。"
+                  Schedule="afterInstallValidate"
+                  AllowSameVersionUpgrades="yes" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPCOMMENTS" Value="Conime Windows TSF 注音输入法" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Conime">
+          <Component Id="ConimeTsfDll" Guid="72FEDD76-563C-4C39-80FB-2166A96912B2" Win64="yes">
+            <File Id="ConimeTsfDllFile" Name="conime_tsf.dll" Source="$(var.SourceDir)\conime_tsf.dll" KeyPath="yes" />
+          </Component>
+          <Component Id="ConimeCoreData" Guid="1BC8A384-682A-4A49-BCC2-32E2DE97EE58" Win64="yes">
+            <File Id="ConimeCoreDataFile" Name="conime_core.bin" Source="$(var.SourceDir)\conime_core.bin" KeyPath="yes" />
+          </Component>
+          <Component Id="ConimeSymbols" Guid="C7B7131E-F78C-452B-8A78-9ED3E430D267" Win64="yes">
+            <File Id="ConimeSymbolsFile" Name="symbols.txt" Source="$(var.SourceDir)\symbols.txt" KeyPath="yes" />
+          </Component>
+          <Component Id="ConimeSettings" Guid="629531AF-D14F-4BC0-8785-4AA3B103A9F0" Win64="yes">
+            <File Id="ConimeSettingsFile" Name="conime_settings.exe" Source="$(var.SourceDir)\conime_settings.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="ConimeTray" Guid="675B0234-909E-4A14-B188-1642C21F2835" Win64="yes">
+            <File Id="ConimeTrayFile" Name="conime_tray.exe" Source="$(var.SourceDir)\conime_tray.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="ConimeTrayRunKey" Guid="C65F1EA3-CE2F-476F-BAFA-845B47BE0CD9" Win64="yes">
+            <RegistryValue Root="HKCU"
+                           Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                           Name="ConimeTray"
+                           Type="string"
+                           Value="&quot;[INSTALLFOLDER]conime_tray.exe&quot;"
+                           KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="ConimeStartMenuShortcut" Guid="2502B1E2-A249-49AF-B63C-B79340DE3253">
+          <Shortcut Id="ConimeSettingsShortcut"
+                    Name="Conime 设置"
+                    Description="Conime 注音输入法设置"
+                    Target="[INSTALLFOLDER]conime_settings.exe"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Advertise="no" />
+          <RegistryValue Root="HKCU"
+                         Key="Software\Conime\Installer"
+                         Name="StartMenuShortcut"
+                         Type="integer"
+                         Value="1"
+                         KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="ConimeFeature" Title="Conime 注音输入法" Level="1">
+      <ComponentRef Id="ConimeTsfDll" />
+      <ComponentRef Id="ConimeCoreData" />
+      <ComponentRef Id="ConimeSymbols" />
+      <ComponentRef Id="ConimeSettings" />
+      <ComponentRef Id="ConimeTray" />
+      <ComponentRef Id="ConimeTrayRunKey" />
+      <ComponentRef Id="ConimeStartMenuShortcut" />
+    </Feature>
+
+    <CustomAction Id="StopTrayInstall"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[WindowsFolder]System32\taskkill.exe&quot; /f /im conime_tray.exe"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="StopTrayUninstall"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[WindowsFolder]System32\taskkill.exe&quot; /f /im conime_tray.exe"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="RegisterTSF"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[WindowsFolder]System32\regsvr32.exe&quot; /s &quot;[INSTALLFOLDER]conime_tsf.dll&quot;"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="check" />
+    <CustomAction Id="UnregisterTSF"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[WindowsFolder]System32\regsvr32.exe&quot; /s /u &quot;[INSTALLFOLDER]conime_tsf.dll&quot;"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="StopTrayInstall" Before="InstallFiles">NOT REMOVE=&quot;ALL&quot;</Custom>
+      <Custom Action="RegisterTSF" After="InstallFiles">NOT REMOVE=&quot;ALL&quot;</Custom>
+      <Custom Action="StopTrayUninstall" Before="UnregisterTSF">REMOVE=&quot;ALL&quot;</Custom>
+      <Custom Action="UnregisterTSF" Before="RemoveFiles">REMOVE=&quot;ALL&quot;</Custom>
+    </InstallExecuteSequence>
+
+    <UIRef Id="WixUI_InstallDir" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+  </Product>
+</Wix>

@@ -111,9 +111,48 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\build.ps1 -Test
 - `-Clean` 可删除 `windows\build` 后重新配置。
 - 单独跑测试：`ctest --test-dir windows\build --output-on-failure`。
 
+## MSI 安装包
+
+无需预装 WiX Toolset：`windows\package_msi.ps1` 会在缺少本地工具时自动下载 WiX Toolset 3.14.1 便携二进制到 `windows\build\tools\wix314`（`build/` 已被忽略），并用 `candle.exe` / `light.exe` 生成 x64 MSI。也可以用环境变量 `CONIME_WIX_DIR` 指向本机 WiX 3 的 `bin` 目录，或安装 WiX Toolset v3.14 / v3.11。
+
+```powershell
+# 构建 Release（可加 -Test 先跑测试）并生成 MSI
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -Test
+
+# 跳过构建，直接打包现有 windows\build\bin 产物
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -NoBuild
+
+# 指定版本 / 输出目录；下载 WiX 时走代理
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -NoBuild -Version 1.3.0 -OutputDir windows\build\dist
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -Proxy http://127.0.0.1:7897
+```
+
+- 产物：`windows\build\dist\Conime-<version>-x64.msi`。未指定 `-Version` 时使用最近一个 `vX.Y.Z` git tag 的版本号（当前为 `1.2.0`）。
+- WiX 下载文件会校验 SHA256；下载失败时可用 `-Proxy` 指定本地 HTTP 代理。
+- 安装（需要管理员权限，会触发 UAC；也可直接双击 MSI）：
+
+```powershell
+msiexec /i windows\build\dist\Conime-1.2.0-x64.msi
+# 静默安装 / 卸载
+msiexec /i windows\build\dist\Conime-1.2.0-x64.msi /qn
+msiexec /x windows\build\dist\Conime-1.2.0-x64.msi /qn
+```
+
+MSI 行为：
+
+1. 将 `conime_tsf.dll`、`conime_core.bin`、`symbols.txt`、`conime_settings.exe`、`conime_tray.exe` 安装到 `C:\Program Files\Conime`（64 位 per-machine，CAB 内嵌），并注册到“应用和功能”。
+2. 安装/升级前停止正在运行的 `conime_tray.exe`；安装后以安装用户身份（提权）调用 64 位 `regsvr32 /s` 注册 COM 与两个 TSF 语言配置（`0x0404`、`0x0804`），并把它们加入当前用户输入法列表；卸载前停止托盘并反注册。
+3. 在“所有用户”开始菜单创建“Conime 设置”快捷方式，写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ConimeTray` 自启动项。
+4. 不在提权安装过程中直接启动托盘，避免托盘以管理员权限运行；下次登录时会由 `Run` 项启动，打开“Conime 设置”时也会自动拉起托盘（也可手动运行 `conime_tray.exe`）。
+5. 固定 `UpgradeCode` 并启用 `MajorUpgrade`：安装更高版本会先卸载旧版本再安装，同版本重装也会替换；降级会被拒绝。升级与卸载默认保留 `%APPDATA%\Conime` 学习数据和 `HKCU\Software\Conime\IME` 设置；需要清空用户数据时运行 `windows\uninstall.ps1 -PurgeData` 或手动删除。
+6. 与脚本安装不同，MSI 使用 Windows Installer 的标准文件替换；若 `conime_tsf.dll` 正被记事本、浏览器、Office 等宿主占用，升级/卸载可能需要关闭这些程序或重启。
+
+> 从旧的 `install.ps1` 安装迁移到 MSI 时，建议先运行 `windows\uninstall.ps1` 卸载脚本版，再安装 MSI，避免开始菜单出现两个快捷方式。
+
 ## 安装、启用与卸载
 
-需要管理员权限（TSF 语言配置写入 `HKLM`）：
+需要管理员权限（TSF 语言配置写入 `HKLM`）。推荐使用上面的 MSI 安装包；也可以使用 PowerShell 脚本：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
@@ -168,7 +207,12 @@ windows/
   tests/
     engine_tests.cpp          无窗口引擎行为测试（组字、翻页、导航、符号面板、标点、简繁、学习持久化与词频排序）
     com_smoke.cpp             LoadLibrary + DllGetClassObject/QueryInterface/引用计数/卸载冒烟测试
+  installer/
+    Conime.wxs                WiX 3 安装包定义（文件、快捷方式、Run 项、TSF 注册/反注册自定义动作、MajorUpgrade）
+    Conime.zh-cn.wxl          代码页 936 / 语言 2052 本地化
+    License.rtf               安装界面许可协议
   build.ps1                   查找 VS Build Tools、配置 Ninja 并构建/测试
+  package_msi.ps1             下载/定位 WiX 3.14.1 并生成 x64 MSI
   install.ps1 / uninstall.ps1 提权安装/卸载
   set-script-mode.ps1         设置四简繁模式（与设置界面兼容，仍可使用）
 ```
@@ -188,6 +232,7 @@ windows/
 已在本机（Windows 10/11 内核 10.0.26300，非管理员会话）完成：
 
 - `windows\build.ps1 -Test`：MSVC x64 Release 构建通过，无编译警告（工程源码）。
+- MSI 验证：`windows\package_msi.ps1 -NoBuild` 生成 `Conime-1.2.0-x64.msi`；管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中出现 `zh-Hant-TW` / `zh-Hans-CN` 的 Conime 配置，开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
 - `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式/字体名归一化检查。
 - `com_smoke`：DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过。
 - DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`。
