@@ -6,8 +6,7 @@ import android.content.Context
 class EnglishEngine(private val context: Context) {
 
     private var loaded = false
-    private val words = ArrayList<String>()
-    private val rank = HashMap<String, Int>()
+    private var nativeReady = false
     private val learned = ArrayList<String>()
     private val prefs = context.getSharedPreferences("english_words", Context.MODE_PRIVATE)
     private val cache = HashMap<String, List<String>>()
@@ -15,18 +14,7 @@ class EnglishEngine(private val context: Context) {
     fun ensureLoaded() {
         if (loaded) return
         loaded = true
-        try {
-            context.assets.open("english_words.txt").bufferedReader().useLines { lines ->
-                lines.forEach { raw ->
-                    val word = raw.trim()
-                    if (word.isNotEmpty() && rank.putIfAbsent(word, words.size) == null) {
-                        words.add(word)
-                    }
-                }
-            }
-        } catch (_: Exception) {
-            // Suggestions are best-effort.
-        }
+        nativeReady = NativeCore.ensure(context)
         prefs.getString("learned", null)?.split('\n')?.forEach { word ->
             if (word.isNotBlank() && learned.size < 300 && !learned.contains(word)) {
                 learned.add(word)
@@ -44,13 +32,19 @@ class EnglishEngine(private val context: Context) {
 
         for (word in learned) {
             if (result.size >= limit) break
-            if (word.startsWith(lower) && !word.equals(lower, ignoreCase = true) || word == lower) {
-                if (seen.add(word)) result.add(word)
-            }
-        }
-        for (word in words) {
-            if (result.size >= limit) break
             if (word.startsWith(lower) && seen.add(word)) result.add(word)
+        }
+        if (nativeReady && result.size < limit) {
+            val extra = NativeCore.english(lower, limit + seen.size)
+            if (extra.isNotEmpty()) {
+                for (word in extra.split('\n')) {
+                    if (word.isEmpty()) continue
+                    if (seen.add(word)) {
+                        result.add(word)
+                        if (result.size >= limit) break
+                    }
+                }
+            }
         }
         if (cache.size > 128) cache.clear()
         cache[prefix] = result

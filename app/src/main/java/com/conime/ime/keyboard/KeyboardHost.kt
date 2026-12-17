@@ -5,7 +5,6 @@ import android.content.res.Configuration
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -30,6 +29,9 @@ sealed interface VoiceUiState {
 /**
  * The whole input view: candidate strip on top, keyboard below, and an
  * expandable candidate panel that overlays the keyboard when requested.
+ *
+ * The strip, the key grid and the expanded candidate grid are custom canvas
+ * views, so typing does not allocate or re-layout a View per candidate/key.
  */
 class KeyboardHost(
     context: Context,
@@ -51,13 +53,13 @@ class KeyboardHost(
     private val toolbar: FrameLayout
     private val modeChip: TextView
     private val candidateScroll: HorizontalScrollView
-    private val candidateRow: LinearLayout
+    private val candidateStrip: CandidateStripView
     private val expandButton: ImageView
     private val voicePanel: VoicePanel
     private val divider: View
 
     private val panel: LinearLayout
-    private lateinit var panelList: LinearLayout
+    private lateinit var panelGrid: CandidateGridView
     private lateinit var panelScroll: ScrollView
     private lateinit var panelCount: TextView
     private lateinit var panelPrev: TextView
@@ -108,11 +110,10 @@ class KeyboardHost(
             overScrollMode = OVER_SCROLL_NEVER
             isFillViewport = false
         }
-        candidateRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        candidateStrip = CandidateStripView(context).apply {
+            onCandidate = { index -> listener.onCandidate(index) }
         }
-        candidateScroll.addView(candidateRow, FrameLayout.LayoutParams(
+        candidateScroll.addView(candidateStrip, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
         bar.addView(candidateScroll, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
@@ -225,6 +226,8 @@ class KeyboardHost(
         modeChip.background = rounded(palette.accentSoft, 14f)
         expandButton.setColorFilter(palette.hint)
         keyboard.palette = palette
+        candidateStrip.palette = palette
+        panelGrid.palette = palette
         panel.background = panelBackground()
         renderCandidates()
         if (panelOpen) renderPanel()
@@ -310,58 +313,13 @@ class KeyboardHost(
     }
 
     private fun renderCandidates() {
-        candidateRow.removeAllViews()
         expandButton.visibility = if (candidates.isNotEmpty()) VISIBLE else GONE
-        if (candidates.isEmpty()) {
-            if (hintText.isNotEmpty()) {
-                val hint = TextView(context).apply {
-                    text = hintText
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setTextColor(palette.hint)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(dp(6), 0, dp(6), 0)
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                candidateRow.addView(hint, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
-                ))
-            }
-            return
+        candidateStrip.setCandidates(candidates)
+        candidateStrip.setHint(if (candidates.isEmpty()) hintText else "")
+        if (candidates.isNotEmpty() && candidateScroll.scrollX != 0) {
+            candidateScroll.scrollTo(0, 0)
         }
-
-        if (candidates.size <= STRIP_LIMIT) {
-            candidates.forEachIndexed { index, text ->
-                candidateRow.addView(candidateChip(text, index),
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
-                    ))
-            }
-        } else {
-            // The strip only previews the best candidates; the expand button
-            // opens the paged panel with every homophone.
-            for (index in 0 until STRIP_LIMIT) {
-                candidateRow.addView(candidateChip(candidates[index], index),
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
-                    ))
-            }
-        }
-        candidateScroll.post { candidateScroll.scrollTo(0, 0) }
     }
-
-    private fun candidateChip(text: String, index: Int): TextView =
-        TextView(context).apply {
-            this.text = text
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTextColor(if (index == 0) palette.candidateFirst else palette.candidateText)
-            maxLines = 1
-            setPadding(dp(13), 0, dp(13), 0)
-            gravity = Gravity.CENTER
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { listener.onCandidate(index) }
-        }
 
     private fun arrowButton(symbol: String, enabled: Boolean, action: () -> Unit): TextView =
         TextView(context).apply {
@@ -429,16 +387,19 @@ class KeyboardHost(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
         ))
 
-        panelList = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(2), 0, dp(2))
+        panelGrid = CandidateGridView(context).apply {
+            palette = this@KeyboardHost.palette
+            onCandidate = { index ->
+                togglePanel(false)
+                listener.onCandidate(index)
+            }
         }
         val scroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = true
             overScrollMode = OVER_SCROLL_IF_CONTENT_SCROLLS
         }
         panelScroll = scroll
-        scroll.addView(panelList, FrameLayout.LayoutParams(
+        scroll.addView(panelGrid, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ))
         root.addView(scroll, LinearLayout.LayoutParams(
@@ -448,11 +409,11 @@ class KeyboardHost(
     }
 
     private fun renderPanel() {
-        panelList.removeAllViews()
         if (candidates.isEmpty()) {
             panelCount.text = context.getString(R.string.candidate_panel_count, 0)
             panelPrev.visibility = GONE
             panelNext.visibility = GONE
+            panelGrid.setPage(emptyList(), 0, 0)
             return
         }
         val pages = (candidates.size + PANEL_PAGE_SIZE - 1) / PANEL_PAGE_SIZE
@@ -483,57 +444,10 @@ class KeyboardHost(
 
         val start = panelPage * PANEL_PAGE_SIZE
         val end = (start + PANEL_PAGE_SIZE).coerceAtMost(candidates.size)
-        val page = candidates.subList(start, end)
-        val columns = if (page.all { it.length <= 2 }) 6 else 4
-        var index = 0
-        while (index < page.size) {
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            for (column in 0 until columns) {
-                if (index >= page.size) {
-                    row.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-                    continue
-                }
-                val localIndex = index
-                val candidateIndex = start + localIndex
-                val text = page[localIndex]
-                val chip = TextView(context).apply {
-                    this.text = text
-                    gravity = Gravity.CENTER
-                    setTextSize(
-                        TypedValue.COMPLEX_UNIT_SP,
-                        if (text.length <= 2) 20f else 15f
-                    )
-                    setTextColor(
-                        if (candidateIndex == 0) palette.candidateFirst else palette.candidateText
-                    )
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(dp(4), 0, dp(4), 0)
-                    background = rounded(
-                        if (candidateIndex == 0) palette.accentSoft else palette.key,
-                        10f
-                    )
-                    isClickable = true
-                    isFocusable = true
-                    setOnClickListener {
-                        togglePanel(false)
-                        listener.onCandidate(candidateIndex)
-                    }
-                }
-                row.addView(chip, LinearLayout.LayoutParams(0, dp(50), 1f).apply {
-                    setMargins(dp(4), dp(4), dp(4), dp(4))
-                })
-                index++
-            }
-            panelList.addView(row, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
-        }
+        panelGrid.setPage(candidates, start, end - start)
         // A new page starts at its first row, even if the previous page was
         // scrolled down (the grid can overflow on short screens).
-        panelScroll.post { panelScroll.scrollTo(0, 0) }
+        panelScroll.scrollTo(0, 0)
     }
 
     private fun togglePanel(open: Boolean) {
@@ -574,7 +488,6 @@ class KeyboardHost(
         const val PREF_HEIGHT = "keyboard_height"
         const val HEIGHT_MIN = 0.7f
         const val HEIGHT_MAX = 1.4f
-        private const val STRIP_LIMIT = 10
         private const val PANEL_PAGE_SIZE = 48
         private const val PANEL_SCREEN_FRACTION = 0.8f
         private const val ROW_GAP_DP = 5f

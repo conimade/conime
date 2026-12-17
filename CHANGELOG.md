@@ -1,5 +1,23 @@
 # 更新日志
 
+## v1.2.0 — 2026-12-17
+
+### 重构
+
+- 注音候选、简繁过滤/转换与英文联想迁移到 C++17 native 核心，通过 JNI 返回 Unicode 码位；前缀匹配在 arm64 上使用 NEON 加速。
+- 新增 `tools/build_core_data.py`，把仓库内文本 assets 打包为 `app/src/main/assets/conime_core.bin`（784,477 字节，12 个 section），运行时通过 `AssetFileDescriptor` 直接 mmap；打包时保持 `.bin` 不压缩，损坏或缺失资产安全降级为空结果。
+- 新增 `GlyphCache`：系统字体 `Paint.hasGlyph` 结果存入本机 `glyph_cache_v2.bin` 并在后台低优先级预热，保留隐藏缺字候选的行为，同时消除首次输入的字形探测卡顿。
+- 键盘改用 `KeyboardView` 单 View 直接 Canvas 绘制全部按键并处理触摸、长按语音、连发与翻页；候选条改为自绘 `CandidateStripView`，全部候选面板改为自绘 `CandidateGridView`，移除每键 `KeyView` 和每次输入创建的候选 `TextView`。
+- 新增 debug-only `SelfTestActivity` / `BenchmarkActivity` / `InputTestActivity` 与冻结的旧引擎副本，用于差分测试与基准测量；release 不包含这些代码。
+
+### 性能（OnePlus 7 Pro GM1910，Android 12）
+
+- 引擎冷启动 339.0 ms → 34.2 ms；简体候选平均 37.1 ms → 1.2 ms、最坏 114.0 ms → 3.6 ms（首次无字形缓存 13.6 / 61.1 ms）。
+- 繁体候选平均 5.2 ms → 1.1 ms；繁简/简繁候选平均 3.0 / 2.5 ms → 0.8 / 0.8 ms；`toOutput` 20,000 次 152.4 ms → 约 55 ms。
+- 候选栏更新 200 次 856.3 ms → 1.2 ms；键盘重排绘制 200 次 254.3 ms → 160 ms；展开候选面板 100 次 2,486.3 ms → 384 ms。
+- 关闭语音时进程 PSS 108,976 KB → 约 54–59 MB（首次生成字形缓存时约 84 MB）。
+- 差分测试 74,372 项检查（注音前缀 11,647、简繁转换 73,571、英文 801）全部通过，0 差异。
+
 ## v1.1.0 — 2026-12-17
 
 ### 新增

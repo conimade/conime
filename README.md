@@ -10,7 +10,7 @@
 <p align="center"><sub>注音输入 · 全部候选分页 · 本地离线语音</sub></p>
 
 - 包名：`com.conime.ime`
-- 当前版本：`1.1.0`（`versionCode 10`）
+- 当前版本：`1.2.0`（`versionCode 11`）
 - 最低系统：Android 8.0（API 26），目标 API 36
 - 仅打包 `arm64-v8a`；除内嵌的 sherpa-onnx 本地语音识别外，不依赖第三方输入法或云服务
 
@@ -105,6 +105,33 @@
 
 启用状态、切换输入法、麦克风权限、中文简繁模式四选一、键盘高度调节（70%–140%）、常用字自动提前、语音输入开关（默认关闭）、试用输入框。
 
+## 架构与性能（v1.2.0）
+
+- 注音候选、英文联想、简繁过滤与转换都在 C++17 native 核心中完成；前缀匹配使用 ARM NEON，字典从 APK 内的 `conime_core.bin` 直接 mmap，冷启动不再解析文本或构建 Kotlin HashMap。
+- 系统字形检查结果保存在本机 `files/glyph_cache_v2.bin`，首次使用后由低优先级后台线程预热；之后按键到候选不再受 `Paint.hasGlyph` 影响，同时仍会隐藏设备字体缺少字形的候选。
+- 键盘、候选条与展开候选面板都由单个自定义 View 直接 Canvas 绘制，移除了每键 `KeyView` 子 View 以及每次输入重建的候选 `TextView`。
+
+在 OnePlus 7 Pro（GM1910，Android 12）debug 构建上的基准（`BenchmarkActivity`）：
+
+| 项目 | v1.1.0 | v1.2.0 |
+| --- | ---: | ---: |
+| 引擎冷启动 | 339.0 ms | 34.2 ms |
+| 简体候选 平均 / 最坏 | 37.1 / 114.0 ms | 1.2 / 3.6 ms（首次无字形缓存 13.6 / 61.1 ms） |
+| 繁体候选 平均 / 最坏 | 5.2 / 14.0 ms | 1.1 / 4.5 ms |
+| 繁简 / 简繁候选 平均 | 3.0 / 2.5 ms | 0.8 / 0.8 ms |
+| `toOutput` 20,000 次 | 152.4 ms | 约 55 ms |
+| 进程 PSS（语音关闭） | 108,976 KB | 约 54–59 MB（首次生成字形缓存约 84 MB） |
+| 候选栏更新 200 次 | 856.3 ms | 1.2 ms |
+| 键盘重排 + 绘制 200 次 | 254.3 ms | 160 ms |
+| 展开候选面板 100 次 | 2,486.3 ms | 384 ms |
+
+调试构建内置差分测试与基准（不进入 release）：
+
+```powershell
+adb shell am start -n com.conime.ime/.SelfTestActivity   # adb logcat -s ConimeSelfTest:*
+adb shell am start -n com.conime.ime/.BenchmarkActivity  # adb logcat -s ConimeBench:I
+```
+
 ## 安装与启用
 
 ```powershell
@@ -134,7 +161,7 @@ adb shell am start -n com.conime.ime/.SettingsActivity
 
 ## 构建
 
-需要 JDK 17 与 Android SDK（compileSdk 36）。项目自带 Gradle Wrapper 8.14.3：
+需要 JDK 17、Android SDK（compileSdk 36）、NDK 27.1.12297006 与 CMake 3.22.1。项目自带 Gradle Wrapper 8.14.3：
 
 ```powershell
 .\gradlew.bat assembleDebug
@@ -146,7 +173,7 @@ adb shell am start -n com.conime.ime/.SettingsActivity
 app\build\outputs\apk\debug\app-debug.apk
 ```
 
-APK 约 225 MB，仅包含 `arm64-v8a`：其中 sherpa-onnx 原生库约 26 MB，流式双语模型约 43 MB，SenseVoice int8 定稿模型约 228 MB（打包后压缩）。
+APK 约 230 MB，仅包含 `arm64-v8a`：其中 sherpa-onnx 原生库约 26 MB，流式双语模型约 43 MB，SenseVoice int8 定稿模型约 228 MB（打包后压缩）。
 
 ## 数据来源与再生成
 
@@ -160,6 +187,7 @@ APK 约 225 MB，仅包含 `arm64-v8a`：其中 sherpa-onnx 原生库约 26 MB�
 | `app/src/main/assets/script_chars.txt` | 简体 / 繁体候选字符集：简体 41,195 字、繁体 40,703 字（交集 37,508 字） |
 | `app/src/main/assets/script_s2t.txt` | 简→繁输出映射 3,881 条，含 1,141 个扩展区汉字 |
 | `app/src/main/assets/script_t2s.txt` | 繁→简输出映射 3,221 条，含 66 个扩展区汉字 |
+| `app/src/main/assets/conime_core.bin` | native 核心使用的紧凑二进制字典（784,477 字节，12 个 section），打包时不压缩并直接 mmap |
 
 字典由 `tools/build_zhuyin_dict.py` 生成，来源：
 
@@ -190,6 +218,15 @@ python tools\build_english_words.py google-10000-english-usa.txt
 python tools\build_script_data.py
 ```
 
+二进制字典由仓库内的文本 assets 生成（不依赖外部数据），修改注音/字频/英文/简繁文本后重新运行：
+
+```powershell
+python tools\build_script_data.py  # 若改动了简繁映射
+python tools\build_core_data.py    # 生成 app/src/main/assets/conime_core.bin
+```
+
+`conime_core.bin` 必须保持不压缩（`app/build.gradle` 中的 `noCompress += ['bin']`），否则无法通过 `AssetFileDescriptor` 直接 mmap，引擎会静默降级为空候选。
+
 ## 语音模型
 
 - 流式模型：[sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)，int8。
@@ -210,7 +247,7 @@ python tools\build_script_data.py
 - 字典收录的生僻字若系统字体没有字形，候选里会自动隐藏，避免出现无法辨认的空心方框。
 - 简繁转换按单字映射：一字多形时只取首选写法（如 后/後、面/麵、干/乾/幹、发/髮），不根据词义消歧。
 - 候选显示集按字符收录而非词内判定；极少数异体字（如「苧」「薴」）按 OpenCC 与 CC-CEDICT 证据归类，转换取首选写法。
-- 语音模型仅打包 `arm64-v8a`，APK 约 225 MB；其他 ABI 的设备无法安装语音版本。
+- 语音模型仅打包 `arm64-v8a`，APK 约 230 MB；其他 ABI 的设备无法安装语音版本。
 - 中英文语音都使用 SenseVoice 定稿；结果会按当前键盘语言过滤，不会把中文识别结果插入英文键盘。
 - 表情页为固定内置列表，不可自定义。
 
@@ -222,12 +259,15 @@ app/src/main/java/com/conime/ime/
   ScriptMode.kt            简繁四模式与偏好值映射
   SettingsActivity.kt      设置 / 引导页
   PermissionActivity.kt    透明权限页（IME 不能直接申请权限）
-  input/ZhuyinEngine.kt    注音候选引擎
+  input/ZhuyinEngine.kt    注音候选引擎（native 调用 + 字形过滤）
   input/EnglishEngine.kt   英文联想与学习
+  input/NativeCore.kt      JNI 桥与 mmap 字典资产加载
+  input/GlyphCache.kt      系统字形可用性缓存与后台预热
   keyboard/KeyLayouts.kt   全部键盘布局
-  keyboard/KeyboardView.kt 布局、触摸、长按与连发
-  keyboard/KeyView.kt      按键绘制
-  keyboard/KeyboardHost.kt 候选栏 + 键盘容器
+  keyboard/KeyboardView.kt 单 View Canvas 键位绘制、触摸、长按与连发
+  keyboard/CandidateStripView.kt 自绘候选条
+  keyboard/CandidateGridView.kt  自绘分页候选网格
+  keyboard/KeyboardHost.kt 候选栏 + 键盘容器 + 展开候选面板
   voice/LocalSpeechRecognizer.kt 流式识别 + SenseVoice 停顿定稿
   voice/VoiceInputController.kt  语音会话状态机
   voice/VoiceText.kt       中/英文语言门禁与字符过滤
@@ -236,6 +276,9 @@ app/src/main/java/com/conime/ime/
 app/src/main/assets/script_chars.txt 简体 / 繁体候选字符集
 app/src/main/assets/script_s2t.txt   简→繁输出映射
 app/src/main/assets/script_t2s.txt   繁→简输出映射
+app/src/main/assets/conime_core.bin  mmap 紧凑二进制字典（由 build_core_data.py 生成）
+app/src/main/cpp/                    C++17 native 核心、JNI 与 NEON 前缀匹配
+app/src/debug/java/                  debug-only 差分测试与基准（不进入 release）
 app/src/main/assets/sherpa/          流式 zipformer int8 模型
 app/src/main/assets/sherpa/sensevoice/ SenseVoice int8 定稿模型
 docs/screenshots/                     README 截图

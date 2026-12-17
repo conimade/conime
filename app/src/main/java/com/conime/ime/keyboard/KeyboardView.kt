@@ -8,22 +8,28 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Lays out a [KeyboardLayout] as rounded keys and turns raw touch events into
- * key presses, long presses (voice input), and key repeats (backspace).
+ * Draws a [KeyboardLayout] as rounded keys directly on one canvas and turns
+ * raw touch events into key presses, long presses (voice input), and key
+ * repeats (backspace).
+ *
+ * The previous implementation created one child View per key (each with its
+ * own Paint and Typeface), so every layout switch and every pressed state
+ * triggered a measure/layout/draw walk through ~50 child views. This view owns
+ * all key rectangles and paints them in a single pass.
  */
-class KeyboardView(context: Context) : ViewGroup(context) {
+class KeyboardView(context: Context) : View(context) {
 
     interface Listener {
         fun onKey(key: Key)
@@ -38,19 +44,34 @@ class KeyboardView(context: Context) : ViewGroup(context) {
     var palette: KeyboardPalette = KeyboardPalette(context.resources)
         set(value) {
             field = value
-            keyViews.forEach { it.refreshPalette(value) }
+            retintIcons()
+            invalidate()
         }
 
+    private class Slot(
+        val key: Key,
+        val icon: Drawable?
+    ) {
+        val rect = RectF()
+    }
+
     private var currentLayout: KeyboardLayout? = null
-    private val keyViews = ArrayList<KeyView>()
-    private var rowViews: List<List<KeyView>> = emptyList()
+    private val slots = ArrayList<Slot>()
+    private val rowSlots = ArrayList<List<Slot>>()
     private val handler = Handler(Looper.getMainLooper())
 
     private val density = context.resources.displayMetrics.density
+    private val scaledDensity = context.resources.displayMetrics.scaledDensity
     private val horizontalPadding = 5f * density
     private val verticalPadding = 4f * density
     private val keyGap = 5f * density
     private val rowGap = 5f * density
+    private val cornerRadius = 9f * density
+
+    private val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val mainPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+    private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+    private val typeface = Typeface.create("sans-serif", Typeface.NORMAL)
 
     var rowHeight: Float = 56f * density
         set(value) {
@@ -77,7 +98,7 @@ class KeyboardView(context: Context) : ViewGroup(context) {
     var pageIndex: Int = 0
     var pageCount: Int = 1
 
-    private var activeView: KeyView? = null
+    private var activeSlot: Slot? = null
     private var longPressFired = false
     private var repeatActive = false
     private var voiceCaptured = false
@@ -98,19 +119,21 @@ class KeyboardView(context: Context) : ViewGroup(context) {
     private var indicatorAlpha = 0f
     private var indicatorText = ""
     private var indicatorAnimator: ValueAnimator? = null
-    private val scaledDensity = context.resources.displayMetrics.scaledDensity
     private val indicatorBg = Paint(Paint.ANTI_ALIAS_FLAG)
     private val indicatorTextPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
     private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val indicatorRect = RectF()
+    private val scratchRect = RectF()
     private val decelerate = DecelerateInterpolator()
+
+    private var lastRowAnchorTop = 0f
 
     private val longPressRunnable = Runnable { startLongPress() }
     private val repeatRunnable = object : Runnable {
         override fun run() {
             if (!repeatActive) return
-            val view = activeView ?: return
-            listener?.onKey(view.key)
+            val slot = activeSlot ?: return
+            listener?.onKey(slot.key)
             handler.postDelayed(this, 55L)
         }
     }
@@ -119,6 +142,8 @@ class KeyboardView(context: Context) : ViewGroup(context) {
         isClickable = true
         isFocusable = false
         setWillNotDraw(false)
+        mainPaint.typeface = typeface
+        subPaint.typeface = typeface
         indicatorTextPaint.textAlign = Paint.Align.CENTER
         indicatorTextPaint.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
@@ -132,28 +157,37 @@ class KeyboardView(context: Context) : ViewGroup(context) {
     fun setLayout(layout: KeyboardLayout) {
         currentLayout = layout
         cancelPress()
-        removeAllViews()
-        keyViews.clear()
-        val rows = ArrayList<List<KeyView>>(layout.rows.size)
+        slots.clear()
+        rowSlots.clear()
         for (row in layout.rows) {
-            val views = ArrayList<KeyView>(row.keys.size)
+            val rowList = ArrayList<Slot>(row.keys.size)
             for (key in row.keys) {
-                val view = KeyView(context)
-                view.bind(key, palette)
-                keyViews.add(view)
-                addView(view)
-                views.add(view)
+                val icon = key.iconRes.takeIf { it != 0 }?.let { resource ->
+                    context.getDrawable(resource)?.mutate()?.apply {
+                        setTint(if (key.style == KeyStyle.ACCENT) 0xFFFFFFFF.toInt() else palette.text)
+                        alpha = if (key.enabled) 255 else 96
+                    }
+                }
+                val slot = Slot(key, icon)
+                slots.add(slot)
+                rowList.add(slot)
             }
-            rows.add(views)
+            rowSlots.add(rowList)
         }
-        rowViews = rows
         requestLayout()
         invalidate()
     }
 
     fun refreshPalette(palette: KeyboardPalette) {
         this.palette = palette
-        keyViews.forEach { it.bind(it.key, palette) }
+    }
+
+    private fun retintIcons() {
+        for (slot in slots) {
+            val icon = slot.icon ?: continue
+            icon.setTint(if (slot.key.style == KeyStyle.ACCENT) 0xFFFFFFFF.toInt() else palette.text)
+            icon.alpha = if (slot.key.enabled) 255 else 96
+        }
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -173,26 +207,26 @@ class KeyboardView(context: Context) : ViewGroup(context) {
         val layout = currentLayout ?: return
         val available = width - horizontalPadding * 2
         var y = verticalPadding
-        for ((rowIndex, row) in layout.rows.withIndex()) {
+        lastRowAnchorTop = 0f
+        for (rowIndex in layout.rows.indices) {
+            val row = layout.rows[rowIndex]
             val rowHeightPx = rowHeight * row.heightFactor
-            val totalWeight = row.keys.sumOf { it.weight.toDouble() }.toFloat().coerceAtLeast(0.01f)
+            var totalWeight = 0f
+            for (key in row.keys) totalWeight += key.weight
+            if (totalWeight < 0.01f) totalWeight = 0.01f
             val totalGap = keyGap * (row.keys.size - 1)
+            val widthUnit = (available - totalGap) / totalWeight
             var x = horizontalPadding
-            val views = rowViews.getOrNull(rowIndex)
-            for ((keyIndex, key) in row.keys.withIndex()) {
-                val keyWidth = (available - totalGap) * (key.weight / totalWeight)
-                val view = views?.getOrNull(keyIndex)
-                if (view != null) {
-                    view.measure(
-                        MeasureSpec.makeMeasureSpec(keyWidth.roundToInt(), MeasureSpec.EXACTLY),
-                        MeasureSpec.makeMeasureSpec(rowHeightPx.roundToInt(), MeasureSpec.EXACTLY)
-                    )
-                    view.layout(
-                        x.roundToInt(),
-                        y.roundToInt(),
-                        (x + keyWidth).roundToInt(),
-                        (y + rowHeightPx).roundToInt()
-                    )
+            val rowList = rowSlots.getOrNull(rowIndex)
+            for (keyIndex in row.keys.indices) {
+                val key = row.keys[keyIndex]
+                val keyWidth = widthUnit * key.weight
+                val slot = rowList?.getOrNull(keyIndex)
+                if (slot != null) {
+                    slot.rect.set(x, y, x + keyWidth, y + rowHeightPx)
+                    if (rowIndex == layout.rows.size - 1 && keyIndex == 0) {
+                        lastRowAnchorTop = y
+                    }
                 }
                 x += keyWidth + keyGap
             }
@@ -200,28 +234,103 @@ class KeyboardView(context: Context) : ViewGroup(context) {
         }
     }
 
-    private fun keyAt(x: Float, y: Float): KeyView? {
-        for (view in keyViews) {
-            if (x >= view.left && x < view.right && y >= view.top && y < view.bottom) return view
+    private fun slotAt(x: Float, y: Float): Slot? {
+        for (slot in slots) {
+            val rect = slot.rect
+            if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) return slot
         }
         return null
     }
 
-    override fun dispatchDraw(canvas: Canvas) {
+    override fun onDraw(canvas: Canvas) {
         val offset = swipeOffsetX
         if (offset != 0f) {
             val save = canvas.save()
             canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
             canvas.translate(offset, 0f)
-            super.dispatchDraw(canvas)
+            drawKeys(canvas)
             canvas.restoreToCount(save)
             drawEdgeShade(canvas, offset)
             if (peeking) drawIncomingPage(canvas, offset)
         } else {
-            super.dispatchDraw(canvas)
+            drawKeys(canvas)
         }
         drawPageDots(canvas)
         drawIndicator(canvas)
+    }
+
+    private fun drawKeys(canvas: Canvas) {
+        val active = activeSlot
+        for (slot in slots) {
+            val key = slot.key
+            val rect = slot.rect
+            if (rect.width() <= 0f || rect.height() <= 0f) continue
+            val accent = key.style == KeyStyle.ACCENT
+            backgroundPaint.color = when {
+                slot === active -> palette.pressed
+                accent -> palette.accent
+                key.style == KeyStyle.SPECIAL -> palette.specialKey
+                else -> palette.key
+            }
+            scratchRect.set(rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f)
+            canvas.drawRoundRect(scratchRect, cornerRadius, cornerRadius, backgroundPaint)
+
+            val icon = slot.icon
+            if (icon != null) {
+                val size = min(min(rect.width() * 0.52f, rect.height() * 0.5f), 26f * density)
+                val half = size / 2f
+                val cx = rect.centerX()
+                val cy = rect.centerY()
+                icon.setBounds(
+                    (cx - half).toInt(),
+                    (cy - half).toInt(),
+                    (cx + half).toInt(),
+                    (cy + half).toInt()
+                )
+                icon.draw(canvas)
+                continue
+            }
+
+            val mainSize = key.labelSizeSp * scaledDensity
+            mainPaint.textSize = mainSize
+            mainPaint.textAlign = Paint.Align.CENTER
+            mainPaint.color = when {
+                accent -> 0xFFFFFFFF.toInt()
+                !key.enabled -> palette.hint
+                else -> palette.text
+            }
+            val hasAbove = key.aboveText.isNotEmpty()
+            val hasBelow = key.belowText.isNotEmpty()
+            val subSize = key.subTextSizeSp * scaledDensity
+            subPaint.textSize = subSize
+            subPaint.color = if (accent) 0xCCFFFFFF.toInt() else palette.hint
+
+            val cx = rect.centerX()
+            val mainBaseline = rect.centerY() - (mainPaint.ascent() + mainPaint.descent()) / 2f +
+                (if (hasAbove) subSize * 0.62f else 0f) -
+                (if (hasBelow) subSize * 0.72f else 0f)
+            canvas.drawText(key.label, cx, mainBaseline, mainPaint)
+
+            if (hasAbove) {
+                subPaint.textAlign = Paint.Align.CENTER
+                canvas.drawText(
+                    key.aboveText, cx, rect.top + 6f * density - subPaint.ascent(), subPaint
+                )
+            }
+            if (hasBelow) {
+                subPaint.textAlign = Paint.Align.CENTER
+                canvas.drawText(key.belowText, cx, rect.bottom - 7f * density, subPaint)
+            }
+            if (key.hint.isNotEmpty()) {
+                subPaint.textAlign = Paint.Align.RIGHT
+                canvas.drawText(
+                    key.hint,
+                    rect.right - 6f * density,
+                    rect.top + 5f * density - subPaint.ascent(),
+                    subPaint
+                )
+            }
+        }
     }
 
     /** Soft shadow along the edge of the page that is sliding away. */
@@ -260,10 +369,11 @@ class KeyboardView(context: Context) : ViewGroup(context) {
         val inset = 5f * density
         val top = verticalPadding
         val bottom = height - verticalPadding
-        val rect = if (offset < 0f) {
-            RectF(width + offset + inset, top, width - inset, bottom)
+        val rect = scratchRect
+        if (offset < 0f) {
+            rect.set(width + offset + inset, top, width - inset, bottom)
         } else {
-            RectF(inset, top, offset - inset, bottom)
+            rect.set(inset, top, offset - inset, bottom)
         }
         if (rect.width() < 8f * density || rect.height() < 8f) return
         val progress = (gap / swipeLimit()).coerceIn(0f, 1f)
@@ -303,10 +413,9 @@ class KeyboardView(context: Context) : ViewGroup(context) {
     /** Resting page position: one dot per page, drawn in the gap above the bottom row. */
     private fun drawPageDots(canvas: Canvas) {
         if (!pagingEnabled || pageCount <= 1 || width == 0) return
-        val anchor = rowViews.lastOrNull()?.firstOrNull() ?: return
-        if (anchor.top <= 0) return
+        if (lastRowAnchorTop <= 0f) return
         val count = pageCount
-        val y = anchor.top - rowGap / 2f
+        val y = lastRowAnchorTop - rowGap / 2f
         val maxSpan = width - 36f * density
         val step = min(13f * density, maxSpan / count)
         val start = width / 2f - step * (count - 1) / 2f
@@ -483,8 +592,8 @@ class KeyboardView(context: Context) : ViewGroup(context) {
                 swipeTriggered = false
                 swipeDirection = 0
                 dismissFeedback()
-                val view = keyAt(event.x, event.y) ?: return true
-                beginPress(view)
+                val slot = slotAt(event.x, event.y) ?: return true
+                beginPress(slot)
                 return true
             }
 
@@ -509,21 +618,22 @@ class KeyboardView(context: Context) : ViewGroup(context) {
                         return true
                     }
                 }
-                val view = activeView ?: return true
+                val slot = activeSlot ?: return true
                 if (repeatActive) return true
-                if (event.x >= view.left && event.x < view.right &&
-                    event.y >= view.top && event.y < view.bottom
+                if (event.x >= slot.rect.left && event.x < slot.rect.right &&
+                    event.y >= slot.rect.top && event.y < slot.rect.bottom
                 ) return true
-                if (Math.abs(event.x - downX) < touchSlop && Math.abs(event.y - downY) < touchSlop) {
+                if (abs(event.x - downX) < touchSlop && abs(event.y - downY) < touchSlop) {
                     return true
                 }
                 handler.removeCallbacks(longPressRunnable)
-                view.pressedVisual = false
                 longPressFired = false
-                val next = keyAt(event.x, event.y)
-                activeView = next
+                val next = slotAt(event.x, event.y)
+                if (next !== activeSlot) {
+                    activeSlot = next
+                    invalidate()
+                }
                 if (next != null) {
-                    next.pressedVisual = true
                     scheduleLongPress(next)
                 }
                 return true
@@ -553,15 +663,15 @@ class KeyboardView(context: Context) : ViewGroup(context) {
                 }
                 if (swipeOffsetX != 0f) animateSlideBack()
                 if (indicatorAlpha > 0f) fadeIndicator(180L)
-                val upView = keyAt(event.x, event.y)
-                finishPress(upView)
+                val upSlot = slotAt(event.x, event.y)
+                finishPress(upSlot)
                 performClick()
                 return true
             }
 
             MotionEvent.ACTION_CANCEL -> {
                 if (voiceCaptured) {
-                    activeView?.let { listener?.onLongPressEnd(it.key) }
+                    activeSlot?.let { listener?.onLongPressEnd(it.key) }
                 }
                 cancelPress()
                 peeking = false
@@ -580,26 +690,26 @@ class KeyboardView(context: Context) : ViewGroup(context) {
         return true
     }
 
-    private fun beginPress(view: KeyView) {
+    private fun beginPress(slot: Slot) {
         cancelPress()
-        activeView = view
-        view.pressedVisual = true
-        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        scheduleLongPress(view)
+        activeSlot = slot
+        invalidate()
+        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        scheduleLongPress(slot)
     }
 
-    private fun scheduleLongPress(view: KeyView) {
-        val key = view.key
+    private fun scheduleLongPress(slot: Slot) {
+        val key = slot.key
         if (key.longPress == LongPressAction.NONE && !key.repeatOnLongPress) return
         handler.postDelayed(longPressRunnable, 360L)
     }
 
     private fun startLongPress() {
-        val view = activeView ?: return
-        val key = view.key
+        val slot = activeSlot ?: return
+        val key = slot.key
         if (key.longPress == LongPressAction.NONE && !key.repeatOnLongPress) return
         longPressFired = true
-        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         if (key.repeatOnLongPress) {
             repeatActive = true
             handler.post(repeatRunnable)
@@ -609,18 +719,17 @@ class KeyboardView(context: Context) : ViewGroup(context) {
         }
     }
 
-    private fun finishPress(upView: KeyView?) {
+    private fun finishPress(upSlot: Slot?) {
         handler.removeCallbacks(longPressRunnable)
         handler.removeCallbacks(repeatRunnable)
-        val pressed = activeView
-        pressed?.pressedVisual = false
+        val pressed = activeSlot
         when {
             voiceCaptured -> {
-                listener?.onLongPressEnd(pressed?.key ?: upView?.key ?: Key("empty"))
+                listener?.onLongPressEnd(pressed?.key ?: upSlot?.key ?: Key("empty"))
             }
             longPressFired -> Unit
             else -> {
-                val target = upView ?: pressed
+                val target = upSlot ?: pressed
                 if (target != null) listener?.onKey(target.key)
             }
         }
@@ -630,17 +739,18 @@ class KeyboardView(context: Context) : ViewGroup(context) {
     private fun cancelPress() {
         handler.removeCallbacks(longPressRunnable)
         handler.removeCallbacks(repeatRunnable)
-        activeView?.pressedVisual = false
         resetState()
     }
 
     private fun resetState() {
-        activeView = null
+        val hadActive = activeSlot != null
+        activeSlot = null
         longPressFired = false
         repeatActive = false
         voiceCaptured = false
         swipeTriggered = false
         swipeDirection = 0
+        if (hadActive) invalidate()
     }
 
     override fun onDetachedFromWindow() {
