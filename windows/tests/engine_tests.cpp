@@ -556,6 +556,8 @@ int wmain(int argc, wchar_t** argv) {
 
         // ---------------------------------------------------------- learning round trip
         {
+            const std::wstring learnedFile = appDataRoot + L"\\Conime\\zhuyin_learned.txt";
+            DeleteFileW(learnedFile.c_str());
             std::wstring chosen;
             {
                 Engine learn;
@@ -582,8 +584,63 @@ int wmain(int argc, wchar_t** argv) {
                 CHECK(state.items != nullptr && !state.items->empty());
                 CHECK((*state.items)[0] == chosen);
             }
-            const std::wstring learnedFile = appDataRoot + L"\\Conime\\zhuyin_learned.txt";
             CHECK(GetFileAttributesW(learnedFile.c_str()) != INVALID_FILE_ATTRIBUTES);
+        }
+
+        // ---------------------------------------------------------- frequent candidates first
+        {
+            const std::wstring learnedFile = appDataRoot + L"\\Conime\\zhuyin_learned.txt";
+            DeleteFileW(learnedFile.c_str());
+            auto selectByText = [](Engine& target, const std::wstring& text) -> bool {
+                const WindowState state = target.GetWindowState();
+                if (state.items == nullptr) return false;
+                int index = -1;
+                for (size_t i = 0; i < state.items->size(); ++i) {
+                    if ((*state.items)[i] == text) {
+                        index = static_cast<int>(i);
+                        break;
+                    }
+                }
+                if (index < 0 || index >= kPageSize) return false;
+                Press(target, VK_TAB);
+                for (int i = 0; i < index; ++i) Press(target, VK_RIGHT);
+                const EngineOutcome out = Press(target, VK_SPACE);
+                return out.commitText == text;
+            };
+
+            std::wstring candidateA;
+            std::wstring candidateB;
+            {
+                Engine learn;
+                CHECK(learn.Initialize(assetDir));
+                learn.SetScriptMode(ScriptMode::Traditional);
+                Press(learn, '2');
+                WindowState state = learn.GetWindowState();
+                CHECK(state.items != nullptr && state.items->size() > 2);
+                candidateA = (*state.items)[0];
+                candidateB = (*state.items)[1];
+
+                Press(learn, VK_TAB);
+                Press(learn, VK_RIGHT);
+                EngineOutcome out = Press(learn, VK_SPACE);
+                CHECK(out.commitText == candidateB);
+
+                Press(learn, '2');
+                CHECK(selectByText(learn, candidateA));
+                Press(learn, '2');
+                CHECK(selectByText(learn, candidateA));
+            }
+            {
+                Engine reloaded;
+                CHECK(reloaded.Initialize(assetDir));
+                reloaded.SetScriptMode(ScriptMode::Traditional);
+                Press(reloaded, '2');
+                const WindowState state = reloaded.GetWindowState();
+                CHECK(state.items != nullptr && state.items->size() > 2);
+                CHECK((*state.items)[0] == candidateA);
+                CHECK((*state.items)[1] == candidateB);
+            }
+            DeleteFileW(learnedFile.c_str());
         }
     }
 

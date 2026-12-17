@@ -1,6 +1,9 @@
 #include "settings.h"
 
+#include <shellapi.h>
+
 #include <string>
+#include <vector>
 
 namespace conime_win {
 namespace {
@@ -9,6 +12,23 @@ constexpr wchar_t kSettingsKey[] = L"Software\\Conime\\IME";
 constexpr wchar_t kScriptModeValue[] = L"ScriptMode";
 constexpr wchar_t kCandidateFontSizeValue[] = L"CandidateFontSize";
 constexpr wchar_t kSettingsChangedMessageName[] = L"ConimeSettingsChangedMessage";
+constexpr wchar_t kTrayMutexName[] = L"Local\\ConimeTraySingleton";
+
+std::wstring ModuleDirectory() {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&ModuleDirectory), &module)) {
+        return {};
+    }
+    wchar_t buffer[MAX_PATH * 2] = {};
+    const DWORD length = GetModuleFileNameW(module, buffer, static_cast<DWORD>(std::size(buffer)));
+    if (length == 0 || length >= std::size(buffer)) return {};
+    std::wstring path(buffer, length);
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return path;
+    return path.substr(0, slash);
+}
 
 bool ReadString(const wchar_t* name, std::wstring& out) {
     DWORD type = 0;
@@ -131,6 +151,54 @@ void NotifySettingsChanged() {
     if (message != 0) {
         PostMessageW(HWND_BROADCAST, message, 0, 0);
     }
+}
+
+bool OpenSettingsApp() {
+    HWND existing = FindWindowW(kSettingsWindowClass, nullptr);
+    if (existing != nullptr) {
+        if (IsIconic(existing)) {
+            ShowWindow(existing, SW_RESTORE);
+        } else {
+            ShowWindow(existing, SW_SHOW);
+        }
+        SetForegroundWindow(existing);
+        return true;
+    }
+
+    const std::wstring directory = ModuleDirectory();
+    if (directory.empty()) return false;
+    const std::wstring exe = directory + L"\\conime_settings.exe";
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    const HINSTANCE result =
+        ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, directory.c_str(), SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(result) > 32;
+}
+
+bool EnsureTrayRunning() {
+    HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, kTrayMutexName);
+    if (mutex != nullptr) {
+        CloseHandle(mutex);
+        return true;
+    }
+
+    const std::wstring directory = ModuleDirectory();
+    if (directory.empty()) return false;
+    const std::wstring exe = directory + L"\\conime_tray.exe";
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+
+    std::wstring command = L"\"" + exe + L"\"";
+    std::vector<wchar_t> mutableCommand(command.begin(), command.end());
+    mutableCommand.push_back(L'\0');
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(exe.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, directory.c_str(), &startup, &process)) {
+        return false;
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
 }
 
 }  // namespace conime_win

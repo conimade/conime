@@ -26,7 +26,7 @@
 - 按声母/介音/韵母组合音节；再按声调键会替换当前音节尾调；无匹配的声调组合会被忽略。
 - 输入新声母会自动上屏上一音节的首选字并开始新音节；无效的韵母续接也会自动上屏并重新开始。
 - 只输入了声母/韵母前缀（例如只按了 ㄅ）时，候选窗列出所有以该前缀开头的音节候选；原始注音串显示在候选窗标题。
-- 上屏后学到的首选字保存在 `%APPDATA%\Conime\zhuyin_learned.txt`（每个读音保留最近 6 个选择），下次重排到前面；与 Android 版格式一致。
+- 上屏后自动统计每个读音下各候选字的使用次数，保存在 `%APPDATA%\Conime\zhuyin_learned.txt`（每个读音最多保留 12 个候选）；常用字按使用次数从高到低自动排到前面，次数相同则最近选择的优先。旧版仅保存候选顺序的文件会自动兼容读取（视为次数相同）。
 
 ### 8×8 候选窗（每页 64 个）
 
@@ -39,6 +39,7 @@
 - `Backspace`：删除注音缓冲末尾一个符号；缓冲为空时透传给应用执行普通退格。
 - `Esc`：取消当前组合并清除组合文本；空闲时透传。
 - 空闲时 `Space`、`Enter`、`Backspace`、`Esc`、`Tab` 和普通字符均透传给应用。
+- 鼠标右键点击候选窗或符号面板：打开“Conime 设置”窗口；候选窗不会抢占宿主焦点。
 
 ### 符号面板与标点
 
@@ -70,13 +71,20 @@
 
 > **为什么有些字打不出来（例如“务”）？**
 >
-> 字典同时收录简繁字，但“繁体”模式只显示繁体候选：`ㄨˋ` 在繁体模式下是“物、務、誤……”，“务”只存在于简体候选集。Android 版如果已切到“简体”模式就能输入“务”；Windows 版此前没有设置界面，默认停留在繁体，所以找不到简体字。现在打开“Conime 设置”选择“简体”（或“繁简”：繁体候选上屏时转为简体），即可输入“务”等简体字。
+> 字典同时收录简繁字，但“繁体”模式只显示繁体候选：`ㄨˋ` 在繁体模式下是“物、務、誤……”，“务”只存在于简体候选集。Android 版如果已切到“简体”模式就能输入“务”；Windows 版此前没有设置界面，默认停留在繁体，所以找不到简体字。现在打开“Conime 设置”（开始菜单、托盘图标右键或候选窗右键）选择“简体”（或“繁简”：繁体候选上屏时转为简体），即可输入“务”等简体字。
 
 使用“Conime 设置”或 `windows\set-script-mode.ps1 -Mode tc|sc|tc_sc|sc_tc` 写入 `HKCU\Software\Conime\IME\ScriptMode`。设置界面保存后会广播刷新消息并立即生效；输入法也会在按键/获得焦点时重新读取设置。学习记录按显示候选保存，跨模式保留。
 
+### 托盘图标与鼠标右键
+
+- 安装后在当前用户通知区域显示 Conime 托盘图标（`conime_tray.exe`）；登录时通过 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ConimeTray` 值自动启动。
+- 鼠标右键（或左键）点击托盘图标直接打开“Conime 设置”；若设置窗口已经打开，则将其带到前台而不会重复启动。
+- 在候选窗或符号面板上鼠标右键同样直接打开“Conime 设置”。
+- 托盘程序只维护隐藏消息窗口和图标，不加载字典，不参与输入路径。
+
 ### 设置界面（`conime_settings.exe`）
 
-安装后可从开始菜单打开 **Conime 设置**，或直接运行 `C:\Program Files\Conime\conime_settings.exe`。原生 Win32 界面，无额外运行时：
+安装后可从开始菜单、托盘图标右键或候选窗右键打开 **Conime 设置**，或直接运行 `C:\Program Files\Conime\conime_settings.exe`。原生 Win32 界面，无额外运行时：
 
 - **中文简繁模式**：简体 / 繁体（默认）/ 繁简 / 简繁四选一，带候选字形预览。
 - **候选字大小**：14–30 逻辑像素（96 DPI 基准，默认 21），滑块实时预览，候选窗格子与字体同步缩放。
@@ -95,6 +103,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\build.ps1 -Test
 - 增量产物位于 `windows\build\bin\`：
   - `conime_tsf.dll`：x64 TSF 文本服务 DLL
   - `conime_settings.exe`：原生 Win32 设置界面
+  - `conime_tray.exe`：通知区域托盘图标程序
   - `conime_core.bin`：mmap 字典数据（从 `app/src/main/assets/conime_core.bin` 复制）
   - `symbols.txt`：477 个符号（从 Android `KeyLayouts.kt` 提取）
   - `engine_tests.exe`、`com_smoke.exe`：自动化测试
@@ -112,13 +121,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
 脚本会：
 
 1. 若没有 Release 产物则先执行构建（`-NoBuild` 可禁止自动构建）。
-2. 复制 `conime_tsf.dll`、`conime_settings.exe`、`conime_core.bin`、`symbols.txt` 到 `C:\Program Files\Conime`（可用 `-InstallDir` 修改）。若旧版 DLL/设置程序正被进程占用，脚本会先在 NTFS 上将其改名为 `*.old-*` 再写入新版（新启动的进程立即加载新版，旧文件在下次安装/卸载时清理）。
+2. 停止正在运行的旧托盘程序，复制 `conime_tsf.dll`、`conime_settings.exe`、`conime_tray.exe`、`conime_core.bin`、`symbols.txt` 到 `C:\Program Files\Conime`（可用 `-InstallDir` 修改）。若旧版 DLL/设置程序正被进程占用，脚本会先在 NTFS 上将其改名为 `*.old-*` 再写入新版（新启动的进程立即加载新版，旧文件在下次安装/卸载时清理）。
 3. 调用 64 位 `regsvr32 /s` 执行 DLL 自注册：
    - COM 类 `{529D6494-4925-46AA-A966-EA9BD225A763}`，Apartment 线程模型；
    - TSF 类别 `GUID_TFCAT_TIP_KEYBOARD`；
    - 语言配置：中文（繁体，台湾）`0x0404`（配置 GUID `{371E2706-9033-47EA-BF6D-7A520C2951F3}`）与中文（简体，中国）`0x0804`（配置 GUID `{64C62EC6-9A2B-4FC9-8EEE-D3CE78AEFFC8}`）；
    - 通过 `input.dll!InstallLayoutOrTip` 把两个配置加入当前用户的输入法列表并启用（`RegisterProfile` 使用 `bEnabledByDefault=FALSE`），同时保留已有的其他输入法。卸载时使用 `InstallLayoutOrTip(..., 0x1)` 从用户列表移除。
 4. 在当前用户开始菜单程序目录创建“Conime 设置.lnk”快捷方式。
+5. 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ConimeTray` 值，并启动 `conime_tray.exe`（非管理员运行时由普通权限父进程在提权安装结束后启动，避免托盘进程继承管理员权限）。
 
 启用步骤：
 
@@ -134,27 +144,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\uninstall.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\uninstall.ps1 -PurgeData
 ```
 
-卸载会反注册 COM/TSF 配置、删除开始菜单快捷方式与安装目录中由脚本复制的四个文件；默认保留用户学习数据与设置。
+卸载会停止托盘程序、删除 `ConimeTray` 启动项、反注册 COM/TSF 配置、删除开始菜单快捷方式与安装目录中由脚本复制的五个文件；默认保留用户学习数据与设置。
 
 ## 架构与文件
 
 ```
 windows/
-  CMakeLists.txt              复用 Android C++17 core.cpp，构建 conime_tsf.dll、conime_settings.exe 与测试
+  CMakeLists.txt              复用 Android C++17 core.cpp，构建 conime_tsf.dll、conime_settings.exe、conime_tray.exe 与测试
   assets/symbols.txt          全部符号（477 行，UTF-8）
   src/
     engine.h / engine.cpp     可移植注音输入状态机：缓冲、声调替换、自动上屏、
                               8×8 分页、Tab/方向键导航、符号面板、标点、学习、简繁模式
-    settings.h / settings.cpp 设置注册表读写（ScriptMode、CandidateFontSize）与变更广播
-    settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字大小滑块与预览）
-    candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、缓存字体/画刷/画笔）
+    settings.h / settings.cpp 设置注册表读写（ScriptMode、CandidateFontSize）、变更广播、打开设置与托盘助手
+    settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字大小滑块与预览，单实例）
+    tray_app.cpp              通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）
+    candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、右键打开设置）
     text_service.h/.cpp       TSF 文本服务：ITfTextInputProcessorEx、ITfKeyEventSink、
                               ITfThreadMgrEventSink、ITfCompositionSink、ITfEditSession
     register.cpp              DllRegisterServer / DllUnregisterServer（COM + TSF 配置）
     dllmain.cpp               DllMain、DllGetClassObject、DllCanUnloadNow、COM 类工厂
     tsf_guids.h               CLSID / Profile GUID / 语言 ID
   tests/
-    engine_tests.cpp          无窗口引擎行为测试（组字、翻页、导航、符号面板、标点、简繁、学习持久化）
+    engine_tests.cpp          无窗口引擎行为测试（组字、翻页、导航、符号面板、标点、简繁、学习持久化与词频排序）
     com_smoke.cpp             LoadLibrary + DllGetClassObject/QueryInterface/引用计数/卸载冒烟测试
   build.ps1                   查找 VS Build Tools、配置 Ninja 并构建/测试
   install.ps1 / uninstall.ps1 提权安装/卸载
@@ -164,11 +175,12 @@ windows/
 实现要点：
 
 - 字典通过 `CreateFileMapping` / `MapViewOfFile` 只读映射 `conime_core.bin`，不复制到堆；`Core::Candidates` 直接扫描 mmap 数据。
-- 静态链接 MSVC 运行时（`/MT`），DLL 仅依赖系统 `ole32/advapi32/user32/gdi32/kernel32`，不需要 VC Redistributable。
+- 静态链接 MSVC 运行时（`/MT`），DLL 仅依赖系统 `ole32/advapi32/user32/gdi32/shell32/kernel32`，不需要 VC Redistributable。
 - 组合文本使用原生 TSF composition（`ITfContextComposition::StartComposition` + `ITfInsertAtSelection` 的 `TF_IAS_QUERYONLY` 定位），按键后通过同步 `ITfEditSession` 替换组合文本或结束组合并上屏；宿主拒绝同步会话时退回异步会话。
 - 候选窗为 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` 弹出窗口，不抢焦点；使用缓存的内存 DC/位图、字体、画刷与画笔，仅在状态变化时重绘并定位到组合文本/光标矩形附近。
 - 通过 `GetDpiForWindow` 与 `WM_DPICHANGED` 适配高 DPI，窗口尺寸和字体随 DPI 缩放。
-- 候选窗鼠标穿透，不参与输入；当前定位为键盘操作优化。
+- 候选窗不抢占宿主焦点；鼠标右键可打开设置（`WM_NCHITTEST` 返回 `HTCLIENT`，左键不会穿透到下方窗口）。
+- 学习记录按读音统计候选使用次数，写入 `zhuyin_learned.txt`（`key<TAB>chars<TAB>counts`），加载时调用 `Core::SetLearned` 将常用字排到候选前面。
 
 ## 验证状态
 

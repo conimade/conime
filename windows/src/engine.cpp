@@ -79,21 +79,22 @@ std::wstring TrimTrailingTones(std::wstring text) {
     return text;
 }
 
-std::wstring LimitCodePoints(const std::wstring& text, size_t limit) {
-    size_t index = 0;
-    size_t count = 0;
-    while (index < text.size()) {
+constexpr size_t kMaxLearnedPerKey = 12;
+constexpr uint32_t kMaxLearnedCount = 1000000;
+
+std::vector<std::wstring> SplitCodePoints(const std::wstring& text) {
+    std::vector<std::wstring> out;
+    for (size_t index = 0; index < text.size();) {
         const wchar_t first = text[index];
         const size_t units = (first >= 0xD800 && first <= 0xDBFF &&
                               index + 1 < text.size() &&
                               text[index + 1] >= 0xDC00 && text[index + 1] <= 0xDFFF)
                                  ? 2
                                  : 1;
-        count++;
-        if (count > limit) return text.substr(0, index);
+        out.push_back(text.substr(index, units));
         index += units;
     }
-    return text;
+    return out;
 }
 
 bool IsDisplayTraditional(ScriptMode mode) {
@@ -165,6 +166,7 @@ void Engine::Shutdown() {
     candidates_.clear();
     symbols_.clear();
     learned_.clear();
+    learnSequence_ = 0;
     symbolsOpen_ = false;
 }
 
@@ -225,8 +227,23 @@ void Engine::LoadSymbols(const std::wstring& assetDir) {
     }
 }
 
+void Engine::SortLearned(LearnedEntry& entry) const {
+    std::stable_sort(entry.chars.begin(), entry.chars.end(),
+                     [](const LearnedChar& left, const LearnedChar& right) {
+                         if (left.count != right.count) return left.count > right.count;
+                         return left.lastUsed > right.lastUsed;
+                     });
+}
+
+std::wstring Engine::LearnedChars(const LearnedEntry& entry) const {
+    std::wstring out;
+    for (const LearnedChar& learned : entry.chars) out += learned.text;
+    return out;
+}
+
 void Engine::LoadLearned() {
     learned_.clear();
+    learnSequence_ = 0;
     if (learnedPath_.empty()) return;
     std::string bytes;
     if (!ReadFileBytes(learnedPath_, bytes)) return;
@@ -240,11 +257,58 @@ void Engine::LoadLearned() {
         if (!line.empty() && line.back() == L'\r') line.pop_back();
         const size_t tab = line.find(L'\t');
         if (tab != std::wstring::npos && tab > 0 && tab + 1 < line.size()) {
-            std::wstring key = line.substr(0, tab);
-            std::wstring chars = line.substr(tab + 1);
-            if (!key.empty() && !chars.empty()) {
-                learned_[key] = chars;
-                if (core_) core_->SetLearned(ToU16(key), ToU16(chars));
+            const std::wstring key = line.substr(0, tab);
+            std::wstring rest = line.substr(tab + 1);
+            std::wstring charsPart = rest;
+            std::wstring countsPart;
+            const size_t secondTab = rest.find(L'\t');
+            if (secondTab != std::wstring::npos) {
+                charsPart = rest.substr(0, secondTab);
+                countsPart = rest.substr(secondTab + 1);
+            }
+            const std::vector<std::wstring> chars = SplitCodePoints(charsPart);
+            std::vector<uint32_t> counts;
+            if (!countsPart.empty()) {
+                size_t pos = 0;
+                while (pos <= countsPart.size()) {
+                    size_t comma = countsPart.find(L',', pos);
+                    if (comma == std::wstring::npos) comma = countsPart.size();
+                    const std::wstring token = countsPart.substr(pos, comma - pos);
+                    uint64_t value = 0;
+                    bool valid = !token.empty();
+                    for (wchar_t ch : token) {
+                        if (ch < L'0' || ch > L'9') {
+                            valid = false;
+                            break;
+                        }
+                        value = std::min<uint64_t>(value * 10 + static_cast<uint64_t>(ch - L'0'),
+                                                   kMaxLearnedCount);
+                    }
+                    counts.push_back(valid && value > 0
+                                         ? static_cast<uint32_t>(std::min<uint64_t>(value, kMaxLearnedCount))
+                                         : 1);
+                    if (comma == countsPart.size()) break;
+                    pos = comma + 1;
+                }
+            }
+            LearnedEntry entry;
+            for (size_t index = 0; index < chars.size(); ++index) {
+                if (chars[index].empty()) continue;
+                LearnedChar learnedChar;
+                learnedChar.text = chars[index];
+                learnedChar.count = index < counts.size() ? counts[index] : 1;
+                learnedChar.lastUsed = static_cast<uint64_t>(chars.size() - index);
+                entry.chars.push_back(std::move(learnedChar));
+            }
+            if (!entry.chars.empty()) {
+                SortLearned(entry);
+                if (entry.chars.size() > kMaxLearnedPerKey) {
+                    entry.chars.resize(kMaxLearnedPerKey);
+                }
+                learnSequence_ = std::max<uint64_t>(learnSequence_, entry.chars.size());
+                const std::wstring ordered = LearnedChars(entry);
+                learned_[key] = std::move(entry);
+                if (core_) core_->SetLearned(ToU16(key), ToU16(ordered));
             }
         }
         if (end == text.size()) break;
@@ -273,11 +337,20 @@ void Engine::ReloadScriptMode() {
 void Engine::SaveLearned() {
     if (learnedPath_.empty()) return;
     std::wstring content;
-    for (const auto& entry : learned_) {
-        if (entry.first.empty() || entry.second.empty()) continue;
+    for (auto& entry : learned_) {
+        if (entry.first.empty() || entry.second.chars.empty()) continue;
+        SortLearned(entry.second);
+        if (entry.second.chars.size() > kMaxLearnedPerKey) {
+            entry.second.chars.resize(kMaxLearnedPerKey);
+        }
         content += entry.first;
         content.push_back(L'\t');
-        content += entry.second;
+        for (const LearnedChar& learned : entry.second.chars) content += learned.text;
+        content.push_back(L'\t');
+        for (size_t index = 0; index < entry.second.chars.size(); ++index) {
+            if (index > 0) content.push_back(L',');
+            content += std::to_wstring(entry.second.chars[index].count);
+        }
         content.push_back(L'\n');
     }
     const std::string utf8 = EncodeUtf8(content);
@@ -356,18 +429,6 @@ bool Engine::IsInitial(const std::wstring& symbol) {
     return false;
 }
 
-uint32_t Engine::FirstCodePoint(const std::wstring& text) {
-    if (text.empty()) return 0;
-    const uint32_t first = static_cast<uint16_t>(text[0]);
-    if (first >= 0xD800 && first <= 0xDBFF && text.size() >= 2) {
-        const uint32_t second = static_cast<uint16_t>(text[1]);
-        if (second >= 0xDC00 && second <= 0xDFFF) {
-            return 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
-        }
-    }
-    return first;
-}
-
 bool Engine::ApplyBuffer(const std::wstring& next, bool requirePrefix,
                          bool requireCandidates) {
     if (!core_ || next.empty()) return false;
@@ -438,24 +499,27 @@ void Engine::LearnDisplay(const std::wstring& display) {
     if (!learningEnabled_ || !core_ || buffer_.empty() || display.empty()) return;
     const std::wstring key = TrimTrailingTones(buffer_);
     if (key.empty()) return;
-    const uint32_t codePoint = FirstCodePoint(display);
-    if (codePoint == 0) return;
-    core_->Learn(ToU16(buffer_), codePoint);
-    std::wstring& chars = learned_[key];
-    // Move the chosen display character to the front and keep six choices.
-    std::wstring remaining;
-    for (size_t index = 0; index < chars.size();) {
-        const wchar_t first = chars[index];
-        const size_t units = (first >= 0xD800 && first <= 0xDBFF && index + 1 < chars.size() &&
-                              chars[index + 1] >= 0xDC00 && chars[index + 1] <= 0xDFFF)
-                                 ? 2
-                                 : 1;
-        if (chars.compare(index, units, display) != 0) {
-            remaining.append(chars, index, units);
+    LearnedEntry& entry = learned_[key];
+    bool found = false;
+    for (LearnedChar& learned : entry.chars) {
+        if (learned.text == display) {
+            learned.count = std::min<uint32_t>(learned.count + 1, kMaxLearnedCount);
+            learned.lastUsed = ++learnSequence_;
+            found = true;
+            break;
         }
-        index += units;
     }
-    learned_[key] = LimitCodePoints(display + remaining, 6);
+    if (!found) {
+        LearnedChar learned;
+        learned.text = display;
+        learned.count = 1;
+        learned.lastUsed = ++learnSequence_;
+        entry.chars.push_back(std::move(learned));
+    }
+    SortLearned(entry);
+    if (entry.chars.size() > kMaxLearnedPerKey) entry.chars.resize(kMaxLearnedPerKey);
+    const std::wstring ordered = LearnedChars(entry);
+    core_->SetLearned(ToU16(key), ToU16(ordered));
     SaveLearned();
 }
 

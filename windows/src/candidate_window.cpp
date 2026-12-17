@@ -351,6 +351,11 @@ LRESULT CandidateWindow::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
+        case WM_RBUTTONDOWN:
+            return 0;
+        case WM_RBUTTONUP:
+            OpenSettingsApp();
+            return 0;
         case WM_DPICHANGED: {
             const int dpi = LOWORD(wParam);
             UpdateMetrics(dpi);
@@ -359,7 +364,7 @@ LRESULT CandidateWindow::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_NCHITTEST:
-            return HTNOWHERE;
+            return HTCLIENT;
         default:
             break;
     }

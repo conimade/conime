@@ -191,6 +191,7 @@ HRESULT TextService::ActivateInternal(ITfThreadMgr* threadMgr, TfClientId client
         engine_.ReloadScriptMode();
         UpdateCandidateWindow();
     });
+    EnsureTrayRunning();
 
     active_ = true;
     RefreshContextFromFocus();

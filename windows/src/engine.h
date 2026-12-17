@@ -73,14 +73,24 @@ public:
 private:
     bool LoadCore(const std::wstring& assetDir);
     void LoadSymbols(const std::wstring& assetDir);
+    struct LearnedChar {
+        std::wstring text;
+        uint32_t count = 1;
+        uint64_t lastUsed = 0;
+    };
+    struct LearnedEntry {
+        std::vector<LearnedChar> chars;
+    };
+
     void LoadLearned();
     void LoadScriptMode();
     void SaveLearned();
+    void SortLearned(LearnedEntry& entry) const;
+    std::wstring LearnedChars(const LearnedEntry& entry) const;
 
     bool MapBopomofo(uint32_t vk, std::wstring& symbol) const;
     static bool IsTone(const std::wstring& symbol);
     static bool IsInitial(const std::wstring& symbol);
-    static uint32_t FirstCodePoint(const std::wstring& text);
 
     bool ApplyBuffer(const std::wstring& next, bool requirePrefix, bool requireCandidates);
     bool TrySetBuffer(const std::wstring& next);
@@ -125,7 +135,8 @@ private:
     int symbolSelected_ = 0;
     bool symbolNavActive_ = false;
 
-    std::unordered_map<std::wstring, std::wstring> learned_;
+    std::unordered_map<std::wstring, LearnedEntry> learned_;
+    uint64_t learnSequence_ = 0;
     bool learningEnabled_ = true;
 };
 

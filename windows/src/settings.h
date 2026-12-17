@@ -16,6 +16,8 @@ constexpr int kDefaultCandidateFontSize = 21;
 constexpr int kMinCandidateFontSize = 14;
 constexpr int kMaxCandidateFontSize = 30;
 
+constexpr wchar_t kSettingsWindowClass[] = L"ConimeSettingsWindowClass";
+
 struct AppSettings {
     std::wstring scriptMode = L"tc";
     int candidateFontSize = kDefaultCandidateFontSize;
@@ -32,5 +34,13 @@ bool SaveSettings(const AppSettings& settings);
 
 UINT SettingsChangedMessage();
 void NotifySettingsChanged();
+
+// Opens conime_settings.exe next to the calling module, or brings an existing
+// settings window to the foreground.
+bool OpenSettingsApp();
+
+// Starts conime_tray.exe next to the calling module if the tray helper is not
+// already running.
+bool EnsureTrayRunning();
 
 }  // namespace conime_win

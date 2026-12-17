@@ -41,7 +41,13 @@ if (Test-Path -LiteralPath $dllPath) {
     }
 }
 
-foreach ($file in @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe')) {
+Get-Process -Name 'conime_tray' -ErrorAction SilentlyContinue |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+if (Test-Path -LiteralPath $runKey) {
+    Remove-ItemProperty -Path $runKey -Name 'ConimeTray' -ErrorAction SilentlyContinue
+}
+foreach ($file in @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe', 'conime_tray.exe')) {
     $path = Join-Path $InstallDir $file
     if (Test-Path -LiteralPath $path) {
         try {

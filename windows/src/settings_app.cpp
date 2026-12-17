@@ -9,7 +9,7 @@ namespace {
 
 using namespace conime_win;
 
-constexpr wchar_t kWindowClass[] = L"ConimeSettingsWindowClass";
+constexpr const wchar_t* kWindowClass = kSettingsWindowClass;
 constexpr wchar_t kWindowTitle[] = L"Conime 注音输入法设置";
 
 constexpr int IDC_SCRIPT_SC = 1001;
@@ -222,6 +222,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
+    HANDLE settingsMutex = CreateMutexW(nullptr, TRUE, L"Local\\ConimeSettingsSingleton");
+    if (settingsMutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = FindWindowW(kSettingsWindowClass, nullptr);
+        if (existing != nullptr) {
+            if (IsIconic(existing)) {
+                ShowWindow(existing, SW_RESTORE);
+            } else {
+                ShowWindow(existing, SW_SHOW);
+            }
+            SetForegroundWindow(existing);
+        }
+        CloseHandle(settingsMutex);
+        return 0;
+    }
+    EnsureTrayRunning();
     SetProcessDPIAware();
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
@@ -285,5 +300,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
             DispatchMessageW(&msg);
         }
     }
+    if (settingsMutex != nullptr) CloseHandle(settingsMutex);
     return static_cast<int>(msg.wParam);
 }

@@ -1,6 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [switch]$NoBuild,
+    [switch]$SkipTrayStart,
     [string]$InstallDir = (Join-Path $env:ProgramFiles 'Conime')
 )
 
@@ -14,7 +15,7 @@ function Test-Administrator {
 
 if (-not (Test-Administrator)) {
     Write-Host 'Conime 需要管理员权限才能注册 TSF 输入法，正在请求提权...'
-    $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"'
+    $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -SkipTrayStart'
     if ($NoBuild) { $argLine += ' -NoBuild' }
     $defaultDir = Join-Path $env:ProgramFiles 'Conime'
     if ($InstallDir -ne $defaultDir) {
@@ -25,12 +26,25 @@ if (-not (Test-Administrator)) {
     } catch {
         throw '提权被取消或失败。请右键以管理员身份运行 PowerShell 后重试。'
     }
+    if ($elevated.ExitCode -eq 0) {
+        # Start the tray helper from the normal-integrity parent process after
+        # the elevated installer has exited, so the elevated -Wait does not
+        # keep waiting for the long-lived tray process.
+        $trayExe = Join-Path $InstallDir 'conime_tray.exe'
+        if (Test-Path -LiteralPath $trayExe) {
+            try {
+                Start-Process -FilePath $trayExe -WorkingDirectory $InstallDir | Out-Null
+            } catch {
+                Write-Warning ('未能启动托盘程序: ' + $_.Exception.Message)
+            }
+        }
+    }
     exit $elevated.ExitCode
 }
 
 $builder = Join-Path $PSScriptRoot 'build.ps1'
 $sourceDir = Join-Path $PSScriptRoot 'build\bin'
-$required = @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe')
+$required = @('conime_tsf.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe', 'conime_tray.exe')
 
 $missing = @($required | Where-Object { -not (Test-Path (Join-Path $sourceDir $_)) })
 if ($missing.Count -gt 0) {
@@ -45,6 +59,8 @@ if ($missing.Count -gt 0) {
 }
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+Get-Process -Name 'conime_tray' -ErrorAction SilentlyContinue |
+    Stop-Process -Force -ErrorAction SilentlyContinue
 Get-ChildItem -LiteralPath $InstallDir -Filter '*.old-*' -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 foreach ($file in $required) {
@@ -109,10 +125,23 @@ if ($startMenu -and (Test-Path -LiteralPath $settingsExe)) {
     }
 }
 
+$trayExe = Join-Path $InstallDir 'conime_tray.exe'
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+New-Item -Path $runKey -Force | Out-Null
+Set-ItemProperty -Path $runKey -Name 'ConimeTray' -Value ('"' + $trayExe + '"')
+if (-not $SkipTrayStart -and (Test-Path -LiteralPath $trayExe)) {
+    try {
+        Start-Process -FilePath $trayExe -WorkingDirectory $InstallDir | Out-Null
+    } catch {
+        Write-Warning ('未能启动托盘程序: ' + $_.Exception.Message)
+    }
+}
+
 Write-Host ''
 Write-Host 'Conime 注音输入法已安装并注册。'
 Write-Host ('  DLL: ' + $dllPath)
 Write-Host ('  设置: ' + $settingsExe + '（开始菜单“Conime 设置”）')
+Write-Host ('  托盘: ' + $trayExe + '（右键托盘图标可打开设置）')
 Write-Host '  已注册语言配置: 中文(繁体，台湾) 与 中文(简体，中国)'
 Write-Host ''
 Write-Host '启用方式:'
@@ -120,4 +149,4 @@ Write-Host '  1. 打开 设置 > 时间和语言 > 语言和区域，添加/选�
 Write-Host '  2. 在语言选项的“键盘”中添加 Conime 注音輸入法。'
 Write-Host '  3. 在任务栏语言栏或按 Win+Space 切换到 Conime。'
 Write-Host ''
-Write-Host '默认输出繁体中文；打开“Conime 设置”可切换简体/繁体/繁简/简繁并调整候选字大小，也可使用 windows\set-script-mode.ps1。'
+Write-Host '默认输出繁体中文；打开“Conime 设置”或右键托盘图标/候选窗可切换简体/繁体/繁简/简繁并调整候选字大小，也可使用 windows\set-script-mode.ps1。'

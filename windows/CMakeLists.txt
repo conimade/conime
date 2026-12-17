@@ -41,7 +41,7 @@ add_library(conime_config STATIC
 target_include_directories(conime_config PUBLIC src)
 target_compile_definitions(conime_config PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(conime_config PRIVATE /O2 /W4 /permissive- /utf-8)
-target_link_libraries(conime_config PUBLIC advapi32 user32)
+target_link_libraries(conime_config PUBLIC advapi32 user32 shell32)
 
 add_library(conime_engine STATIC
     src/engine.cpp
@@ -65,7 +65,7 @@ target_compile_definitions(conime_tsf PRIVATE
 target_compile_options(conime_tsf PRIVATE /O2 /W4 /permissive- /utf-8)
 target_link_libraries(conime_tsf PRIVATE
     conime_engine conime_core
-    ole32 advapi32 user32 gdi32
+    ole32 advapi32 user32 gdi32 shell32
 )
 # DllGetClassObject and DllCanUnloadNow are predeclared by combaseapi.h.
 if(MSVC)
@@ -92,6 +92,22 @@ target_compile_options(conime_settings PRIVATE /O2 /W4 /permissive- /utf-8)
 target_link_libraries(conime_settings PRIVATE conime_config comctl32 user32 gdi32 advapi32)
 set_target_properties(conime_settings PROPERTIES
     OUTPUT_NAME "conime_settings"
+    PREFIX ""
+    SUFFIX ".exe"
+)
+
+add_executable(conime_tray WIN32
+    src/tray_app.cpp
+)
+target_include_directories(conime_tray PRIVATE src)
+target_compile_definitions(conime_tray PRIVATE
+    UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00
+)
+target_compile_options(conime_tray PRIVATE /O2 /W4 /permissive- /utf-8)
+target_link_libraries(conime_tray PRIVATE conime_config shell32 user32 gdi32 advapi32)
+set_target_properties(conime_tray PROPERTIES
+    OUTPUT_NAME "conime_tray"
     PREFIX ""
     SUFFIX ".exe"
 )
