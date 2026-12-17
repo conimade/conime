@@ -1,0 +1,608 @@
+#include <windows.h>
+#include <msctf.h>
+#include <wrl/client.h>
+
+#include "text_service.h"
+#include "tsf_guids.h"
+
+#include <new>
+#include <string>
+#include <utility>
+
+namespace conime_win {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+bool FileExists(const std::wstring& path) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+std::wstring ModuleDirectory() {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&ModuleDirectory), &module)) {
+        return {};
+    }
+    wchar_t buffer[MAX_PATH * 2] = {};
+    const DWORD length = GetModuleFileNameW(module, buffer, static_cast<DWORD>(std::size(buffer)));
+    if (length == 0 || length >= std::size(buffer)) return {};
+    std::wstring path(buffer, length);
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return path;
+    return path.substr(0, slash);
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------ EditSession
+
+EditSession::EditSession(ComPtr<TextService> service,
+                         ComPtr<ITfContext> context,
+                         std::wstring commitText,
+                         std::wstring buffer,
+                         bool hasBuffer)
+    : service_(std::move(service)),
+      context_(std::move(context)),
+      commitText_(std::move(commitText)),
+      buffer_(std::move(buffer)),
+      hasBuffer_(hasBuffer) {}
+
+STDMETHODIMP EditSession::QueryInterface(REFIID riid, void** ppv) {
+    if (ppv == nullptr) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_ITfEditSession) {
+        *ppv = static_cast<ITfEditSession*>(this);
+        AddRef();
+        return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+}
+
+STDMETHODIMP_(ULONG) EditSession::AddRef() {
+    return ++refCount_;
+}
+
+STDMETHODIMP_(ULONG) EditSession::Release() {
+    const ULONG count = --refCount_;
+    if (count == 0) delete this;
+    return count;
+}
+
+STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
+    if (service_ != nullptr) {
+        service_->ApplyEditSession(ec, context_.Get(), commitText_, buffer_, hasBuffer_);
+        service_->UpdateCandidateWindow();
+    }
+    return S_OK;
+}
+
+// ------------------------------------------------------------------ TextService
+
+TextService::TextService() {
+    AddRefServerLock();
+}
+
+TextService::~TextService() {
+    Deactivate();
+    ReleaseServerLock();
+}
+
+STDMETHODIMP TextService::QueryInterface(REFIID riid, void** ppv) {
+    if (ppv == nullptr) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_ITfTextInputProcessorEx ||
+        riid == IID_ITfTextInputProcessor) {
+        *ppv = static_cast<ITfTextInputProcessorEx*>(this);
+    } else if (riid == IID_ITfKeyEventSink) {
+        *ppv = static_cast<ITfKeyEventSink*>(this);
+    } else if (riid == IID_ITfThreadMgrEventSink) {
+        *ppv = static_cast<ITfThreadMgrEventSink*>(this);
+    } else if (riid == IID_ITfCompositionSink) {
+        *ppv = static_cast<ITfCompositionSink*>(this);
+    } else {
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    AddRef();
+    return S_OK;
+}
+
+STDMETHODIMP_(ULONG) TextService::AddRef() {
+    return ++refCount_;
+}
+
+STDMETHODIMP_(ULONG) TextService::Release() {
+    const ULONG count = --refCount_;
+    if (count == 0) delete this;
+    return count;
+}
+
+KeyInput TextService::BuildKeyInput(WPARAM wParam) {
+    KeyInput input;
+    input.vk = static_cast<uint32_t>(wParam);
+    input.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    input.ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    input.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    return input;
+}
+
+std::wstring TextService::ResolveAssetDirectory() const {
+    const std::wstring directory = ModuleDirectory();
+    if (!directory.empty()) {
+        if (FileExists(directory + L"\\conime_core.bin")) return directory;
+        const std::wstring assets = directory + L"\\assets";
+        if (FileExists(assets + L"\\conime_core.bin")) return assets;
+    }
+    if (FileExists(L"conime_core.bin")) return L".";
+    return directory;
+}
+
+void TextService::RefreshContextFromFocus() {
+    if (threadMgr_ == nullptr) {
+        context_.Reset();
+        return;
+    }
+    ComPtr<ITfDocumentMgr> document;
+    if (FAILED(threadMgr_->GetFocus(document.GetAddressOf())) || document == nullptr) {
+        context_.Reset();
+        return;
+    }
+    ComPtr<ITfContext> context;
+    if (FAILED(document->GetTop(context.GetAddressOf())) || context == nullptr) {
+        context_.Reset();
+        return;
+    }
+    context_ = context;
+}
+
+void TextService::SetActiveContext(ITfContext* context) {
+    if (context == nullptr || context == context_.Get()) return;
+    composition_.Reset();
+    engine_.Reset();
+    context_ = context;
+    anchor_ = {};
+    hasAnchor_ = false;
+    for (bool& key : eatenKeys_) key = false;
+}
+
+HRESULT TextService::ActivateInternal(ITfThreadMgr* threadMgr, TfClientId clientId) {
+    if (active_) Deactivate();
+    if (threadMgr == nullptr) return E_INVALIDARG;
+
+    threadMgr_ = threadMgr;
+    clientId_ = clientId;
+
+    const std::wstring assets = ResolveAssetDirectory();
+    if (!engine_.Initialize(assets)) {
+        Deactivate();
+        return E_FAIL;
+    }
+    if (!window_.Create(g_hModule)) {
+        // The IME still works without its visual candidate window, but that
+        // would be a broken user experience; fail activation so TSF can log it.
+        Deactivate();
+        return E_FAIL;
+    }
+
+    active_ = true;
+    RefreshContextFromFocus();
+
+    ComPtr<ITfSource> source;
+    if (SUCCEEDED(threadMgr_.As(&source)) && source != nullptr) {
+        HRESULT hr = source->AdviseSink(IID_ITfKeyEventSink,
+                                        static_cast<ITfKeyEventSink*>(this),
+                                        &keySinkCookie_);
+        if (FAILED(hr)) {
+            Deactivate();
+            return hr;
+        }
+        hr = source->AdviseSink(IID_ITfThreadMgrEventSink,
+                                static_cast<ITfThreadMgrEventSink*>(this),
+                                &threadSinkCookie_);
+        if (FAILED(hr)) {
+            threadSinkCookie_ = TF_INVALID_COOKIE;
+        }
+    } else {
+        Deactivate();
+        return E_FAIL;
+    }
+    return S_OK;
+}
+
+STDMETHODIMP TextService::Activate(ITfThreadMgr* threadMgr, TfClientId clientId) {
+    return ActivateInternal(threadMgr, clientId);
+}
+
+STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* threadMgr, TfClientId clientId,
+                                     DWORD /*flags*/) {
+    return ActivateInternal(threadMgr, clientId);
+}
+
+STDMETHODIMP TextService::Deactivate() {
+    if (!active_ && threadMgr_ == nullptr) return S_OK;
+    active_ = false;
+
+    if (composition_ != nullptr && context_ != nullptr &&
+        clientId_ != TF_CLIENTID_NULL) {
+        RequestEdit(L"", L"", false);
+    }
+    composition_.Reset();
+    engine_.Reset();
+
+    if (threadMgr_ != nullptr) {
+        ComPtr<ITfSource> source;
+        if (SUCCEEDED(threadMgr_.As(&source)) && source != nullptr) {
+            if (keySinkCookie_ != TF_INVALID_COOKIE) {
+                source->UnadviseSink(keySinkCookie_);
+            }
+            if (threadSinkCookie_ != TF_INVALID_COOKIE) {
+                source->UnadviseSink(threadSinkCookie_);
+            }
+        }
+    }
+    keySinkCookie_ = TF_INVALID_COOKIE;
+    threadSinkCookie_ = TF_INVALID_COOKIE;
+    context_.Reset();
+    window_.Hide();
+    window_.Destroy();
+    engine_.Shutdown();
+    threadMgr_.Reset();
+    clientId_ = TF_CLIENTID_NULL;
+    anchor_ = {};
+    hasAnchor_ = false;
+    for (bool& key : eatenKeys_) key = false;
+    return S_OK;
+}
+
+// ------------------------------------------------------------------ key sink
+
+STDMETHODIMP TextService::OnSetFocus(BOOL foreground) {
+    if (!foreground) {
+        window_.Hide();
+    } else {
+        UpdateCandidateWindow();
+    }
+    return S_OK;
+}
+
+STDMETHODIMP TextService::OnTestKeyDown(ITfContext* /*context*/, WPARAM wParam,
+                                        LPARAM /*lParam*/, BOOL* eaten) {
+    if (eaten == nullptr) return E_POINTER;
+    *eaten = FALSE;
+    if (!active_ || !engine_.IsInitialized()) return S_OK;
+    const KeyInput input = BuildKeyInput(wParam);
+    *eaten = engine_.CanHandle(input) ? TRUE : FALSE;
+    return S_OK;
+}
+
+STDMETHODIMP TextService::OnTestKeyUp(ITfContext* /*context*/, WPARAM wParam,
+                                      LPARAM /*lParam*/, BOOL* eaten) {
+    if (eaten == nullptr) return E_POINTER;
+    *eaten = (wParam < 256 && eatenKeys_[wParam]) ? TRUE : FALSE;
+    return S_OK;
+}
+
+STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM /*lParam*/,
+                                    BOOL* eaten) {
+    if (eaten == nullptr) return E_POINTER;
+    *eaten = FALSE;
+    if (!active_ || !engine_.IsInitialized()) return S_OK;
+
+    const KeyInput input = BuildKeyInput(wParam);
+    if (!engine_.CanHandle(input)) return S_OK;
+
+    if (context != nullptr) SetActiveContext(context);
+
+    const EngineOutcome outcome = engine_.HandleKey(input);
+    if (!outcome.eaten) return S_OK;
+
+    if (input.vk < 256) eatenKeys_[input.vk] = true;
+    *eaten = TRUE;
+
+    if (!outcome.commitText.empty() || !outcome.newBuffer.empty() ||
+        composition_ != nullptr || engine_.IsSymbolsOpen()) {
+        RequestEdit(outcome.commitText, outcome.newBuffer, !outcome.newBuffer.empty());
+    }
+    UpdateCandidateWindow();
+    return S_OK;
+}
+
+STDMETHODIMP TextService::OnKeyUp(ITfContext* /*context*/, WPARAM wParam, LPARAM /*lParam*/,
+                                  BOOL* eaten) {
+    if (eaten == nullptr) return E_POINTER;
+    const bool matched = wParam < 256 && eatenKeys_[wParam];
+    if (matched) eatenKeys_[wParam] = false;
+    *eaten = matched ? TRUE : FALSE;
+    return S_OK;
+}
+
+STDMETHODIMP TextService::OnPreservedKey(ITfContext* /*context*/, REFGUID /*guid*/,
+                                         BOOL* eaten) {
+    if (eaten == nullptr) return E_POINTER;
+    *eaten = FALSE;
+    return S_OK;
+}
+
+// ------------------------------------------------------------------ thread event sink
+
+STDMETHODIMP TextService::OnInitDocumentMgr(ITfDocumentMgr* /*documentMgr*/) {
+    return S_OK;
+}
+
+STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* /*documentMgr*/) {
+    return S_OK;
+}
+
+STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* /*previous*/) {
+    ComPtr<ITfContext> context;
+    if (focus != nullptr) {
+        ComPtr<ITfDocumentMgr> document;
+        document = focus;
+        document->GetTop(context.GetAddressOf());
+    }
+    if (context.Get() != context_.Get()) {
+        composition_.Reset();
+        engine_.Reset();
+        context_ = context;
+        anchor_ = {};
+        hasAnchor_ = false;
+        for (bool& key : eatenKeys_) key = false;
+        UpdateCandidateWindow();
+    }
+    return S_OK;
+}
+
+STDMETHODIMP TextService::OnPushContext(ITfContext* context) {
+    if (context != nullptr) {
+        const bool changed = context != context_.Get();
+        SetActiveContext(context);
+        if (changed) UpdateCandidateWindow();
+    }
+    return S_OK;
+}
+
+STDMETHODIMP TextService::OnPopContext(ITfContext* context) {
+    if (context != nullptr && context == context_.Get()) {
+        composition_.Reset();
+        engine_.Reset();
+        context_.Reset();
+        RefreshContextFromFocus();
+        anchor_ = {};
+        hasAnchor_ = false;
+        for (bool& key : eatenKeys_) key = false;
+        UpdateCandidateWindow();
+    }
+    return S_OK;
+}
+
+STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie /*ec*/,
+                                                  ITfComposition* composition) {
+    if (composition != nullptr && composition == composition_.Get()) {
+        composition_.Reset();
+        engine_.Reset();
+        for (bool& key : eatenKeys_) key = false;
+        UpdateCandidateWindow();
+    }
+    return S_OK;
+}
+
+// ------------------------------------------------------------------ editing
+
+HRESULT TextService::RequestEdit(const std::wstring& commitText, const std::wstring& buffer,
+                                 bool hasBuffer) {
+    if (context_ == nullptr || clientId_ == TF_CLIENTID_NULL) return E_FAIL;
+
+    ComPtr<TextService> self(this);
+    ComPtr<ITfContext> context = context_;
+    auto* session = new (std::nothrow)
+        EditSession(self, context, commitText, buffer, hasBuffer);
+    if (session == nullptr) return E_OUTOFMEMORY;
+
+    HRESULT sessionResult = S_OK;
+    HRESULT hr = context->RequestEditSession(clientId_, session,
+                                             TF_ES_SYNC | TF_ES_READWRITE,
+                                             &sessionResult);
+    session->Release();
+    if (SUCCEEDED(hr) && FAILED(sessionResult)) hr = sessionResult;
+
+    if (FAILED(hr)) {
+        // Some hosts refuse synchronous edit sessions. Queue the same work
+        // asynchronously so normal text services still apply it.
+        auto* asyncSession = new (std::nothrow)
+            EditSession(self, context, commitText, buffer, hasBuffer);
+        if (asyncSession != nullptr) {
+            HRESULT asyncResult = S_OK;
+            const HRESULT asyncHr =
+                context->RequestEditSession(clientId_, asyncSession,
+                                            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+                                            &asyncResult);
+            asyncSession->Release();
+            if (SUCCEEDED(asyncHr)) hr = S_OK;
+        }
+    }
+    return hr;
+}
+
+void TextService::CaretAfterRange(ITfContext* context, TfEditCookie ec, ITfRange* range) {
+    if (context == nullptr || range == nullptr) return;
+    ComPtr<ITfRange> caret;
+    if (FAILED(range->Clone(caret.GetAddressOf())) || caret == nullptr) return;
+    caret->Collapse(ec, TF_ANCHOR_END);
+    TF_SELECTION selection{};
+    selection.range = caret.Get();
+    selection.style.ase = TF_AE_NONE;
+    selection.style.fInterimChar = FALSE;
+    context->SetSelection(ec, 1, &selection);
+}
+
+HRESULT TextService::StartComposition(ITfContext* context, TfEditCookie ec,
+                                      const std::wstring& text) {
+    if (context == nullptr) return E_INVALIDARG;
+    ComPtr<ITfInsertAtSelection> insert;
+    HRESULT hr = context->QueryInterface(IID_PPV_ARGS(&insert));
+    if (FAILED(hr) || insert == nullptr) return FAILED(hr) ? hr : E_FAIL;
+
+    ComPtr<ITfRange> range;
+    hr = insert->InsertTextAtSelection(ec, TF_IAS_QUERYONLY, nullptr, 0,
+                                       range.GetAddressOf());
+    if (FAILED(hr) || range == nullptr) return FAILED(hr) ? hr : E_FAIL;
+
+    ComPtr<ITfContextComposition> contextComposition;
+    hr = context->QueryInterface(IID_PPV_ARGS(&contextComposition));
+    if (FAILED(hr) || contextComposition == nullptr) return FAILED(hr) ? hr : E_FAIL;
+
+    ComPtr<ITfComposition> composition;
+    hr = contextComposition->StartComposition(
+        ec, range.Get(), static_cast<ITfCompositionSink*>(this),
+        composition.GetAddressOf());
+    if (FAILED(hr) || composition == nullptr) return FAILED(hr) ? hr : E_FAIL;
+    composition_ = composition;
+
+    if (!text.empty()) {
+        hr = range->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
+        if (FAILED(hr)) {
+            ComPtr<ITfComposition> failed = composition_;
+            composition_.Reset();
+            failed->EndComposition(ec);
+            return hr;
+        }
+    }
+    CaretAfterRange(context, ec, range.Get());
+    return S_OK;
+}
+
+HRESULT TextService::UpdateComposition(ITfContext* context, TfEditCookie ec,
+                                       const std::wstring& text) {
+    if (composition_ == nullptr) return E_FAIL;
+    ComPtr<ITfRange> range;
+    HRESULT hr = composition_->GetRange(range.GetAddressOf());
+    if (FAILED(hr) || range == nullptr) return FAILED(hr) ? hr : E_FAIL;
+    hr = range->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
+    if (SUCCEEDED(hr)) CaretAfterRange(context, ec, range.Get());
+    return hr;
+}
+
+HRESULT TextService::FinishComposition(ITfContext* context, TfEditCookie ec,
+                                       const std::wstring& commitText) {
+    if (composition_ == nullptr) return S_OK;
+    ComPtr<ITfComposition> composition = composition_;
+    // Detach first so our OnCompositionTerminated sink does not clear the new
+    // buffer that may be started immediately after this composition ends.
+    composition_.Reset();
+
+    ComPtr<ITfRange> range;
+    HRESULT textHr = composition->GetRange(range.GetAddressOf());
+    if (SUCCEEDED(textHr) && range != nullptr) {
+        textHr = range->SetText(ec, 0, commitText.empty() ? nullptr : commitText.c_str(),
+                                static_cast<LONG>(commitText.size()));
+        range->Collapse(ec, TF_ANCHOR_END);
+    }
+    const HRESULT endHr = composition->EndComposition(ec);
+
+    if (range != nullptr) {
+        TF_SELECTION selection{};
+        selection.range = range.Get();
+        selection.style.ase = TF_AE_NONE;
+        selection.style.fInterimChar = FALSE;
+        context->SetSelection(ec, 1, &selection);
+    }
+    return FAILED(textHr) ? textHr : endHr;
+}
+
+HRESULT TextService::InsertTextAtSelection(ITfContext* context, TfEditCookie ec,
+                                           const std::wstring& text) {
+    if (context == nullptr) return E_INVALIDARG;
+    ComPtr<ITfInsertAtSelection> insert;
+    HRESULT hr = context->QueryInterface(IID_PPV_ARGS(&insert));
+    if (FAILED(hr) || insert == nullptr) return FAILED(hr) ? hr : E_FAIL;
+
+    ComPtr<ITfRange> range;
+    hr = insert->InsertTextAtSelection(ec, 0, text.c_str(),
+                                       static_cast<LONG>(text.size()),
+                                       range.GetAddressOf());
+    if (SUCCEEDED(hr) && range != nullptr) {
+        range->Collapse(ec, TF_ANCHOR_END);
+        TF_SELECTION selection{};
+        selection.range = range.Get();
+        selection.style.ase = TF_AE_NONE;
+        selection.style.fInterimChar = FALSE;
+        context->SetSelection(ec, 1, &selection);
+    }
+    return hr;
+}
+
+void TextService::ApplyEditSession(TfEditCookie ec, ITfContext* context,
+                                   const std::wstring& commitText,
+                                   const std::wstring& buffer, bool hasBuffer) {
+    if (context == nullptr) return;
+
+    const bool hadComposition = composition_ != nullptr;
+    const bool hasCommit = !commitText.empty();
+
+    if (hadComposition && hasBuffer && !hasCommit) {
+        // Ordinary keystroke while composing: mutate the existing range.
+        UpdateComposition(context, ec, buffer);
+    } else {
+        if (hadComposition) {
+            FinishComposition(context, ec, commitText);
+        } else if (hasCommit) {
+            InsertTextAtSelection(context, ec, commitText);
+        }
+        if (hasBuffer) {
+            StartComposition(context, ec, buffer);
+        }
+    }
+    UpdateAnchor(context, ec);
+}
+
+void TextService::UpdateAnchor(ITfContext* context, TfEditCookie ec) {
+    hasAnchor_ = false;
+    if (context == nullptr) return;
+
+    ComPtr<ITfRange> range;
+    if (composition_ != nullptr) {
+        composition_->GetRange(range.GetAddressOf());
+    }
+    if (range == nullptr) {
+        TF_SELECTION selection{};
+        ULONG fetched = 0;
+        if (SUCCEEDED(context->GetSelection(ec, TF_DEFAULT_SELECTION, 1,
+                                            &selection, &fetched)) &&
+            fetched > 0 && selection.range != nullptr) {
+            range.Attach(selection.range);
+        } else if (selection.range != nullptr) {
+            selection.range->Release();
+        }
+    }
+    if (range == nullptr) return;
+
+    ComPtr<ITfContextView> view;
+    if (FAILED(context->GetActiveView(view.GetAddressOf())) || view == nullptr) return;
+    RECT rect{};
+    BOOL clipped = FALSE;
+    if (SUCCEEDED(view->GetTextExt(ec, range.Get(), &rect, &clipped))) {
+        if (rect.right > rect.left || rect.bottom > rect.top) {
+            anchor_ = rect;
+            hasAnchor_ = true;
+        }
+    }
+}
+
+void TextService::UpdateCandidateWindow() {
+    if (!active_ || window_.hwnd() == nullptr) {
+        window_.Hide();
+        return;
+    }
+    const WindowState state = engine_.GetWindowState();
+    if (!state.visible) {
+        window_.Hide();
+        return;
+    }
+    RECT anchor = anchor_;
+    window_.Update(state, hasAnchor_ ? &anchor : nullptr);
+}
+
+}  // namespace conime_win

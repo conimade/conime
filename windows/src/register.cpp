@@ -1,0 +1,234 @@
+#include <windows.h>
+#include <msctf.h>
+#include <wrl/client.h>
+
+#include "tsf_guids.h"
+
+#include <string>
+
+using Microsoft::WRL::ComPtr;
+
+namespace conime_win {
+namespace {
+
+struct ProfileDefinition {
+    LANGID langid;
+    const GUID* guid;
+    const wchar_t* description;
+};
+
+const ProfileDefinition kProfiles[] = {
+    {kLangTaiwan, &kProfileGuidTaiwan, L"Conime 注音輸入法"},
+    {kLangPrc, &kProfileGuidPrc, L"Conime 注音输入法"},
+};
+
+std::wstring GuidToString(REFGUID guid) {
+    wchar_t buffer[64] = {};
+    if (StringFromGUID2(guid, buffer, static_cast<int>(std::size(buffer))) == 0) {
+        return {};
+    }
+    return buffer;
+}
+
+std::wstring LangIdToKey(LANGID langid) {
+    wchar_t buffer[16] = {};
+    swprintf_s(buffer, L"0x%08X", static_cast<unsigned int>(langid));
+    return buffer;
+}
+
+std::wstring ModulePath() {
+    wchar_t buffer[MAX_PATH * 4] = {};
+    const DWORD length = GetModuleFileNameW(g_hModule, buffer,
+                                            static_cast<DWORD>(std::size(buffer)));
+    if (length == 0 || length >= std::size(buffer)) return {};
+    return std::wstring(buffer, length);
+}
+
+bool SetRegString(HKEY root, const std::wstring& subkey, const wchar_t* name,
+                  const std::wstring& value) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(root, subkey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    const LONG result = RegSetValueExW(
+        key, name, 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(value.c_str()),
+        static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS;
+}
+
+bool SetRegDword(HKEY root, const std::wstring& subkey, const wchar_t* name, DWORD value) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(root, subkey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    const LONG result = RegSetValueExW(key, name, 0, REG_DWORD,
+                                       reinterpret_cast<const BYTE*>(&value),
+                                       sizeof(value));
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS;
+}
+
+void DeleteKeyTree(HKEY root, const std::wstring& subkey) {
+    RegDeleteTreeW(root, subkey.c_str());
+}
+
+std::wstring ClsidKey() {
+    return L"SOFTWARE\\Classes\\CLSID\\" + GuidToString(kClsidConimeTextService);
+}
+
+std::wstring TipKey() {
+    return L"SOFTWARE\\Microsoft\\CTF\\TIP\\" +
+           GuidToString(kClsidConimeTextService);
+}
+
+HRESULT RegisterComKeys(const std::wstring& dllPath) {
+    if (dllPath.empty()) return E_FAIL;
+    const std::wstring clsidKey = ClsidKey();
+    const std::wstring inprocKey = clsidKey + L"\\InprocServer32";
+    if (!SetRegString(HKEY_LOCAL_MACHINE, clsidKey, nullptr,
+                      L"Conime Zhuyin Text Service") ||
+        !SetRegString(HKEY_LOCAL_MACHINE, inprocKey, nullptr, dllPath) ||
+        !SetRegString(HKEY_LOCAL_MACHINE, inprocKey, L"ThreadingModel", L"Apartment")) {
+        DeleteKeyTree(HKEY_LOCAL_MACHINE, clsidKey);
+        return E_FAIL;
+    }
+    return S_OK;
+}
+
+HRESULT RegisterTsfProfiles(const std::wstring& iconPath) {
+    ComPtr<ITfInputProcessorProfiles> profiles;
+    HRESULT hr = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
+                                  CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&profiles));
+    if (FAILED(hr) || profiles == nullptr) return FAILED(hr) ? hr : E_FAIL;
+
+    hr = profiles->Register(kClsidConimeTextService);
+    if (FAILED(hr)) return hr;
+
+    ComPtr<ITfCategoryMgr> categoryMgr;
+    hr = CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
+                          IID_PPV_ARGS(&categoryMgr));
+    if (SUCCEEDED(hr) && categoryMgr != nullptr) {
+        categoryMgr->RegisterCategory(kClsidConimeTextService,
+                                      GUID_TFCAT_TIP_KEYBOARD,
+                                      kClsidConimeTextService);
+    }
+
+    ComPtr<ITfInputProcessorProfileMgr> profileMgr;
+    hr = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
+                          IID_PPV_ARGS(&profileMgr));
+    const bool hasProfileMgr = SUCCEEDED(hr) && profileMgr != nullptr;
+
+    for (const ProfileDefinition& profile : kProfiles) {
+        bool registered = false;
+        if (hasProfileMgr) {
+            const HRESULT profileHr = profileMgr->RegisterProfile(
+                kClsidConimeTextService, profile.langid, *profile.guid,
+                profile.description, static_cast<ULONG>(wcslen(profile.description)),
+                iconPath.c_str(), static_cast<ULONG>(iconPath.size()), 0,
+                nullptr, 0, TRUE, 0);
+            registered = SUCCEEDED(profileHr);
+        }
+        if (!registered) {
+            const HRESULT legacyHr = profiles->AddLanguageProfile(
+                kClsidConimeTextService, profile.langid, *profile.guid,
+                profile.description, static_cast<ULONG>(wcslen(profile.description)),
+                iconPath.c_str(), static_cast<ULONG>(iconPath.size()), 0);
+            registered = SUCCEEDED(legacyHr);
+        }
+        if (!registered) return E_FAIL;
+        profiles->EnableLanguageProfile(kClsidConimeTextService, profile.langid,
+                                        *profile.guid, TRUE);
+    }
+
+    // Keep the profile registry values explicit as well; this mirrors what
+    // RegisterProfile writes and keeps older TSF builds happy.
+    const std::wstring tipKey = TipKey();
+    SetRegDword(HKEY_LOCAL_MACHINE, tipKey, L"Enable", 1);
+    for (const ProfileDefinition& profile : kProfiles) {
+        const std::wstring profileKey =
+            tipKey + L"\\LanguageProfile\\" + LangIdToKey(profile.langid) +
+            L"\\" + GuidToString(*profile.guid);
+        SetRegString(HKEY_LOCAL_MACHINE, profileKey, L"Description",
+                     profile.description);
+        SetRegDword(HKEY_LOCAL_MACHINE, profileKey, L"Enable", 1);
+    }
+    return S_OK;
+}
+
+HRESULT UnregisterTsfProfiles() {
+    ComPtr<ITfInputProcessorProfiles> profiles;
+    CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
+                     CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&profiles));
+
+    ComPtr<ITfInputProcessorProfileMgr> profileMgr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
+                                   CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&profileMgr))) &&
+        profileMgr != nullptr) {
+        for (const ProfileDefinition& profile : kProfiles) {
+            profileMgr->UnregisterProfile(kClsidConimeTextService, profile.langid,
+                                          *profile.guid, 0);
+        }
+    } else if (profiles != nullptr) {
+        for (const ProfileDefinition& profile : kProfiles) {
+            profiles->RemoveLanguageProfile(kClsidConimeTextService, profile.langid,
+                                            *profile.guid);
+        }
+    }
+
+    ComPtr<ITfCategoryMgr> categoryMgr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&categoryMgr))) &&
+        categoryMgr != nullptr) {
+        categoryMgr->UnregisterCategory(kClsidConimeTextService,
+                                        GUID_TFCAT_TIP_KEYBOARD,
+                                        kClsidConimeTextService);
+    }
+
+    if (profiles != nullptr) {
+        profiles->Unregister(kClsidConimeTextService);
+    }
+    return S_OK;
+}
+
+}  // namespace
+}  // namespace conime_win
+
+extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllRegisterServer(void) {
+    using namespace conime_win;
+    const std::wstring modulePath = ModulePath();
+    if (modulePath.empty()) return E_FAIL;
+
+    const HRESULT initHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool shouldUninitialize = SUCCEEDED(initHr);
+
+    HRESULT hr = RegisterComKeys(modulePath);
+    if (SUCCEEDED(hr)) {
+        hr = RegisterTsfProfiles(modulePath);
+        if (FAILED(hr)) {
+            UnregisterTsfProfiles();
+            DeleteKeyTree(HKEY_LOCAL_MACHINE, TipKey());
+            DeleteKeyTree(HKEY_LOCAL_MACHINE, ClsidKey());
+        }
+    }
+    if (shouldUninitialize) CoUninitialize();
+    return hr;
+}
+
+extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllUnregisterServer(void) {
+    using namespace conime_win;
+    const HRESULT initHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool shouldUninitialize = SUCCEEDED(initHr);
+
+    UnregisterTsfProfiles();
+    DeleteKeyTree(HKEY_LOCAL_MACHINE, TipKey());
+    DeleteKeyTree(HKEY_LOCAL_MACHINE, ClsidKey());
+
+    if (shouldUninitialize) CoUninitialize();
+    return S_OK;
+}

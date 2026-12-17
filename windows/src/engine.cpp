@@ -1,0 +1,826 @@
+#include <windows.h>
+
+#include "engine.h"
+#include "core.h"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace conime_win {
+namespace {
+
+std::u16string ToU16(const std::wstring& text) {
+    return std::u16string(text.begin(), text.end());
+}
+
+std::wstring ToWide(const std::u16string& text) {
+    return std::wstring(text.begin(), text.end());
+}
+
+void AppendCodePoint(std::wstring& out, uint32_t codePoint) {
+    if (codePoint <= 0xFFFF) {
+        out.push_back(static_cast<wchar_t>(codePoint));
+        return;
+    }
+    codePoint -= 0x10000;
+    out.push_back(static_cast<wchar_t>(0xD800 + (codePoint >> 10)));
+    out.push_back(static_cast<wchar_t>(0xDC00 + (codePoint & 0x3FF)));
+}
+
+bool DecodeUtf8(const std::string& bytes, std::wstring& out) {
+    if (bytes.empty()) {
+        out.clear();
+        return true;
+    }
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+                                         static_cast<int>(bytes.size()), nullptr, 0);
+    if (size <= 0) return false;
+    out.resize(static_cast<size_t>(size));
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+                               static_cast<int>(bytes.size()), out.data(), size) > 0;
+}
+
+std::string EncodeUtf8(const std::wstring& text) {
+    if (text.empty()) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                         nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return {};
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                        out.data(), size, nullptr, nullptr);
+    return out;
+}
+
+bool ReadFileBytes(const std::wstring& path, std::string& out) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+    file.seekg(0, std::ios::end);
+    const std::streamoff size = file.tellg();
+    if (size < 0) return false;
+    file.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(size));
+    if (size > 0) file.read(out.data(), size);
+    return file.good() || file.eof();
+}
+
+std::wstring TrimTrailingTones(std::wstring text) {
+    while (!text.empty()) {
+        const wchar_t last = text.back();
+        if (last == 0x02CA || last == 0x02C7 || last == 0x02CB || last == 0x02D9) {
+            text.pop_back();
+        } else {
+            break;
+        }
+    }
+    return text;
+}
+
+std::wstring LimitCodePoints(const std::wstring& text, size_t limit) {
+    size_t index = 0;
+    size_t count = 0;
+    while (index < text.size()) {
+        const wchar_t first = text[index];
+        const size_t units = (first >= 0xD800 && first <= 0xDBFF &&
+                              index + 1 < text.size() &&
+                              text[index + 1] >= 0xDC00 && text[index + 1] <= 0xDFFF)
+                                 ? 2
+                                 : 1;
+        count++;
+        if (count > limit) return text.substr(0, index);
+        index += units;
+    }
+    return text;
+}
+
+bool IsDisplayTraditional(ScriptMode mode) {
+    return mode == ScriptMode::Traditional || mode == ScriptMode::TraditionalToSimplified;
+}
+
+constexpr int kConversionS2T = 1;
+constexpr int kConversionT2S = 2;
+
+}  // namespace
+
+Engine::Engine() = default;
+
+Engine::~Engine() {
+    Shutdown();
+}
+
+bool Engine::Initialize(const std::wstring& assetDir) {
+    Shutdown();
+    assetDir_ = assetDir;
+    if (!assetDir_.empty() && assetDir_.back() != L'\\' && assetDir_.back() != L'/') {
+        assetDir_.push_back(L'\\');
+    }
+    if (!LoadCore(assetDir_)) {
+        Shutdown();
+        return false;
+    }
+    LoadSymbols(assetDir_);
+
+    wchar_t appData[MAX_PATH * 2] = {};
+    const DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, static_cast<DWORD>(std::size(appData)));
+    if (len > 0 && len < std::size(appData)) {
+        std::wstring dir(appData);
+        dir += L"\\Conime";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        learnedPath_ = dir + L"\\zhuyin_learned.txt";
+    }
+
+    LoadLearned();
+    LoadScriptMode();
+    initialized_ = true;
+    return true;
+}
+
+void Engine::Shutdown() {
+    core_.reset();
+    if (view_ != nullptr) {
+        UnmapViewOfFile(view_);
+        view_ = nullptr;
+    }
+    if (mappingHandle_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(mappingHandle_));
+        mappingHandle_ = nullptr;
+    }
+    if (fileHandle_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(fileHandle_));
+        fileHandle_ = nullptr;
+    }
+    viewSize_ = 0;
+    initialized_ = false;
+    buffer_.clear();
+    candidates_.clear();
+    symbols_.clear();
+    learned_.clear();
+    symbolsOpen_ = false;
+}
+
+bool Engine::LoadCore(const std::wstring& assetDir) {
+    const std::wstring path = assetDir + L"conime_core.bin";
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 64 * 1024 * 1024) {
+        CloseHandle(file);
+        return false;
+    }
+    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (mapping == nullptr) {
+        CloseHandle(file);
+        return false;
+    }
+    const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    if (view == nullptr) {
+        CloseHandle(mapping);
+        CloseHandle(file);
+        return false;
+    }
+    fileHandle_ = file;
+    mappingHandle_ = mapping;
+    view_ = static_cast<const uint8_t*>(view);
+    viewSize_ = static_cast<size_t>(size.QuadPart);
+    core_ = conime::Core::Create(view_, viewSize_);
+    if (!core_) {
+        UnmapViewOfFile(view_);
+        view_ = nullptr;
+        CloseHandle(mapping);
+        mappingHandle_ = nullptr;
+        CloseHandle(file);
+        fileHandle_ = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void Engine::LoadSymbols(const std::wstring& assetDir) {
+    symbols_.clear();
+    std::string bytes;
+    if (!ReadFileBytes(assetDir + L"symbols.txt", bytes)) return;
+    std::wstring text;
+    if (!DecodeUtf8(bytes, text)) return;
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t end = text.find(L'\n', start);
+        if (end == std::wstring::npos) end = text.size();
+        std::wstring line = text.substr(start, end - start);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (!line.empty()) symbols_.push_back(std::move(line));
+        if (end == text.size()) break;
+        start = end + 1;
+    }
+}
+
+void Engine::LoadLearned() {
+    learned_.clear();
+    if (learnedPath_.empty()) return;
+    std::string bytes;
+    if (!ReadFileBytes(learnedPath_, bytes)) return;
+    std::wstring text;
+    if (!DecodeUtf8(bytes, text)) return;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find(L'\n', start);
+        if (end == std::wstring::npos) end = text.size();
+        std::wstring line = text.substr(start, end - start);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        const size_t tab = line.find(L'\t');
+        if (tab != std::wstring::npos && tab > 0 && tab + 1 < line.size()) {
+            std::wstring key = line.substr(0, tab);
+            std::wstring chars = line.substr(tab + 1);
+            if (!key.empty() && !chars.empty()) {
+                learned_[key] = chars;
+                if (core_) core_->SetLearned(ToU16(key), ToU16(chars));
+            }
+        }
+        if (end == text.size()) break;
+        start = end + 1;
+    }
+}
+
+void Engine::LoadScriptMode() {
+    scriptMode_ = ScriptMode::Traditional;
+    wchar_t buffer[64] = {};
+    DWORD bytes = sizeof(buffer) - sizeof(wchar_t);
+    const LSTATUS status = RegGetValueW(
+        HKEY_CURRENT_USER, L"Software\\Conime\\IME", L"ScriptMode",
+        RRF_RT_REG_SZ, nullptr, buffer, &bytes);
+    if (status != ERROR_SUCCESS) return;
+    const std::wstring value(buffer);
+    if (_wcsicmp(value.c_str(), L"sc") == 0) {
+        scriptMode_ = ScriptMode::Simplified;
+    } else if (_wcsicmp(value.c_str(), L"tc") == 0) {
+        scriptMode_ = ScriptMode::Traditional;
+    } else if (_wcsicmp(value.c_str(), L"tc_sc") == 0) {
+        scriptMode_ = ScriptMode::TraditionalToSimplified;
+    } else if (_wcsicmp(value.c_str(), L"sc_tc") == 0) {
+        scriptMode_ = ScriptMode::SimplifiedToTraditional;
+    }
+}
+
+void Engine::SetScriptMode(ScriptMode mode) {
+    if (scriptMode_ == mode) return;
+    scriptMode_ = mode;
+    if (!buffer_.empty()) {
+        std::wstring current = buffer_;
+        if (!TrySetBuffer(current)) ClearComposition();
+    }
+}
+
+void Engine::SaveLearned() {
+    if (learnedPath_.empty()) return;
+    std::wstring content;
+    for (const auto& entry : learned_) {
+        if (entry.first.empty() || entry.second.empty()) continue;
+        content += entry.first;
+        content.push_back(L'\t');
+        content += entry.second;
+        content.push_back(L'\n');
+    }
+    const std::string utf8 = EncodeUtf8(content);
+    const std::wstring temp = learnedPath_ + L".tmp";
+    {
+        std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+        if (!file) return;
+        if (!utf8.empty()) file.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
+    }
+    MoveFileExW(temp.c_str(), learnedPath_.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+bool Engine::MapBopomofo(uint32_t vk, std::wstring& symbol) const {
+    const wchar_t* mapped = nullptr;
+    switch (vk) {
+        case '1': mapped = L"ㄅ"; break;
+        case 'Q': mapped = L"ㄆ"; break;
+        case 'A': mapped = L"ㄇ"; break;
+        case 'Z': mapped = L"ㄈ"; break;
+        case '2': mapped = L"ㄉ"; break;
+        case 'W': mapped = L"ㄊ"; break;
+        case 'S': mapped = L"ㄋ"; break;
+        case 'X': mapped = L"ㄌ"; break;
+        case 'E': mapped = L"ㄍ"; break;
+        case 'D': mapped = L"ㄎ"; break;
+        case 'C': mapped = L"ㄏ"; break;
+        case 'R': mapped = L"ㄐ"; break;
+        case 'F': mapped = L"ㄑ"; break;
+        case 'V': mapped = L"ㄒ"; break;
+        case '5': mapped = L"ㄓ"; break;
+        case 'T': mapped = L"ㄔ"; break;
+        case 'G': mapped = L"ㄕ"; break;
+        case 'B': mapped = L"ㄖ"; break;
+        case 'Y': mapped = L"ㄗ"; break;
+        case 'H': mapped = L"ㄘ"; break;
+        case 'N': mapped = L"ㄙ"; break;
+        case 'U': mapped = L"ㄧ"; break;
+        case 'J': mapped = L"ㄨ"; break;
+        case 'M': mapped = L"ㄩ"; break;
+        case '8': mapped = L"ㄚ"; break;
+        case 'I': mapped = L"ㄛ"; break;
+        case 'K': mapped = L"ㄜ"; break;
+        case VK_OEM_COMMA: mapped = L"ㄝ"; break;
+        case '9': mapped = L"ㄞ"; break;
+        case 'O': mapped = L"ㄟ"; break;
+        case 'L': mapped = L"ㄠ"; break;
+        case VK_OEM_PERIOD: mapped = L"ㄡ"; break;
+        case '0': mapped = L"ㄢ"; break;
+        case 'P': mapped = L"ㄣ"; break;
+        case VK_OEM_1: mapped = L"ㄤ"; break;
+        case VK_OEM_2: mapped = L"ㄥ"; break;
+        case VK_OEM_MINUS: mapped = L"ㄦ"; break;
+        case VK_OEM_5: mapped = L"ㄦ"; break;
+        case '6': mapped = L"ˊ"; break;
+        case '3': mapped = L"ˇ"; break;
+        case '4': mapped = L"ˋ"; break;
+        case '7': mapped = L"˙"; break;
+        default: return false;
+    }
+    symbol.assign(mapped);
+    return true;
+}
+
+bool Engine::IsTone(const std::wstring& symbol) {
+    return symbol == L"ˊ" || symbol == L"ˇ" || symbol == L"ˋ" || symbol == L"˙";
+}
+
+bool Engine::IsInitial(const std::wstring& symbol) {
+    static const wchar_t* const kInitials[] = {
+        L"ㄅ", L"ㄆ", L"ㄇ", L"ㄈ", L"ㄉ", L"ㄊ", L"ㄋ", L"ㄌ", L"ㄍ", L"ㄎ", L"ㄏ",
+        L"ㄐ", L"ㄑ", L"ㄒ", L"ㄓ", L"ㄔ", L"ㄕ", L"ㄖ", L"ㄗ", L"ㄘ", L"ㄙ"
+    };
+    for (const wchar_t* initial : kInitials) {
+        if (symbol == initial) return true;
+    }
+    return false;
+}
+
+uint32_t Engine::FirstCodePoint(const std::wstring& text) {
+    if (text.empty()) return 0;
+    const uint32_t first = static_cast<uint16_t>(text[0]);
+    if (first >= 0xD800 && first <= 0xDBFF && text.size() >= 2) {
+        const uint32_t second = static_cast<uint16_t>(text[1]);
+        if (second >= 0xDC00 && second <= 0xDFFF) {
+            return 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+        }
+    }
+    return first;
+}
+
+bool Engine::ApplyBuffer(const std::wstring& next, bool requirePrefix,
+                         bool requireCandidates) {
+    if (!core_ || next.empty()) return false;
+    const std::u16string key = ToU16(next);
+    if (requirePrefix && !core_->IsPrefix(key)) return false;
+    const std::vector<uint32_t> points =
+        core_->Candidates(key, IsDisplayTraditional(scriptMode_));
+    if (requireCandidates && points.empty()) return false;
+    std::vector<std::wstring> updated;
+    updated.reserve(points.size());
+    for (uint32_t point : points) {
+        std::wstring text;
+        AppendCodePoint(text, point);
+        updated.push_back(std::move(text));
+    }
+    buffer_ = next;
+    candidates_ = std::move(updated);
+    selected_ = 0;
+    page_ = 0;
+    navActive_ = false;
+    return true;
+}
+
+bool Engine::TrySetBuffer(const std::wstring& next) {
+    return ApplyBuffer(next, true, false);
+}
+
+bool Engine::TrySetToneBuffer(const std::wstring& next) {
+    return ApplyBuffer(next, false, true);
+}
+
+bool Engine::TrySetRawBuffer(const std::wstring& next) {
+    return ApplyBuffer(next, false, false);
+}
+
+void Engine::ClearComposition() {
+    buffer_.clear();
+    candidates_.clear();
+    selected_ = 0;
+    page_ = 0;
+    navActive_ = false;
+}
+
+void Engine::ResetNavigation() {
+    selected_ = 0;
+    page_ = 0;
+    navActive_ = false;
+}
+
+std::wstring Engine::CurrentDisplayCandidate() const {
+    if (candidates_.empty()) return {};
+    const size_t index = selected_ < candidates_.size() ? selected_ : 0;
+    return candidates_[index];
+}
+
+std::wstring Engine::ToOutputText(const std::wstring& display) const {
+    if (!core_ || display.empty()) return display;
+    int direction = 0;
+    if (scriptMode_ == ScriptMode::TraditionalToSimplified) direction = kConversionT2S;
+    else if (scriptMode_ == ScriptMode::SimplifiedToTraditional) direction = kConversionS2T;
+    if (direction == 0) return display;
+    std::u16string output;
+    core_->ToOutput(ToU16(display), direction, &output);
+    return ToWide(output);
+}
+
+void Engine::LearnDisplay(const std::wstring& display) {
+    if (!learningEnabled_ || !core_ || buffer_.empty() || display.empty()) return;
+    const std::wstring key = TrimTrailingTones(buffer_);
+    if (key.empty()) return;
+    const uint32_t codePoint = FirstCodePoint(display);
+    if (codePoint == 0) return;
+    core_->Learn(ToU16(buffer_), codePoint);
+    std::wstring& chars = learned_[key];
+    // Move the chosen display character to the front and keep six choices.
+    std::wstring remaining;
+    for (size_t index = 0; index < chars.size();) {
+        const wchar_t first = chars[index];
+        const size_t units = (first >= 0xD800 && first <= 0xDBFF && index + 1 < chars.size() &&
+                              chars[index + 1] >= 0xDC00 && chars[index + 1] <= 0xDFFF)
+                                 ? 2
+                                 : 1;
+        if (chars.compare(index, units, display) != 0) {
+            remaining.append(chars, index, units);
+        }
+        index += units;
+    }
+    learned_[key] = LimitCodePoints(display + remaining, 6);
+    SaveLearned();
+}
+
+void Engine::HandleSymbol(const std::wstring& symbol, EngineOutcome& out) {
+    out.eaten = true;
+    if (symbol.empty()) return;
+    const bool tone = IsTone(symbol);
+
+    auto finalizeCurrent = [this]() -> std::wstring {
+        const std::wstring display = CurrentDisplayCandidate();
+        if (display.empty()) {
+            ClearComposition();
+            return {};
+        }
+        const std::wstring output = ToOutputText(display);
+        LearnDisplay(display);
+        ClearComposition();
+        return output;
+    };
+
+    if (buffer_.empty()) {
+        if (tone) return;
+        // Like the on-screen zhuyin engine, a starting final is accepted even
+        // when no syllable currently begins with it (for example ㄝ).
+        TrySetRawBuffer(symbol);
+        return;
+    }
+
+    const bool lastTone = IsTone(std::wstring(1, buffer_.back()));
+    if (lastTone) {
+        if (tone) {
+            std::wstring next = buffer_;
+            next.pop_back();
+            next += symbol;
+            TrySetBuffer(next);
+            return;
+        }
+        out.commitText = finalizeCurrent();
+        if (!TrySetBuffer(symbol)) ClearComposition();
+        return;
+    }
+
+    if (tone) {
+        const std::wstring next = buffer_ + symbol;
+        // A tone is only appended when the completed syllable has candidates.
+        TrySetToneBuffer(next);
+        return;
+    }
+
+    if (IsInitial(symbol)) {
+        out.commitText = finalizeCurrent();
+        if (!TrySetRawBuffer(symbol)) ClearComposition();
+        return;
+    }
+
+    const std::wstring next = buffer_ + symbol;
+    if (TrySetBuffer(next)) return;
+    out.commitText = finalizeCurrent();
+    if (!TrySetBuffer(symbol)) ClearComposition();
+}
+
+void Engine::MoveCandidateSelection(int dx, int dy) {
+    if (candidates_.empty()) return;
+    const int total = static_cast<int>(candidates_.size());
+    const int pageStart = page_ * kPageSize;
+    const int pageEnd = std::min(pageStart + kPageSize, total);
+    if (pageEnd <= pageStart) return;
+    int current = static_cast<int>(selected_);
+    if (current < pageStart || current >= pageEnd) current = pageStart;
+    const int next = current + dx + dy * kGridCols;
+    selected_ = static_cast<size_t>(std::clamp(next, pageStart, pageEnd - 1));
+    navActive_ = true;
+}
+
+void Engine::MoveSymbolSelection(int dx, int dy) {
+    if (symbols_.empty()) return;
+    const int total = static_cast<int>(symbols_.size());
+    const int pageStart = symbolPage_ * kPageSize;
+    const int pageEnd = std::min(pageStart + kPageSize, total);
+    if (pageEnd <= pageStart) return;
+    int current = pageStart + symbolSelected_;
+    if (current < pageStart || current >= pageEnd) current = pageStart;
+    const int next = current + dx + dy * kGridCols;
+    const int clamped = std::clamp(next, pageStart, pageEnd - 1);
+    symbolSelected_ = clamped - pageStart;
+    symbolNavActive_ = true;
+}
+
+void Engine::PageCandidates(int delta) {
+    if (candidates_.empty()) return;
+    const int pageCount = (static_cast<int>(candidates_.size()) + kPageSize - 1) / kPageSize;
+    const int next = std::clamp(page_ + delta, 0, std::max(0, pageCount - 1));
+    if (next == page_) return;
+    page_ = next;
+    selected_ = static_cast<size_t>(page_ * kPageSize);
+}
+
+void Engine::PageSymbols(int delta) {
+    if (symbols_.empty()) return;
+    const int pageCount = (static_cast<int>(symbols_.size()) + kPageSize - 1) / kPageSize;
+    const int next = std::clamp(symbolPage_ + delta, 0, std::max(0, pageCount - 1));
+    if (next == symbolPage_) return;
+    symbolPage_ = next;
+    symbolSelected_ = 0;
+}
+
+void Engine::OpenSymbols() {
+    symbolsOpen_ = true;
+    symbolPage_ = 0;
+    symbolSelected_ = 0;
+    symbolNavActive_ = false;
+}
+
+void Engine::CloseSymbols() {
+    symbolsOpen_ = false;
+    symbolPage_ = 0;
+    symbolSelected_ = 0;
+    symbolNavActive_ = false;
+}
+
+void Engine::Reset() {
+    ClearComposition();
+    CloseSymbols();
+}
+
+bool Engine::CanHandle(const KeyInput& in) const {
+    if (in.ctrl || in.alt) return false;
+    if (in.shift && in.vk == VK_TAB) return true;
+    if (symbolsOpen_) return true;
+    if (in.shift && (in.vk == VK_OEM_COMMA || in.vk == VK_OEM_PERIOD || in.vk == VK_OEM_2)) {
+        return true;
+    }
+    if (in.vk == VK_BACK || in.vk == VK_ESCAPE || in.vk == VK_SPACE || in.vk == VK_RETURN) {
+        return !buffer_.empty();
+    }
+    if (in.vk == VK_TAB || in.vk == VK_LEFT || in.vk == VK_RIGHT ||
+        in.vk == VK_UP || in.vk == VK_DOWN) {
+        return !buffer_.empty();
+    }
+    if (in.vk == VK_PRIOR || in.vk == VK_NEXT) return !buffer_.empty();
+    if (in.vk == VK_OEM_MINUS) return !in.shift || !buffer_.empty();
+    if (in.vk == VK_OEM_PLUS) return !buffer_.empty();
+    std::wstring symbol;
+    return MapBopomofo(in.vk, symbol);
+}
+
+EngineOutcome Engine::HandleKey(const KeyInput& in) {
+    EngineOutcome out = HandleKeyInternal(in);
+    if (out.eaten) out.newBuffer = buffer_;
+    return out;
+}
+
+EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
+    EngineOutcome out;
+    if (in.ctrl || in.alt) return out;
+
+    if (symbolsOpen_) {
+        if (in.shift && in.vk == VK_TAB) {
+            CloseSymbols();
+            out.eaten = true;
+            return out;
+        }
+        switch (in.vk) {
+            case VK_ESCAPE:
+                CloseSymbols();
+                break;
+            case VK_BACK:
+                CloseSymbols();
+                break;
+            case VK_TAB: {
+                const int total = static_cast<int>(symbols_.size());
+                const int pageStart = symbolPage_ * kPageSize;
+                const int count = std::max(0, std::min(kPageSize, total - pageStart));
+                if (count > 0) {
+                    if (!symbolNavActive_) {
+                        symbolNavActive_ = true;
+                        symbolSelected_ = 0;
+                    } else {
+                        symbolSelected_ = std::min(symbolSelected_ + 1, count - 1);
+                    }
+                }
+                break;
+            }
+            case VK_LEFT: MoveSymbolSelection(-1, 0); break;
+            case VK_RIGHT: MoveSymbolSelection(1, 0); break;
+            case VK_UP: MoveSymbolSelection(0, -1); break;
+            case VK_DOWN: MoveSymbolSelection(0, 1); break;
+            case VK_OEM_MINUS:
+            case VK_PRIOR:
+                PageSymbols(-1);
+                break;
+            case VK_OEM_PLUS:
+            case VK_NEXT:
+                PageSymbols(1);
+                break;
+            case VK_SPACE:
+            case VK_RETURN: {
+                const int total = static_cast<int>(symbols_.size());
+                const int index = symbolPage_ * kPageSize + symbolSelected_;
+                if (index >= 0 && index < total) out.commitText = symbols_[index];
+                CloseSymbols();
+                break;
+            }
+            default:
+                // While the symbol palette is open, swallow other keys so no
+                // half-typed text leaks into the application.
+                break;
+        }
+        out.eaten = true;
+        return out;
+    }
+
+    auto finalizeCurrent = [this]() -> std::wstring {
+        const std::wstring display = CurrentDisplayCandidate();
+        if (display.empty()) {
+            ClearComposition();
+            return {};
+        }
+        const std::wstring output = ToOutputText(display);
+        LearnDisplay(display);
+        ClearComposition();
+        return output;
+    };
+
+    if (in.shift && in.vk == VK_TAB) {
+        if (!buffer_.empty()) out.commitText = finalizeCurrent();
+        OpenSymbols();
+        out.eaten = true;
+        return out;
+    }
+
+    if (in.shift && (in.vk == VK_OEM_COMMA || in.vk == VK_OEM_PERIOD || in.vk == VK_OEM_2)) {
+        if (!buffer_.empty()) out.commitText = finalizeCurrent();
+        out.commitText += in.vk == VK_OEM_COMMA ? L"," : (in.vk == VK_OEM_PERIOD ? L"." : L"?");
+        out.eaten = true;
+        return out;
+    }
+
+    if (in.vk == VK_BACK) {
+        if (buffer_.empty()) return out;
+        buffer_.pop_back();
+        if (buffer_.empty()) {
+            ClearComposition();
+        } else {
+            const std::wstring next = buffer_;
+            if (!TrySetBuffer(next)) {
+                buffer_ = next;
+                candidates_.clear();
+                ResetNavigation();
+            }
+        }
+        out.eaten = true;
+        return out;
+    }
+
+    if (in.vk == VK_ESCAPE) {
+        if (buffer_.empty()) return out;
+        ClearComposition();
+        out.eaten = true;
+        return out;
+    }
+
+    if (in.vk == VK_TAB) {
+        if (buffer_.empty()) return out;
+        if (!candidates_.empty()) {
+            const int total = static_cast<int>(candidates_.size());
+            const int pageStart = page_ * kPageSize;
+            const int pageEnd = std::min(pageStart + kPageSize, total);
+            if (!navActive_) {
+                navActive_ = true;
+                selected_ = static_cast<size_t>(pageStart);
+            } else if (static_cast<int>(selected_) + 1 < pageEnd) {
+                selected_++;
+            }
+        }
+        out.eaten = true;
+        return out;
+    }
+
+    if (in.vk == VK_LEFT || in.vk == VK_RIGHT || in.vk == VK_UP || in.vk == VK_DOWN) {
+        if (buffer_.empty()) return out;
+        if (!candidates_.empty()) {
+            if (in.vk == VK_LEFT) MoveCandidateSelection(-1, 0);
+            else if (in.vk == VK_RIGHT) MoveCandidateSelection(1, 0);
+            else if (in.vk == VK_UP) MoveCandidateSelection(0, -1);
+            else MoveCandidateSelection(0, 1);
+        }
+        out.eaten = true;
+        return out;
+    }
+
+    if (in.vk == VK_OEM_MINUS || in.vk == VK_OEM_PLUS) {
+        if (!buffer_.empty()) {
+            PageCandidates(in.vk == VK_OEM_MINUS ? -1 : 1);
+            out.eaten = true;
+            return out;
+        }
+        if (in.vk == VK_OEM_PLUS || in.shift) return out;
+        // An idle '-' starts the standalone syllable ㄦ. While composing it
+        // is the previous-page key; use '\' as an alias for ㄦ mid-input.
+        // Shift+'-' at idle passes through as an ordinary underscore.
+    }
+
+    if (in.vk == VK_PRIOR || in.vk == VK_NEXT) {
+        if (!buffer_.empty()) {
+            PageCandidates(in.vk == VK_PRIOR ? -1 : 1);
+            out.eaten = true;
+            return out;
+        }
+        return out;
+    }
+
+    if (in.vk == VK_SPACE || in.vk == VK_RETURN) {
+        if (buffer_.empty()) return out;
+        out.commitText = finalizeCurrent();
+        out.eaten = true;
+        return out;
+    }
+
+    std::wstring symbol;
+    if (MapBopomofo(in.vk, symbol)) {
+        HandleSymbol(symbol, out);
+        return out;
+    }
+    return out;
+}
+
+WindowState Engine::GetWindowState() const {
+    WindowState state;
+    if (symbolsOpen_ && !symbols_.empty()) {
+        const int total = static_cast<int>(symbols_.size());
+        const int pageCount = (total + kPageSize - 1) / kPageSize;
+        const int page = std::clamp(symbolPage_, 0, std::max(0, pageCount - 1));
+        const int pageStart = page * kPageSize;
+        state.visible = true;
+        state.symbols = true;
+        state.title = L"符號";
+        state.items = &symbols_;
+        state.page = page;
+        state.pageCount = pageCount;
+        state.pageStart = pageStart;
+        state.itemCount = std::max(0, std::min(kPageSize, total - pageStart));
+        state.selected = std::clamp(symbolSelected_, 0, std::max(0, state.itemCount - 1));
+        return state;
+    }
+    if (!buffer_.empty() && !candidates_.empty()) {
+        const int total = static_cast<int>(candidates_.size());
+        const int pageCount = (total + kPageSize - 1) / kPageSize;
+        const int page = std::clamp(page_, 0, std::max(0, pageCount - 1));
+        const int pageStart = page * kPageSize;
+        state.visible = true;
+        state.symbols = false;
+        state.title = buffer_;
+        state.items = &candidates_;
+        state.page = page;
+        state.pageCount = pageCount;
+        state.pageStart = pageStart;
+        state.itemCount = std::max(0, std::min(kPageSize, total - pageStart));
+        const int localSelected = static_cast<int>(selected_) - pageStart;
+        state.selected = std::clamp(localSelected, 0, std::max(0, state.itemCount - 1));
+        return state;
+    }
+    return state;
+}
+
+}  // namespace conime_win

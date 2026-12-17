@@ -14,6 +14,10 @@
 - 最低系统：Android 8.0（API 26），目标 API 36
 - 仅打包 `arm64-v8a`；除内嵌的 sherpa-onnx 本地语音识别外，不依赖第三方输入法或云服务
 
+## Windows 版（TSF）
+
+`windows/` 目录提供原生 C++ TSF 输入法 DLL，复用同一 C++17 字典核心与 `conime_core.bin`，候选窗为 8×8 网格（`Tab` / 方向键选择、`Space` 上屏、`-` / `=` 翻页、`Shift+Tab` 符号面板）。构建、安装与按键说明见 [windows/README.md](windows/README.md)。
+
 ## 功能
 
 ### 注音输入

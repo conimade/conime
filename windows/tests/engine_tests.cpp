@@ -1,0 +1,539 @@
+#include "engine.h"
+
+#include <windows.h>
+
+#include <cstdio>
+#include <initializer_list>
+#include <string>
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool condition, const char* expression, int line) {
+    if (!condition) {
+        ++g_failures;
+        std::printf("FAIL %s:%d  %s\n", __FILE__, line, expression);
+    }
+}
+
+#define CHECK(expr) Check((expr), #expr, __LINE__)
+
+conime_win::KeyInput Key(uint32_t vk, bool shift = false, bool ctrl = false,
+                         bool alt = false) {
+    conime_win::KeyInput input;
+    input.vk = vk;
+    input.shift = shift;
+    input.ctrl = ctrl;
+    input.alt = alt;
+    return input;
+}
+
+conime_win::EngineOutcome Press(conime_win::Engine& engine, uint32_t vk,
+                                bool shift = false) {
+    return engine.HandleKey(Key(vk, shift));
+}
+
+void Type(conime_win::Engine& engine, std::initializer_list<uint32_t> keys) {
+    for (uint32_t vk : keys) Press(engine, vk);
+}
+
+const wchar_t kㄅ[] = L"\u3105";
+const wchar_t kㄆ[] = L"\u3106";
+const wchar_t kㄇ[] = L"\u3107";
+const wchar_t kㄧ[] = L"\u3127";
+const wchar_t kㄨ[] = L"\u3128";
+const wchar_t kㄩ[] = L"\u3129";
+const wchar_t kㄚ[] = L"\u311A";
+const wchar_t kㄛ[] = L"\u311B";
+const wchar_t kㄜ[] = L"\u311C";
+const wchar_t kㄝ[] = L"\u311D";
+const wchar_t kㄞ[] = L"\u311E";
+const wchar_t kㄦ[] = L"\u3126";
+const wchar_t kTone2[] = L"\u02CA";
+const wchar_t kTone3[] = L"\u02C7";
+const wchar_t kTone4[] = L"\u02CB";
+
+}  // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    using namespace conime_win;
+
+    wchar_t tempPath[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tempPath);
+    std::wstring appDataRoot =
+        std::wstring(tempPath) + L"ConimeTests_" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(appDataRoot.c_str(), nullptr);
+    SetEnvironmentVariableW(L"APPDATA", appDataRoot.c_str());
+
+    std::wstring assetDir;
+    if (argc > 1) {
+        assetDir = argv[1];
+    } else {
+        const wchar_t* candidates[] = {L"windows\\assets", L"assets", L"."};
+        for (const wchar_t* candidate : candidates) {
+            std::wstring probe = std::wstring(candidate) + L"\\conime_core.bin";
+            if (GetFileAttributesW(probe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                assetDir = candidate;
+                break;
+            }
+        }
+    }
+    if (assetDir.empty()) {
+        std::printf("Unable to locate conime_core.bin\n");
+        return 2;
+    }
+
+    {
+        Engine engine;
+        CHECK(engine.Initialize(assetDir));
+        CHECK(engine.IsInitialized());
+        engine.SetScriptMode(ScriptMode::Traditional);
+
+        // Idle keys outside the zhuyin/command set pass through.
+        CHECK(!engine.CanHandle(Key(VK_F1)));
+        CHECK(!engine.CanHandle(Key(VK_TAB, false)));
+        CHECK(engine.CanHandle(Key(VK_TAB, true)));
+        CHECK(!engine.CanHandle(Key(VK_SPACE, false)));
+        CHECK(!engine.CanHandle(Key(VK_RETURN, false)));
+        CHECK(!engine.CanHandle(Key(VK_BACK, false)));
+        CHECK(!engine.CanHandle(Key(VK_ESCAPE, false)));
+        CHECK(!engine.CanHandle(Key('1', false, true, false)));
+        CHECK(!engine.CanHandle(Key('1', false, false, true)));
+        CHECK(!engine.CanHandle(Key('1', true, true, false)));
+        CHECK(engine.CanHandle(Key('Q')));
+        CHECK(engine.CanHandle(Key(VK_OEM_MINUS, false)));
+        CHECK(!engine.CanHandle(Key(VK_OEM_MINUS, true)));
+        CHECK(!engine.CanHandle(Key(VK_OEM_PLUS, false)));
+        CHECK(engine.CanHandle(Key(VK_OEM_5, false)));
+        // Shift punctuation is always a command.
+        CHECK(engine.CanHandle(Key(VK_OEM_COMMA, true)));
+        CHECK(engine.CanHandle(Key(VK_OEM_PERIOD, true)));
+        CHECK(engine.CanHandle(Key(VK_OEM_2, true)));
+
+        // ---------------------------------------------------------- basic compose
+        {
+            EngineOutcome out = Press(engine, '1');
+            CHECK(out.eaten);
+            CHECK(engine.Buffer() == std::wstring(kㄅ));
+            CHECK(out.newBuffer == engine.Buffer());
+            CHECK(engine.IsComposing());
+
+            WindowState state = engine.GetWindowState();
+            CHECK(state.visible);
+            CHECK(!state.symbols);
+            CHECK(state.items != nullptr);
+            CHECK(state.items->size() > 128);
+            CHECK(state.page == 0);
+            CHECK(state.pageStart == 0);
+            CHECK(state.pageCount == static_cast<int>((state.items->size() + 63) / 64));
+            CHECK(state.itemCount == 64);
+            CHECK(state.selected == 0);
+            CHECK(state.title == engine.Buffer());
+
+            const std::wstring first = (*state.items)[0];
+            out = Press(engine, VK_SPACE);
+            CHECK(out.eaten);
+            CHECK(out.commitText == first);
+            CHECK(out.newBuffer.empty());
+            CHECK(!engine.IsComposing());
+            CHECK(!engine.GetWindowState().visible);
+
+            // Space at idle is not ours.
+            out = Press(engine, VK_SPACE);
+            CHECK(!out.eaten);
+        }
+
+        // ---------------------------------------------------------- Tab and arrows
+        {
+            Press(engine, '1');
+            WindowState state = engine.GetWindowState();
+            CHECK(state.items->size() > 16);
+            const std::wstring index1 = (*state.items)[1];
+
+            Press(engine, VK_TAB);
+            state = engine.GetWindowState();
+            CHECK(state.selected == 0);
+            Press(engine, VK_TAB);
+            state = engine.GetWindowState();
+            CHECK(state.selected == 1);
+            Press(engine, VK_RIGHT);
+            CHECK(engine.GetWindowState().selected == 2);
+            Press(engine, VK_DOWN);
+            CHECK(engine.GetWindowState().selected == 10);
+            Press(engine, VK_LEFT);
+            CHECK(engine.GetWindowState().selected == 9);
+            Press(engine, VK_UP);
+            CHECK(engine.GetWindowState().selected == 1);
+
+            EngineOutcome out = Press(engine, VK_SPACE);
+            CHECK(out.eaten);
+            CHECK(out.commitText == index1);
+            CHECK(!engine.IsComposing());
+        }
+
+        // ---------------------------------------------------------- paging 64/page
+        {
+            Press(engine, '1');
+            WindowState state = engine.GetWindowState();
+            CHECK(state.pageCount > 1);
+            const std::wstring secondPageFirst = (*state.items)[64];
+
+            Press(engine, VK_OEM_PLUS);
+            state = engine.GetWindowState();
+            CHECK(state.page == 1);
+            CHECK(state.pageStart == 64);
+            CHECK(state.selected == 0);
+
+            EngineOutcome out = Press(engine, VK_OEM_MINUS);
+            CHECK(out.eaten);
+            state = engine.GetWindowState();
+            CHECK(state.page == 0);
+            CHECK(state.selected == 0);
+
+            Press(engine, VK_NEXT);
+            state = engine.GetWindowState();
+            CHECK(state.page == 1);
+            Press(engine, VK_PRIOR);
+            CHECK(engine.GetWindowState().page == 0);
+            Press(engine, VK_OEM_MINUS);  // first page: stays
+            CHECK(engine.GetWindowState().page == 0);
+
+            Press(engine, VK_OEM_PLUS);
+            state = engine.GetWindowState();
+            CHECK((*state.items)[state.pageStart + state.selected] == secondPageFirst);
+            out = Press(engine, VK_SPACE);
+            CHECK(out.commitText == secondPageFirst);
+        }
+
+        // ---------------------------------------------------------- tones and auto-commit
+        {
+            Type(engine, {'1', 'U', '3'});
+            CHECK(engine.Buffer() == std::wstring(kㄅ) + kㄧ + kTone3);
+            Press(engine, '4');
+            CHECK(engine.Buffer() == std::wstring(kㄅ) + kㄧ + kTone4);
+            WindowState state = engine.GetWindowState();
+            CHECK(state.visible && state.items != nullptr && !state.items->empty());
+            const std::wstring expected = (*state.items)[0];
+
+            EngineOutcome out = Press(engine, '1');
+            CHECK(out.eaten);
+            CHECK(out.commitText == expected);
+            CHECK(out.newBuffer == std::wstring(kㄅ));
+            CHECK(engine.Buffer() == std::wstring(kㄅ));
+
+            // A second initial starts a new syllable and commits the first.
+            out = Press(engine, 'Q');
+            CHECK(out.eaten);
+            CHECK(!out.commitText.empty());
+            CHECK(out.newBuffer == std::wstring(kㄆ));
+            CHECK(engine.Buffer() == std::wstring(kㄆ));
+            Press(engine, VK_ESCAPE);
+            CHECK(!engine.IsComposing());
+
+            // Tone alone at idle is swallowed and does not start a buffer.
+            out = Press(engine, '6');
+            CHECK(out.eaten);
+            CHECK(!engine.IsComposing());
+        }
+
+        // ---------------------------------------------------------- invalid continuation
+        {
+            Press(engine, '8');  // ㄚ
+            CHECK(engine.Buffer() == std::wstring(kㄚ));
+            WindowState state = engine.GetWindowState();
+            const std::wstring first = (*state.items)[0];
+            EngineOutcome out = Press(engine, 'I');  // ㄛ; ㄚㄛ is not a syllable
+            CHECK(out.eaten);
+            CHECK(out.commitText == first);
+            CHECK(out.newBuffer == std::wstring(kㄛ));
+        }
+        Press(engine, VK_ESCAPE);
+
+        // ---------------------------------------------------------- backspace and escape
+        {
+            Type(engine, {'1', 'U'});
+            CHECK(engine.Buffer() == std::wstring(kㄅ) + kㄧ);
+            EngineOutcome out = Press(engine, VK_BACK);
+            CHECK(out.eaten);
+            CHECK(engine.Buffer() == std::wstring(kㄅ));
+            CHECK(engine.GetWindowState().visible);
+            out = Press(engine, VK_BACK);
+            CHECK(out.eaten);
+            CHECK(!engine.IsComposing());
+            CHECK(!engine.GetWindowState().visible);
+            out = Press(engine, VK_BACK);
+            CHECK(!out.eaten);
+
+            Press(engine, '1');
+            out = Press(engine, VK_ESCAPE);
+            CHECK(out.eaten);
+            CHECK(out.commitText.empty());
+            CHECK(!engine.IsComposing());
+            out = Press(engine, VK_ESCAPE);
+            CHECK(!out.eaten);
+        }
+
+        // ---------------------------------------------------------- symbols palette
+        {
+            EngineOutcome out = Press(engine, VK_TAB, true);
+            CHECK(out.eaten);
+            CHECK(engine.IsSymbolsOpen());
+            WindowState state = engine.GetWindowState();
+            CHECK(state.visible);
+            CHECK(state.symbols);
+            CHECK(state.title == std::wstring(L"\u7B26\u865F"));
+            CHECK(state.page == 0);
+            CHECK(state.pageCount == 8);
+            CHECK(state.pageStart == 0);
+            CHECK(state.itemCount == 64);
+            CHECK(state.selected == 0);
+            CHECK(state.items != nullptr);
+            CHECK(state.items->size() == 477);
+            CHECK((*state.items)[0] == std::wstring(L"1"));
+
+            // Every non-modifier key is swallowed while the palette is open.
+            out = Press(engine, '1');
+            CHECK(out.eaten);
+            CHECK(out.commitText.empty());
+            CHECK(!engine.IsComposing());
+
+            Press(engine, VK_TAB);
+            CHECK(engine.GetWindowState().selected == 0);
+            Press(engine, VK_TAB);
+            CHECK(engine.GetWindowState().selected == 1);
+            Press(engine, VK_RIGHT);
+            CHECK(engine.GetWindowState().selected == 2);
+            Press(engine, VK_DOWN);
+            CHECK(engine.GetWindowState().selected == 10);
+            Press(engine, VK_UP);
+            CHECK(engine.GetWindowState().selected == 2);
+            Press(engine, VK_LEFT);
+            CHECK(engine.GetWindowState().selected == 1);
+
+            out = Press(engine, VK_OEM_PLUS);
+            CHECK(out.eaten);
+            state = engine.GetWindowState();
+            CHECK(state.page == 1);
+            CHECK(state.pageStart == 64);
+            CHECK(state.selected == 0);
+            const std::wstring symbol = (*state.items)[64];
+
+            out = Press(engine, VK_SPACE);
+            CHECK(out.eaten);
+            CHECK(out.commitText == symbol);
+            CHECK(out.newBuffer.empty());
+            CHECK(!engine.IsSymbolsOpen());
+            CHECK(!engine.GetWindowState().visible);
+
+            // Last page holds 477 - 7*64 = 29 items and clamps there.
+            Press(engine, VK_TAB, true);
+            for (int i = 0; i < 12; ++i) Press(engine, VK_OEM_PLUS);
+            state = engine.GetWindowState();
+            CHECK(state.page == 7);
+            CHECK(state.pageCount == 8);
+            CHECK(state.pageStart == 448);
+            CHECK(state.itemCount == 29);
+            const std::wstring last = (*state.items)[448 + 28];
+            Press(engine, VK_END);  // ignored
+            Press(engine, VK_DOWN);
+            Press(engine, VK_DOWN);
+            Press(engine, VK_DOWN);
+            Press(engine, VK_DOWN);
+            out = Press(engine, VK_RETURN);
+            CHECK(out.eaten);
+            CHECK(out.commitText == last);
+            CHECK(!engine.IsSymbolsOpen());
+
+            // Escape and Backspace close the palette without output.
+            Press(engine, VK_TAB, true);
+            Press(engine, VK_LEFT);
+            out = Press(engine, VK_ESCAPE);
+            CHECK(out.eaten);
+            CHECK(out.commitText.empty());
+            CHECK(!engine.IsSymbolsOpen());
+            Press(engine, VK_TAB, true);
+            out = Press(engine, VK_BACK);
+            CHECK(out.eaten);
+            CHECK(!engine.IsSymbolsOpen());
+
+            // Shift+Tab toggles the palette closed while it is open.
+            Press(engine, VK_TAB, true);
+            out = Press(engine, VK_TAB, true);
+            CHECK(out.eaten);
+            CHECK(!engine.IsSymbolsOpen());
+            CHECK(!engine.IsComposing());
+
+            // Opening the palette while composing commits the current syllable.
+            Press(engine, '1');
+            state = engine.GetWindowState();
+            const std::wstring pending = (*state.items)[0];
+            out = Press(engine, VK_TAB, true);
+            CHECK(out.eaten);
+            CHECK(out.commitText == pending);
+            CHECK(out.newBuffer.empty());
+            CHECK(!engine.IsComposing());
+            CHECK(engine.IsSymbolsOpen());
+            out = Press(engine, VK_TAB, true);
+            CHECK(out.eaten);
+            CHECK(!engine.IsSymbolsOpen());
+        }
+
+        // ---------------------------------------------------------- Shift punctuation
+        {
+            EngineOutcome out = Press(engine, VK_OEM_COMMA, true);
+            CHECK(out.eaten);
+            CHECK(out.commitText == std::wstring(L","));
+            out = Press(engine, VK_OEM_PERIOD, true);
+            CHECK(out.eaten);
+            CHECK(out.commitText == std::wstring(L"."));
+            out = Press(engine, VK_OEM_2, true);
+            CHECK(out.eaten);
+            CHECK(out.commitText == std::wstring(L"?"));
+
+            Press(engine, '1');
+            WindowState state = engine.GetWindowState();
+            const std::wstring expected = (*state.items)[0];
+            out = Press(engine, VK_OEM_COMMA, true);
+            CHECK(out.eaten);
+            CHECK(out.commitText == expected + std::wstring(L","));
+            CHECK(out.newBuffer.empty());
+            CHECK(!engine.IsComposing());
+        }
+
+        // ---------------------------------------------------------- minus/equals and ㄦ
+        {
+            EngineOutcome out = Press(engine, VK_OEM_MINUS);
+            CHECK(out.eaten);
+            CHECK(engine.Buffer() == std::wstring(kㄦ));
+            const WindowState state = engine.GetWindowState();
+            CHECK(state.visible && state.items != nullptr && !state.items->empty());
+            out = Press(engine, VK_SPACE);
+            CHECK(!out.commitText.empty());
+            CHECK(!engine.IsComposing());
+
+            out = Press(engine, VK_OEM_MINUS, true);  // underscore passes through
+            CHECK(!out.eaten);
+            CHECK(!engine.IsComposing());
+            out = Press(engine, VK_OEM_PLUS);  // '+' passes through at idle
+            CHECK(!out.eaten);
+            out = Press(engine, VK_OEM_PLUS, true);
+            CHECK(!out.eaten);
+
+            Press(engine, '1');
+            out = Press(engine, VK_OEM_MINUS);
+            CHECK(out.eaten);
+            CHECK(engine.Buffer() == std::wstring(kㄅ));
+
+            // Backslash is a second physical ㄦ key; it starts ㄦ when composing.
+            out = Press(engine, VK_OEM_5);
+            CHECK(out.eaten);
+            CHECK(out.newBuffer == std::wstring(kㄦ));
+            CHECK(engine.Buffer() == std::wstring(kㄦ));
+            Press(engine, VK_ESCAPE);
+        }
+
+        // ---------------------------------------------------------- plain punctuation stays zhuyin
+        {
+            EngineOutcome out = Press(engine, VK_OEM_COMMA);  // ㄝ
+            CHECK(out.eaten);
+            CHECK(engine.Buffer() == std::wstring(kㄝ));
+            Press(engine, VK_ESCAPE);
+            out = Press(engine, VK_OEM_PERIOD);  // ㄡ
+            CHECK(out.eaten);
+            CHECK(engine.Buffer() == std::wstring(L"\u3121"));
+            Press(engine, VK_ESCAPE);
+            out = Press(engine, VK_OEM_2);  // ㄥ
+            CHECK(out.eaten);
+            CHECK(engine.Buffer() == std::wstring(L"\u3125"));
+            Press(engine, VK_ESCAPE);
+        }
+
+        // ---------------------------------------------------------- script modes
+        {
+            Engine traditional;
+            CHECK(traditional.Initialize(assetDir));
+            traditional.SetScriptMode(ScriptMode::Traditional);
+            Type(traditional, {'V', 'M', VK_OEM_COMMA, '6'});  // ㄒㄩㄝˊ
+            WindowState state = traditional.GetWindowState();
+            CHECK(state.items != nullptr && !state.items->empty());
+            const std::wstring tradDisplay = (*state.items)[0];
+            const EngineOutcome out = Press(traditional, VK_SPACE);
+            CHECK(out.commitText == tradDisplay);
+
+            Engine simplified;
+            CHECK(simplified.Initialize(assetDir));
+            simplified.SetScriptMode(ScriptMode::Simplified);
+            Type(simplified, {'V', 'M', VK_OEM_COMMA, '6'});
+            state = simplified.GetWindowState();
+            CHECK(state.items != nullptr && !state.items->empty());
+            const std::wstring simpDisplay = (*state.items)[0];
+            CHECK(simpDisplay != tradDisplay);
+            const EngineOutcome simpOut = Press(simplified, VK_SPACE);
+            CHECK(simpOut.commitText == simpDisplay);
+
+            // Traditional display, Simplified output.
+            Engine t2s;
+            CHECK(t2s.Initialize(assetDir));
+            t2s.SetScriptMode(ScriptMode::TraditionalToSimplified);
+            Type(t2s, {'V', 'M', VK_OEM_COMMA, '6'});
+            state = t2s.GetWindowState();
+            CHECK(state.items != nullptr && (*state.items)[0] == tradDisplay);
+            const EngineOutcome t2sOut = Press(t2s, VK_SPACE);
+            CHECK(t2sOut.commitText == simpDisplay);
+
+            // Simplified display, Traditional output.
+            Engine s2t;
+            CHECK(s2t.Initialize(assetDir));
+            s2t.SetScriptMode(ScriptMode::SimplifiedToTraditional);
+            Type(s2t, {'V', 'M', VK_OEM_COMMA, '6'});
+            state = s2t.GetWindowState();
+            CHECK(state.items != nullptr && (*state.items)[0] == simpDisplay);
+            const EngineOutcome s2tOut = Press(s2t, VK_SPACE);
+            CHECK(s2tOut.commitText == tradDisplay);
+        }
+
+        // ---------------------------------------------------------- learning round trip
+        {
+            std::wstring chosen;
+            {
+                Engine learn;
+                CHECK(learn.Initialize(assetDir));
+                learn.SetScriptMode(ScriptMode::Traditional);
+                Press(learn, '1');
+                WindowState state = learn.GetWindowState();
+                CHECK(state.items != nullptr && state.items->size() > 4);
+                chosen = (*state.items)[3];
+                Press(learn, VK_TAB);
+                Press(learn, VK_TAB);
+                Press(learn, VK_TAB);
+                Press(learn, VK_TAB);
+                CHECK(learn.GetWindowState().selected == 3);
+                const EngineOutcome out = Press(learn, VK_SPACE);
+                CHECK(out.commitText == chosen);
+            }
+            {
+                Engine reloaded;
+                CHECK(reloaded.Initialize(assetDir));
+                reloaded.SetScriptMode(ScriptMode::Traditional);
+                Press(reloaded, '1');
+                const WindowState state = reloaded.GetWindowState();
+                CHECK(state.items != nullptr && !state.items->empty());
+                CHECK((*state.items)[0] == chosen);
+            }
+            const std::wstring learnedFile = appDataRoot + L"\\Conime\\zhuyin_learned.txt";
+            CHECK(GetFileAttributesW(learnedFile.c_str()) != INVALID_FILE_ATTRIBUTES);
+        }
+    }
+
+    DeleteFileW((appDataRoot + L"\\Conime\\zhuyin_learned.txt").c_str());
+    RemoveDirectoryW((appDataRoot + L"\\Conime").c_str());
+    RemoveDirectoryW(appDataRoot.c_str());
+
+    if (g_failures == 0) {
+        std::printf("engine_tests: all checks passed\n");
+        return 0;
+    }
+    std::printf("engine_tests: %d failure(s)\n", g_failures);
+    return 1;
+}

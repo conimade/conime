@@ -1,0 +1,342 @@
+#include <windows.h>
+
+#include "candidate_window.h"
+#include "engine.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace conime_win {
+namespace {
+
+constexpr wchar_t kWindowClass[] = L"ConimeCandidateWindowClass";
+constexpr COLORREF kBackgroundColor = RGB(238, 242, 247);
+constexpr COLORREF kCellColor = RGB(255, 255, 255);
+constexpr COLORREF kSelectedColor = RGB(47, 107, 255);
+constexpr COLORREF kBorderColor = RGB(220, 226, 234);
+constexpr COLORREF kTextColor = RGB(31, 35, 40);
+constexpr COLORREF kHeaderTextColor = RGB(94, 104, 119);
+constexpr COLORREF kSelectedTextColor = RGB(255, 255, 255);
+
+int Scale(int value, int dpi) {
+    return MulDiv(value, dpi, 96);
+}
+
+}  // namespace
+
+CandidateWindow::CandidateWindow() = default;
+
+CandidateWindow::~CandidateWindow() {
+    Destroy();
+}
+
+bool CandidateWindow::Create(HINSTANCE instance) {
+    if (hwnd_ != nullptr) return true;
+    instance_ = instance;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = StaticWndProc;
+    wc.hInstance = instance_;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kWindowClass;
+    if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+
+    backgroundBrush_ = CreateSolidBrush(kBackgroundColor);
+    cellBrush_ = CreateSolidBrush(kCellColor);
+    selectedBrush_ = CreateSolidBrush(kSelectedColor);
+    borderBrush_ = CreateSolidBrush(kBorderColor);
+    borderPen_ = CreatePen(PS_SOLID, 1, kBorderColor);
+
+    hwnd_ = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+        kWindowClass, L"", WS_POPUP, 0, 0, 0, 0,
+        nullptr, nullptr, instance_, this);
+    if (hwnd_ == nullptr) {
+        Destroy();
+        return false;
+    }
+    UpdateMetrics(96);
+    return true;
+}
+
+void CandidateWindow::Destroy() {
+    if (hwnd_ != nullptr) {
+        DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+    }
+    if (memDc_ != nullptr) {
+        if (oldBitmap_ != nullptr) SelectObject(memDc_, oldBitmap_);
+        DeleteDC(memDc_);
+        memDc_ = nullptr;
+    }
+    if (memBitmap_ != nullptr) {
+        DeleteObject(memBitmap_);
+        memBitmap_ = nullptr;
+        oldBitmap_ = nullptr;
+    }
+    if (candidateFont_ != nullptr) {
+        DeleteObject(candidateFont_);
+        candidateFont_ = nullptr;
+    }
+    if (headerFont_ != nullptr) {
+        DeleteObject(headerFont_);
+        headerFont_ = nullptr;
+    }
+    if (backgroundBrush_ != nullptr) {
+        DeleteObject(backgroundBrush_);
+        backgroundBrush_ = nullptr;
+    }
+    if (cellBrush_ != nullptr) {
+        DeleteObject(cellBrush_);
+        cellBrush_ = nullptr;
+    }
+    if (selectedBrush_ != nullptr) {
+        DeleteObject(selectedBrush_);
+        selectedBrush_ = nullptr;
+    }
+    if (borderBrush_ != nullptr) {
+        DeleteObject(borderBrush_);
+        borderBrush_ = nullptr;
+    }
+    if (borderPen_ != nullptr) {
+        DeleteObject(borderPen_);
+        borderPen_ = nullptr;
+    }
+    memWidth_ = 0;
+    memHeight_ = 0;
+}
+
+void CandidateWindow::UpdateMetrics(int dpi) {
+    dpi_ = dpi > 0 ? dpi : 96;
+    pad_ = Scale(8, dpi_);
+    gap_ = Scale(4, dpi_);
+    cellWidth_ = Scale(46, dpi_);
+    cellHeight_ = Scale(44, dpi_);
+    headerHeight_ = Scale(24, dpi_);
+    radius_ = Scale(12, dpi_);
+    width_ = pad_ * 2 + kGridCols * cellWidth_ + (kGridCols - 1) * gap_;
+    height_ = pad_ * 2 + headerHeight_ + gap_ + kGridRows * cellHeight_ +
+              (kGridRows - 1) * gap_;
+
+    if (candidateFont_ != nullptr) {
+        DeleteObject(candidateFont_);
+        candidateFont_ = nullptr;
+    }
+    if (headerFont_ != nullptr) {
+        DeleteObject(headerFont_);
+        headerFont_ = nullptr;
+    }
+    candidateFont_ = CreateFontW(
+        -Scale(21, dpi_), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft JhengHei UI");
+    headerFont_ = CreateFontW(
+        -Scale(12, dpi_), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft JhengHei UI");
+
+    if (hwnd_ != nullptr) {
+        HRGN region = CreateRoundRectRgn(0, 0, width_ + 1, height_ + 1,
+                                         radius_ * 2, radius_ * 2);
+        if (region != nullptr) SetWindowRgn(hwnd_, region, TRUE);
+    }
+    if (memBitmap_ != nullptr) {
+        if (memDc_ != nullptr && oldBitmap_ != nullptr) {
+            SelectObject(memDc_, oldBitmap_);
+            oldBitmap_ = nullptr;
+        }
+        DeleteObject(memBitmap_);
+        memBitmap_ = nullptr;
+        memWidth_ = 0;
+        memHeight_ = 0;
+    }
+}
+
+void CandidateWindow::Update(const WindowState& state, const RECT* anchor) {
+    if (!state.visible || state.items == nullptr || state.items->empty()) {
+        Hide();
+        return;
+    }
+    if (hwnd_ == nullptr) return;
+
+    visible_ = true;
+    symbols_ = state.symbols;
+    title_ = state.title;
+    items_ = state.items;
+    page_ = state.page;
+    pageCount_ = state.pageCount;
+    pageStart_ = state.pageStart;
+    itemCount_ = state.itemCount;
+    selected_ = state.selected;
+    if (anchor != nullptr) {
+        anchor_ = *anchor;
+        hasAnchor_ = true;
+    }
+
+    const int dpi = GetDpiForWindow(hwnd_);
+    if (dpi > 0 && dpi != dpi_) {
+        UpdateMetrics(dpi);
+    }
+    PositionAndShow();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void CandidateWindow::Hide() {
+    visible_ = false;
+    if (hwnd_ != nullptr && IsWindowVisible(hwnd_)) {
+        ShowWindow(hwnd_, SW_HIDE);
+    }
+}
+
+void CandidateWindow::PositionAndShow() {
+    if (hwnd_ == nullptr || !visible_) return;
+
+    RECT anchor = anchor_;
+    if (!hasAnchor_) {
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        anchor = {cursor.x, cursor.y, cursor.x, cursor.y};
+    }
+    HMONITOR monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    if (monitor != nullptr && GetMonitorInfoW(monitor, &info)) {
+        work = info.rcWork;
+    }
+    const int offset = Scale(4, dpi_);
+    int x = anchor.left;
+    int y = anchor.bottom + offset;
+    if (x + width_ > work.right) x = work.right - width_;
+    if (x < work.left) x = work.left;
+    if (y + height_ > work.bottom) y = anchor.top - height_ - offset;
+    if (y < work.top) y = work.top;
+    if (x + width_ > work.right) x = work.right - width_;
+    if (x < work.left) x = work.left;
+    if (y + height_ > work.bottom) y = work.bottom - height_;
+    if (y < work.top) y = work.top;
+
+    SetWindowPos(hwnd_, HWND_TOPMOST, x, y, width_, height_,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+void CandidateWindow::RecreateBackBuffer(HDC reference) {
+    if (memDc_ == nullptr) {
+        memDc_ = CreateCompatibleDC(reference);
+        if (memDc_ == nullptr) return;
+    }
+    if (memBitmap_ == nullptr || memWidth_ != width_ || memHeight_ != height_) {
+        if (oldBitmap_ != nullptr) {
+            SelectObject(memDc_, oldBitmap_);
+            oldBitmap_ = nullptr;
+        }
+        if (memBitmap_ != nullptr) {
+            DeleteObject(memBitmap_);
+            memBitmap_ = nullptr;
+        }
+        memBitmap_ = CreateCompatibleBitmap(reference, width_, height_);
+        if (memBitmap_ == nullptr) return;
+        oldBitmap_ = static_cast<HBITMAP>(SelectObject(memDc_, memBitmap_));
+        memWidth_ = width_;
+        memHeight_ = height_;
+    }
+}
+
+void CandidateWindow::Paint(HDC target) {
+    if (target == nullptr || width_ <= 0 || height_ <= 0) return;
+    RecreateBackBuffer(target);
+    if (memDc_ == nullptr || memBitmap_ == nullptr) return;
+
+    const RECT full{0, 0, width_, height_};
+    FillRect(memDc_, &full, backgroundBrush_);
+
+    // Header: composition buffer or palette name at left, page at right.
+    SetBkMode(memDc_, TRANSPARENT);
+    if (headerFont_ != nullptr) SelectObject(memDc_, headerFont_);
+    SetTextColor(memDc_, kHeaderTextColor);
+    RECT headerLeft{pad_ + Scale(2, dpi_), pad_, width_ - pad_ - Scale(44, dpi_),
+                    pad_ + headerHeight_};
+    DrawTextW(memDc_, title_.c_str(), static_cast<int>(title_.size()), &headerLeft,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    std::wstring pageText = std::to_wstring(page_ + 1) + L"/" + std::to_wstring(std::max(1, pageCount_));
+    RECT headerRight{width_ - pad_ - Scale(48, dpi_), pad_, width_ - pad_,
+                     pad_ + headerHeight_};
+    DrawTextW(memDc_, pageText.c_str(), static_cast<int>(pageText.size()), &headerRight,
+              DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    if (candidateFont_ != nullptr) SelectObject(memDc_, candidateFont_);
+    const int gridTop = pad_ + headerHeight_ + gap_;
+    for (int index = 0; index < kPageSize; ++index) {
+        const int col = index % kGridCols;
+        const int row = index / kGridCols;
+        RECT cell{
+            pad_ + col * (cellWidth_ + gap_),
+            gridTop + row * (cellHeight_ + gap_),
+            0,
+            0};
+        cell.right = cell.left + cellWidth_;
+        cell.bottom = cell.top + cellHeight_;
+        const bool hasItem = index < itemCount_ && items_ != nullptr;
+        const bool isSelected = hasItem && index == selected_;
+        FillRect(memDc_, &cell, isSelected ? selectedBrush_ : cellBrush_);
+        if (!hasItem) continue;
+        const std::wstring& text = (*items_)[static_cast<size_t>(pageStart_ + index)];
+        SetTextColor(memDc_, isSelected ? kSelectedTextColor : kTextColor);
+        DrawTextW(memDc_, text.c_str(), static_cast<int>(text.size()), &cell,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    HPEN oldPen = static_cast<HPEN>(SelectObject(memDc_, borderPen_));
+    HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(memDc_, GetStockObject(NULL_BRUSH)));
+    Rectangle(memDc_, 0, 0, width_, height_);
+    SelectObject(memDc_, oldBrush);
+    SelectObject(memDc_, oldPen);
+
+    BitBlt(target, 0, 0, width_, height_, memDc_, 0, 0, SRCCOPY);
+}
+
+LRESULT CALLBACK CandidateWindow::StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        auto* self = static_cast<CandidateWindow*>(create->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        if (self != nullptr) self->hwnd_ = hwnd;
+    }
+    auto* self = reinterpret_cast<CandidateWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self != nullptr) return self->WndProc(message, wParam, lParam);
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+LRESULT CandidateWindow::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd_, &ps);
+            Paint(dc);
+            EndPaint(hwnd_, &ps);
+            return 0;
+        }
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_DPICHANGED: {
+            const int dpi = LOWORD(wParam);
+            UpdateMetrics(dpi);
+            PositionAndShow();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        case WM_NCHITTEST:
+            return HTNOWHERE;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd_, message, wParam, lParam);
+}
+
+}  // namespace conime_win
