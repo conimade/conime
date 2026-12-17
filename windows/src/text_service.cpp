@@ -190,15 +190,24 @@ HRESULT TextService::ActivateInternal(ITfThreadMgr* threadMgr, TfClientId client
     active_ = true;
     RefreshContextFromFocus();
 
+    ComPtr<ITfKeystrokeMgr> keystrokeMgr;
+    HRESULT hr = threadMgr_.As(&keystrokeMgr);
+    if (FAILED(hr) || keystrokeMgr == nullptr) {
+        Deactivate();
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    hr = keystrokeMgr->AdviseKeyEventSink(clientId_,
+                                          static_cast<ITfKeyEventSink*>(this),
+                                          TRUE);
+    if (FAILED(hr)) {
+        Deactivate();
+        return hr;
+    }
+    keystrokeMgr_ = keystrokeMgr;
+    keySinkAdvised_ = true;
+
     ComPtr<ITfSource> source;
     if (SUCCEEDED(threadMgr_.As(&source)) && source != nullptr) {
-        HRESULT hr = source->AdviseSink(IID_ITfKeyEventSink,
-                                        static_cast<ITfKeyEventSink*>(this),
-                                        &keySinkCookie_);
-        if (FAILED(hr)) {
-            Deactivate();
-            return hr;
-        }
         hr = source->AdviseSink(IID_ITfThreadMgrEventSink,
                                 static_cast<ITfThreadMgrEventSink*>(this),
                                 &threadSinkCookie_);
@@ -232,18 +241,18 @@ STDMETHODIMP TextService::Deactivate() {
     composition_.Reset();
     engine_.Reset();
 
-    if (threadMgr_ != nullptr) {
+    if (keySinkAdvised_ && keystrokeMgr_ != nullptr &&
+        clientId_ != TF_CLIENTID_NULL) {
+        keystrokeMgr_->UnadviseKeyEventSink(clientId_);
+    }
+    keySinkAdvised_ = false;
+    keystrokeMgr_.Reset();
+    if (threadMgr_ != nullptr && threadSinkCookie_ != TF_INVALID_COOKIE) {
         ComPtr<ITfSource> source;
         if (SUCCEEDED(threadMgr_.As(&source)) && source != nullptr) {
-            if (keySinkCookie_ != TF_INVALID_COOKIE) {
-                source->UnadviseSink(keySinkCookie_);
-            }
-            if (threadSinkCookie_ != TF_INVALID_COOKIE) {
-                source->UnadviseSink(threadSinkCookie_);
-            }
+            source->UnadviseSink(threadSinkCookie_);
         }
     }
-    keySinkCookie_ = TF_INVALID_COOKIE;
     threadSinkCookie_ = TF_INVALID_COOKIE;
     context_.Reset();
     window_.Hide();

@@ -36,6 +36,29 @@ std::wstring LangIdToKey(LANGID langid) {
     return buffer;
 }
 
+std::wstring ProfileInstallString(const ProfileDefinition& profile) {
+    wchar_t langid[16] = {};
+    swprintf_s(langid, L"0x%04X", static_cast<unsigned int>(profile.langid));
+    return std::wstring(langid) + L":" +
+           GuidToString(kClsidConimeTextService) + GuidToString(*profile.guid);
+}
+
+bool CallInstallLayoutOrTip(const std::wstring& profileList, DWORD flags) {
+    // input.dll is present on every supported Windows version. Adding the
+    // profile to the current user's enabled input-method list is what makes
+    // it selectable from the language bar / Win+Space; RegisterProfile alone
+    // only registers it machine-wide.
+    HMODULE input = LoadLibraryW(L"input.dll");
+    if (input == nullptr) return false;
+    using InstallLayoutOrTipFn = BOOL(WINAPI*)(LPCWSTR, DWORD);
+    auto install = reinterpret_cast<InstallLayoutOrTipFn>(
+        GetProcAddress(input, "InstallLayoutOrTip"));
+    const bool ok = install != nullptr &&
+                    install(profileList.c_str(), flags) != FALSE;
+    FreeLibrary(input);
+    return ok;
+}
+
 std::wstring ModulePath() {
     wchar_t buffer[MAX_PATH * 4] = {};
     const DWORD length = GetModuleFileNameW(g_hModule, buffer,
@@ -130,7 +153,7 @@ HRESULT RegisterTsfProfiles(const std::wstring& iconPath) {
                 kClsidConimeTextService, profile.langid, *profile.guid,
                 profile.description, static_cast<ULONG>(wcslen(profile.description)),
                 iconPath.c_str(), static_cast<ULONG>(iconPath.size()), 0,
-                nullptr, 0, TRUE, 0);
+                nullptr, 0, FALSE, 0);
             registered = SUCCEEDED(profileHr);
         }
         if (!registered) {
@@ -141,6 +164,17 @@ HRESULT RegisterTsfProfiles(const std::wstring& iconPath) {
             registered = SUCCEEDED(legacyHr);
         }
         if (!registered) return E_FAIL;
+    }
+
+    // Install into the current user's language input list before enabling the
+    // profiles; InstallLayoutOrTip refreshes per-user CTF state and can clear
+    // enabled flags that were set beforehand.
+    for (const ProfileDefinition& profile : kProfiles) {
+        if (!CallInstallLayoutOrTip(ProfileInstallString(profile), 0)) {
+            return E_FAIL;
+        }
+    }
+    for (const ProfileDefinition& profile : kProfiles) {
         profiles->EnableLanguageProfile(kClsidConimeTextService, profile.langid,
                                         *profile.guid, TRUE);
     }
@@ -161,6 +195,10 @@ HRESULT RegisterTsfProfiles(const std::wstring& iconPath) {
 }
 
 HRESULT UnregisterTsfProfiles() {
+    for (const ProfileDefinition& profile : kProfiles) {
+        CallInstallLayoutOrTip(ProfileInstallString(profile), 0x00000001);
+    }
+
     ComPtr<ITfInputProcessorProfiles> profiles;
     CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
                      CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&profiles));

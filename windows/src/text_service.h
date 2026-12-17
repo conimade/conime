@@ -112,8 +112,9 @@ private:
 
     std::atomic<ULONG> refCount_{1};
     Microsoft::WRL::ComPtr<ITfThreadMgr> threadMgr_;
+    Microsoft::WRL::ComPtr<ITfKeystrokeMgr> keystrokeMgr_;
     TfClientId clientId_ = TF_CLIENTID_NULL;
-    DWORD keySinkCookie_ = TF_INVALID_COOKIE;
+    bool keySinkAdvised_ = false;
     DWORD threadSinkCookie_ = TF_INVALID_COOKIE;
     Microsoft::WRL::ComPtr<ITfContext> context_;
     Microsoft::WRL::ComPtr<ITfComposition> composition_;
