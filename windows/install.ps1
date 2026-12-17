@@ -108,6 +108,10 @@ $reg = Start-Process -FilePath $regsvr -ArgumentList @('/s', ('"' + $dllPath + '
 if ($reg.ExitCode -ne 0) {
     throw ('regsvr32 注册失败，退出码 ' + $reg.ExitCode + '。')
 }
+$regUser = Start-Process -FilePath $regsvr -ArgumentList @('/n', '/i:user', '/s', ('"' + $dllPath + '"')) -Wait -PassThru
+if ($regUser.ExitCode -ne 0) {
+    Write-Warning ('regsvr32 用户配置注册返回退出码 ' + $regUser.ExitCode + '。')
+}
 
 $settingsExe = Join-Path $InstallDir 'conime_settings.exe'
 $startMenu = [Environment]::GetFolderPath('Programs')

@@ -122,6 +122,39 @@ HRESULT RegisterComKeys(const std::wstring& dllPath) {
     return S_OK;
 }
 
+HRESULT RegisterUserProfiles() {
+    // Add the profiles to the current user's language input list. This is a
+    // per-user operation and must run in the user's context, not as SYSTEM.
+    // InstallLayoutOrTip refreshes per-user CTF state and can clear enabled
+    // flags, so enable the profiles afterwards.
+    for (const ProfileDefinition& profile : kProfiles) {
+        CallInstallLayoutOrTip(ProfileInstallString(profile), 0);
+    }
+    ComPtr<ITfInputProcessorProfiles> profiles;
+    const HRESULT hr = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
+                                        CLSCTX_INPROC_SERVER,
+                                        IID_PPV_ARGS(&profiles));
+    if (FAILED(hr) || profiles == nullptr) return FAILED(hr) ? hr : E_FAIL;
+    const std::wstring tipKey = TipKey();
+    for (const ProfileDefinition& profile : kProfiles) {
+        profiles->EnableLanguageProfile(kClsidConimeTextService, profile.langid,
+                                        *profile.guid, TRUE);
+        const std::wstring profileKey =
+            tipKey + L"\\LanguageProfile\\" + LangIdToKey(profile.langid) +
+            L"\\" + GuidToString(*profile.guid);
+        SetRegDword(HKEY_CURRENT_USER, profileKey, L"Enable", 1);
+    }
+    return S_OK;
+}
+
+HRESULT UnregisterUserProfiles() {
+    for (const ProfileDefinition& profile : kProfiles) {
+        CallInstallLayoutOrTip(ProfileInstallString(profile), 0x00000001);
+    }
+    DeleteKeyTree(HKEY_CURRENT_USER, TipKey());
+    return S_OK;
+}
+
 HRESULT RegisterTsfProfiles(const std::wstring& iconPath) {
     ComPtr<ITfInputProcessorProfiles> profiles;
     HRESULT hr = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
@@ -166,19 +199,6 @@ HRESULT RegisterTsfProfiles(const std::wstring& iconPath) {
         if (!registered) return E_FAIL;
     }
 
-    // Install into the current user's language input list before enabling the
-    // profiles; InstallLayoutOrTip refreshes per-user CTF state and can clear
-    // enabled flags that were set beforehand.
-    for (const ProfileDefinition& profile : kProfiles) {
-        if (!CallInstallLayoutOrTip(ProfileInstallString(profile), 0)) {
-            return E_FAIL;
-        }
-    }
-    for (const ProfileDefinition& profile : kProfiles) {
-        profiles->EnableLanguageProfile(kClsidConimeTextService, profile.langid,
-                                        *profile.guid, TRUE);
-    }
-
     // Keep the profile registry values explicit as well; this mirrors what
     // RegisterProfile writes and keeps older TSF builds happy.
     const std::wstring tipKey = TipKey();
@@ -195,10 +215,6 @@ HRESULT RegisterTsfProfiles(const std::wstring& iconPath) {
 }
 
 HRESULT UnregisterTsfProfiles() {
-    for (const ProfileDefinition& profile : kProfiles) {
-        CallInstallLayoutOrTip(ProfileInstallString(profile), 0x00000001);
-    }
-
     ComPtr<ITfInputProcessorProfiles> profiles;
     CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
                      CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&profiles));
@@ -269,4 +285,18 @@ extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllUnregisterServer(void
 
     if (shouldUninitialize) CoUninitialize();
     return S_OK;
+}
+
+extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllInstall(BOOL bInstall,
+                                                                  PCWSTR pszCmdLine) {
+    using namespace conime_win;
+    if (pszCmdLine != nullptr && lstrcmpiW(pszCmdLine, L"user") == 0) {
+        const HRESULT initHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool shouldUninitialize = SUCCEEDED(initHr);
+        const HRESULT hr = bInstall ? RegisterUserProfiles()
+                                    : UnregisterUserProfiles();
+        if (shouldUninitialize) CoUninitialize();
+        return hr;
+    }
+    return bInstall ? DllRegisterServer() : DllUnregisterServer();
 }

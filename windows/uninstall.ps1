@@ -35,6 +35,10 @@ $regsvr = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is6
 }
 $dllPath = Join-Path $InstallDir 'conime_tsf.dll'
 if (Test-Path -LiteralPath $dllPath) {
+    $regUser = Start-Process -FilePath $regsvr -ArgumentList @('/u', '/n', '/i:user', '/s', ('"' + $dllPath + '"')) -Wait -PassThru
+    if ($regUser.ExitCode -ne 0) {
+        Write-Warning ('regsvr32 用户配置反注册返回退出码 ' + $regUser.ExitCode + '，继续清理安装文件。')
+    }
     $reg = Start-Process -FilePath $regsvr -ArgumentList @('/s', '/u', ('"' + $dllPath + '"')) -Wait -PassThru
     if ($reg.ExitCode -ne 0) {
         Write-Warning ('regsvr32 /u 返回退出码 ' + $reg.ExitCode + '，继续清理安装文件。')

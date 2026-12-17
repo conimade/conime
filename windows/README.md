@@ -142,7 +142,7 @@ msiexec /x windows\build\dist\Conime-1.2.0-x64.msi /qn
 MSI 行为：
 
 1. 将 `conime_tsf.dll`、`conime_core.bin`、`symbols.txt`、`conime_settings.exe`、`conime_tray.exe` 安装到 `C:\Program Files\Conime`（64 位 per-machine，CAB 内嵌），并注册到“应用和功能”。
-2. 安装/升级前停止正在运行的 `conime_tray.exe`；安装后以安装用户身份（提权）调用 64 位 `regsvr32 /s` 注册 COM 与两个 TSF 语言配置（`0x0404`、`0x0804`），并把它们加入当前用户输入法列表；卸载前停止托盘并反注册。
+2. 安装/升级前停止正在运行的 `conime_tray.exe`；安装后以提权方式（`Impersonate="no"`）调用 64 位 `regsvr32 /s` 注册机器级 COM 与两个 TSF 语言配置（`0x0404`、`0x0804`），再以安装用户身份调用 `regsvr32 /n /i:user /s` 把它们加入当前用户输入法列表；卸载前停止托盘，先以用户身份移除当前用户配置，再以提权方式反注册机器级配置。这样双击 MSI 经 UAC 提权（MSI_LUA）安装、修复或升级时，机器级注册不会因模拟普通权限用户而失败。
 3. 在“所有用户”开始菜单创建“Conime 设置”快捷方式，写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ConimeTray` 自启动项。
 4. 不在提权安装过程中直接启动托盘，避免托盘以管理员权限运行；下次登录时会由 `Run` 项启动，打开“Conime 设置”时也会自动拉起托盘（也可手动运行 `conime_tray.exe`）。
 5. 固定 `UpgradeCode` 并启用 `MajorUpgrade`：安装更高版本会先卸载旧版本再安装，同版本重装也会替换；降级会被拒绝。升级与卸载默认保留 `%APPDATA%\Conime` 学习数据和 `HKCU\Software\Conime\IME` 设置；需要清空用户数据时运行 `windows\uninstall.ps1 -PurgeData` 或手动删除。
@@ -162,11 +162,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
 
 1. 若没有 Release 产物则先执行构建（`-NoBuild` 可禁止自动构建）。
 2. 停止正在运行的旧托盘程序，复制 `conime_tsf.dll`、`conime_settings.exe`、`conime_tray.exe`、`conime_core.bin`、`symbols.txt` 到 `C:\Program Files\Conime`（可用 `-InstallDir` 修改）。若旧版 DLL/设置程序正被进程占用，脚本会先在 NTFS 上将其改名为 `*.old-*` 再写入新版（新启动的进程立即加载新版，旧文件在下次安装/卸载时清理）。
-3. 调用 64 位 `regsvr32 /s` 执行 DLL 自注册：
+3. 调用 64 位 `regsvr32 /s` 执行 DLL 机器级自注册，再调用 `regsvr32 /n /i:user /s` 完成当前用户配置注册：
    - COM 类 `{529D6494-4925-46AA-A966-EA9BD225A763}`，Apartment 线程模型；
    - TSF 类别 `GUID_TFCAT_TIP_KEYBOARD`；
    - 语言配置：中文（繁体，台湾）`0x0404`（配置 GUID `{371E2706-9033-47EA-BF6D-7A520C2951F3}`）与中文（简体，中国）`0x0804`（配置 GUID `{64C62EC6-9A2B-4FC9-8EEE-D3CE78AEFFC8}`）；
-   - 通过 `input.dll!InstallLayoutOrTip` 把两个配置加入当前用户的输入法列表并启用（`RegisterProfile` 使用 `bEnabledByDefault=FALSE`），同时保留已有的其他输入法。卸载时使用 `InstallLayoutOrTip(..., 0x1)` 从用户列表移除。
+   - 通过 `input.dll!InstallLayoutOrTip` 把两个配置加入当前用户的输入法列表并启用（`RegisterProfile` 使用 `bEnabledByDefault=FALSE`），同时保留已有的其他输入法。卸载时先使用 `InstallLayoutOrTip(..., 0x1)` 从当前用户列表移除，再反注册机器级配置。
 4. 在当前用户开始菜单程序目录创建“Conime 设置.lnk”快捷方式。
 5. 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ConimeTray` 值，并启动 `conime_tray.exe`（非管理员运行时由普通权限父进程在提权安装结束后启动，避免托盘进程继承管理员权限）。
 
@@ -201,7 +201,7 @@ windows/
     candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、左键点字上屏、右键打开设置）
     text_service.h/.cpp       TSF 文本服务：ITfTextInputProcessorEx、ITfKeyEventSink、
                               ITfThreadMgrEventSink、ITfCompositionSink、ITfEditSession
-    register.cpp              DllRegisterServer / DllUnregisterServer（COM + TSF 配置）
+    register.cpp              DllRegisterServer / DllUnregisterServer（机器级 COM + TSF 配置）与 DllInstall(user)（用户级语言配置）
     dllmain.cpp               DllMain、DllGetClassObject、DllCanUnloadNow、COM 类工厂
     tsf_guids.h               CLSID / Profile GUID / 语言 ID
   tests/
@@ -232,10 +232,10 @@ windows/
 已在本机（Windows 10/11 内核 10.0.26300，非管理员会话）完成：
 
 - `windows\build.ps1 -Test`：MSVC x64 Release 构建通过，无编译警告（工程源码）。
-- MSI 验证：`windows\package_msi.ps1 -NoBuild` 生成 `Conime-1.2.0-x64.msi`；管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中出现 `zh-Hant-TW` / `zh-Hans-CN` 的 Conime 配置，开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
+- MSI 验证：`windows\package_msi.ps1 -NoBuild` 生成 `Conime-1.2.0-x64.msi`；管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中出现 `zh-Hant-TW` / `zh-Hans-CN` 的 Conime 配置，开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
 - `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式/字体名归一化检查。
 - `com_smoke`：DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过。
-- DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`。
+- DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`、`DllInstall`。
 - 设置界面自动化验证：启动 `conime_settings.exe`，切换简繁单选项、拖动滑块、点击保存后，预览标签更新且 `HKCU\Software\Conime\IME` 的 `ScriptMode` / `CandidateFontSize` / `CandidateFontFamily` 正确写入；重新打开时能读取已保存值。
 
 **已在 Windows 记事本（新版 Notepad / RichEdit）完成真实端到端验证**：

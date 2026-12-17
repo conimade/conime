@@ -80,13 +80,13 @@
     </Feature>
 
     <CustomAction Id="StopTrayInstall"
-                  Directory="INSTALLFOLDER"
+                  Directory="TARGETDIR"
                   ExeCommand="&quot;[WindowsFolder]System32\taskkill.exe&quot; /f /im conime_tray.exe"
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
     <CustomAction Id="StopTrayUninstall"
-                  Directory="INSTALLFOLDER"
+                  Directory="TARGETDIR"
                   ExeCommand="&quot;[WindowsFolder]System32\taskkill.exe&quot; /f /im conime_tray.exe"
                   Execute="deferred"
                   Impersonate="no"
@@ -95,11 +95,23 @@
                   Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[WindowsFolder]System32\regsvr32.exe&quot; /s &quot;[INSTALLFOLDER]conime_tsf.dll&quot;"
                   Execute="deferred"
-                  Impersonate="yes"
+                  Impersonate="no"
                   Return="check" />
+    <CustomAction Id="RegisterTSFUser"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[WindowsFolder]System32\regsvr32.exe&quot; /n /i:user /s &quot;[INSTALLFOLDER]conime_tsf.dll&quot;"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
     <CustomAction Id="UnregisterTSF"
                   Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[WindowsFolder]System32\regsvr32.exe&quot; /s /u &quot;[INSTALLFOLDER]conime_tsf.dll&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="UnregisterTSFUser"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[WindowsFolder]System32\regsvr32.exe&quot; /u /n /i:user /s &quot;[INSTALLFOLDER]conime_tsf.dll&quot;"
                   Execute="deferred"
                   Impersonate="yes"
                   Return="ignore" />
@@ -107,7 +119,9 @@
     <InstallExecuteSequence>
       <Custom Action="StopTrayInstall" Before="InstallFiles">NOT REMOVE=&quot;ALL&quot;</Custom>
       <Custom Action="RegisterTSF" After="InstallFiles">NOT REMOVE=&quot;ALL&quot;</Custom>
+      <Custom Action="RegisterTSFUser" After="RegisterTSF">NOT REMOVE=&quot;ALL&quot;</Custom>
       <Custom Action="StopTrayUninstall" Before="UnregisterTSF">REMOVE=&quot;ALL&quot;</Custom>
+      <Custom Action="UnregisterTSFUser" Before="UnregisterTSF">REMOVE=&quot;ALL&quot;</Custom>
       <Custom Action="UnregisterTSF" Before="RemoveFiles">REMOVE=&quot;ALL&quot;</Custom>
     </InstallExecuteSequence>
 
