@@ -109,6 +109,8 @@ private:
     void UpdateAnchor(ITfContext* context, TfEditCookie ec);
     void UpdateCandidateWindow();
     void UpdateVirtualKeyboard(const WindowState& state);
+    void RecordTypingKey();
+    double TypingSpeedFactor() const;
 
     std::atomic<ULONG> refCount_{1};
     Microsoft::WRL::ComPtr<ITfThreadMgr> threadMgr_;
@@ -122,6 +124,8 @@ private:
     bool hasAnchor_ = false;
     bool active_ = false;
     bool eatenKeys_[256] = {};
+    ULONGLONG lastTypingKeyMs_ = 0;
+    double averageKeyIntervalMs_ = 300.0;
 };
 
 }  // namespace conime_win

@@ -5,9 +5,12 @@
 #include "settings.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cwctype>
+#include <random>
 #include <utility>
 
 #include <cstdio>
@@ -16,6 +19,10 @@ namespace conime_win {
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"ConimeCandidateWindowClass";
+constexpr wchar_t kOverlayWindowClass[] = L"ConimeCommitOverlayWindowClass";
+constexpr UINT_PTR kAnimationTimerId = 1;
+constexpr UINT kAnimationTimerIntervalMs = 15;
+constexpr COLORREF kOverlayKeyColor = RGB(255, 0, 255);
 
 std::wstring MakeWindowClass(const wchar_t* base, HINSTANCE instance) {
     wchar_t path[MAX_PATH * 4] = {};
@@ -31,17 +38,68 @@ std::wstring MakeWindowClass(const wchar_t* base, HINSTANCE instance) {
     return std::wstring(base) + suffix;
 }
 
+double NowMs() {
+    static const auto origin = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - origin)
+        .count();
+}
+
+int RandomFlightHeight(int minHeight, int maxHeight) {
+    if (maxHeight < minHeight) std::swap(minHeight, maxHeight);
+    if (maxHeight <= minHeight) return std::max(0, minHeight);
+    static std::mt19937 rng([] {
+        std::random_device rd;
+        return static_cast<unsigned int>(
+            (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()) ^
+            static_cast<uint64_t>(GetTickCount64()));
+    }());
+    std::uniform_int_distribution<int> distribution(minHeight, maxHeight);
+    return distribution(rng);
+}
 
 constexpr COLORREF kBackgroundColor = RGB(238, 242, 247);
 constexpr COLORREF kCellColor = RGB(255, 255, 255);
-constexpr COLORREF kSelectedColor = RGB(47, 107, 255);
 constexpr COLORREF kBorderColor = RGB(220, 226, 234);
 constexpr COLORREF kTextColor = RGB(31, 35, 40);
 constexpr COLORREF kHeaderTextColor = RGB(94, 104, 119);
+constexpr COLORREF kSelectedColor = kDefaultSelectionColor;
 constexpr COLORREF kSelectedTextColor = RGB(255, 255, 255);
 
 int Scale(int value, int dpi) {
     return MulDiv(value, dpi, 96);
+}
+
+bool SameAnimationSettings(const AnimationSettings& left, const AnimationSettings& right) {
+    return left.enabled == right.enabled &&
+           left.columnFillDurationMs == right.columnFillDurationMs &&
+           left.rowFillDurationMs == right.rowFillDurationMs &&
+           left.columnFillColor == right.columnFillColor &&
+           left.rowFillColor == right.rowFillColor &&
+           left.selectionColor == right.selectionColor &&
+           left.scaleDurationMs == right.scaleDurationMs &&
+           left.scalePercent == right.scalePercent &&
+           left.parabolaMinHeight == right.parabolaMinHeight &&
+           left.parabolaMaxHeight == right.parabolaMaxHeight &&
+           left.flightBaseDurationMs == right.flightBaseDurationMs &&
+           left.typingSpeedInfluence == right.typingSpeedInfluence;
+}
+
+double ComputeFlightDuration(double baseMs, int influencePercent, double speedFactor) {
+    const double influence = std::clamp(influencePercent, 0, 100) / 100.0;
+    const double factor = std::clamp(speedFactor, 0.0, 1.0);
+    // Faster typing shortens the flight; at full influence and maximum typing
+    // speed the flight is four times faster than the slow-typing baseline.
+    double duration = baseMs * (1.0 - 0.75 * influence * factor);
+    return std::max(40.0, duration);
+}
+
+POINT ParabolaPoint(POINT start, POINT target, int height, double t) {
+    const double u = std::clamp(t, 0.0, 1.0);
+    const double x = start.x + (target.x - start.x) * u;
+    const double linearY = start.y + (target.y - start.y) * u;
+    const double y = linearY - 4.0 * height * u * (1.0 - u);
+    return POINT{static_cast<int>(std::lround(x)), static_cast<int>(std::lround(y))};
 }
 
 HRGN CreateWindowRegion(int width, int height, int radius, WindowJoinEdge joinEdge) {
@@ -75,6 +133,13 @@ bool CandidateWindow::Create(HINSTANCE instance) {
     if (hwnd_ != nullptr) return true;
     instance_ = instance;
 
+    backgroundBrush_ = CreateSolidBrush(kBackgroundColor);
+    cellBrush_ = CreateSolidBrush(kCellColor);
+    selectedBrush_ = CreateSolidBrush(kSelectedColor);
+    borderBrush_ = CreateSolidBrush(kBorderColor);
+    borderPen_ = CreatePen(PS_SOLID, 1, kBorderColor);
+    overlayKeyBrush_ = CreateSolidBrush(kOverlayKeyColor);
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -84,14 +149,9 @@ bool CandidateWindow::Create(HINSTANCE instance) {
     class_name_ = MakeWindowClass(kWindowClass, instance_);
     wc.lpszClassName = class_name_.c_str();
     if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        Destroy();
         return false;
     }
-
-    backgroundBrush_ = CreateSolidBrush(kBackgroundColor);
-    cellBrush_ = CreateSolidBrush(kCellColor);
-    selectedBrush_ = CreateSolidBrush(kSelectedColor);
-    borderBrush_ = CreateSolidBrush(kBorderColor);
-    borderPen_ = CreatePen(PS_SOLID, 1, kBorderColor);
 
     hwnd_ = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
@@ -101,14 +161,61 @@ bool CandidateWindow::Create(HINSTANCE instance) {
         Destroy();
         return false;
     }
+
+    // Transparent click-through overlay used by the parabolic commit flight so
+    // the sprite can leave the candidate window bounds and reach the caret.
+    WNDCLASSEXW owc{};
+    owc.cbSize = sizeof(owc);
+    owc.style = CS_HREDRAW | CS_VREDRAW;
+    owc.lpfnWndProc = StaticOverlayWndProc;
+    owc.hInstance = instance_;
+    owc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    overlay_class_name_ = MakeWindowClass(kOverlayWindowClass, instance_);
+    owc.lpszClassName = overlay_class_name_.c_str();
+    if (RegisterClassExW(&owc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+        overlayHwnd_ = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT |
+                WS_EX_LAYERED,
+            overlay_class_name_.c_str(), L"", WS_POPUP, 0, 0, 1, 1,
+            nullptr, nullptr, instance_, this);
+        if (overlayHwnd_ != nullptr) {
+            SetLayeredWindowAttributes(overlayHwnd_, kOverlayKeyColor, 0, LWA_COLORKEY);
+        }
+    }
+
     candidateFontSize_ = LoadCandidateFontSize();
     candidateFontFamily_ = LoadCandidateFontFamily();
     candidateBadgeColor_ = LoadCandidateBadgeColor();
+    animation_ = LoadAnimationSettings();
     UpdateMetrics(96);
     return true;
 }
 
 void CandidateWindow::Destroy() {
+    if (hwnd_ != nullptr) {
+        KillTimer(hwnd_, kAnimationTimerId);
+        timerRunning_ = false;
+    }
+    commit_ = CommitAnimation{};
+    pendingColumn_ = 0;
+    if (overlayHwnd_ != nullptr) {
+        DestroyWindow(overlayHwnd_);
+        overlayHwnd_ = nullptr;
+    }
+    if (overlayMemDc_ != nullptr) {
+        if (overlayOldBitmap_ != nullptr) SelectObject(overlayMemDc_, overlayOldBitmap_);
+        DeleteDC(overlayMemDc_);
+        overlayMemDc_ = nullptr;
+    }
+    if (overlayBitmap_ != nullptr) {
+        DeleteObject(overlayBitmap_);
+        overlayBitmap_ = nullptr;
+        overlayOldBitmap_ = nullptr;
+    }
+    if (overlayKeyBrush_ != nullptr) {
+        DeleteObject(overlayKeyBrush_);
+        overlayKeyBrush_ = nullptr;
+    }
     if (hwnd_ != nullptr) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
@@ -158,6 +265,10 @@ void CandidateWindow::Destroy() {
     if (!class_name_.empty() && instance_ != nullptr) {
         UnregisterClassW(class_name_.c_str(), instance_);
         class_name_.clear();
+    }
+    if (!overlay_class_name_.empty() && instance_ != nullptr) {
+        UnregisterClassW(overlay_class_name_.c_str(), instance_);
+        overlay_class_name_.clear();
     }
     joinEdge_ = WindowJoinEdge::kNone;
     memWidth_ = 0;
@@ -227,6 +338,19 @@ int CandidateWindow::GridTop() const {
     return pad_ + (headerVisible_ ? headerHeight_ + gap_ : 0);
 }
 
+RECT CandidateWindow::CellRect(int localIndex) const {
+    const int col = localIndex % kGridCols;
+    const int row = localIndex / kGridCols;
+    RECT cell{
+        pad_ + col * (cellWidth_ + gap_),
+        GridTop() + row * (cellHeight_ + gap_),
+        0,
+        0};
+    cell.right = cell.left + cellWidth_;
+    cell.bottom = cell.top + cellHeight_;
+    return cell;
+}
+
 void CandidateWindow::SetHeaderVisible(bool visible) {
     if (headerVisible_ == visible) return;
     headerVisible_ = visible;
@@ -262,14 +386,24 @@ void CandidateWindow::Update(const WindowState& state, const RECT* anchor) {
     }
     if (hwnd_ == nullptr) return;
 
+    if (commit_.active) FinishCommitAnimation();
     visible_ = true;
     symbols_ = state.symbols;
     title_ = state.title;
-    items_ = state.items;
+    snapshotItems_.clear();
+    if (state.items != nullptr && state.pageStart >= 0 &&
+        state.pageStart <= static_cast<int>(state.items->size())) {
+        const int available =
+            static_cast<int>(state.items->size()) - state.pageStart;
+        const int count = std::max(0, std::min(state.itemCount, available));
+        snapshotItems_.assign(state.items->begin() + state.pageStart,
+                              state.items->begin() + state.pageStart + count);
+    }
+    items_ = &snapshotItems_;
     page_ = state.page;
     pageCount_ = state.pageCount;
-    pageStart_ = state.pageStart;
-    itemCount_ = state.itemCount;
+    pageStart_ = 0;
+    itemCount_ = static_cast<int>(snapshotItems_.size());
     selected_ = state.selected;
     if (anchor != nullptr) {
         anchor_ = *anchor;
@@ -286,9 +420,13 @@ void CandidateWindow::Update(const WindowState& state, const RECT* anchor) {
 }
 
 void CandidateWindow::Hide() {
+    pendingColumn_ = 0;
+    FinishCommitAnimation();
     visible_ = false;
-    if (hwnd_ != nullptr && IsWindowVisible(hwnd_)) {
-        ShowWindow(hwnd_, SW_HIDE);
+    if (hwnd_ != nullptr) {
+        KillTimer(hwnd_, kAnimationTimerId);
+        timerRunning_ = false;
+        if (IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_HIDE);
     }
 }
 
@@ -296,8 +434,10 @@ void CandidateWindow::ReloadSettings() {
     const int fontSize = LoadCandidateFontSize();
     const std::wstring fontFamily = LoadCandidateFontFamily();
     const COLORREF badgeColor = LoadCandidateBadgeColor();
+    const AnimationSettings animation = LoadAnimationSettings();
     if (fontSize == candidateFontSize_ && fontFamily == candidateFontFamily_ &&
-        badgeColor == candidateBadgeColor_) {
+        badgeColor == candidateBadgeColor_ &&
+        SameAnimationSettings(animation, animation_)) {
         return;
     }
     const bool metricsChanged =
@@ -305,6 +445,8 @@ void CandidateWindow::ReloadSettings() {
     candidateFontSize_ = fontSize;
     candidateFontFamily_ = fontFamily;
     candidateBadgeColor_ = badgeColor;
+    animation_ = animation;
+    if (!animation_.enabled) pendingColumn_ = 0;
     if (hwnd_ == nullptr) return;
     if (metricsChanged) UpdateMetrics(dpi_);
     if (visible_) {
@@ -321,6 +463,273 @@ void CandidateWindow::SetItemClickedCallback(std::function<void(int)> callback) 
     itemClickedCallback_ = std::move(callback);
 }
 
+// ------------------------------------------------------------------ animation
+
+void CandidateWindow::EnsureTimer() {
+    if (hwnd_ == nullptr || timerRunning_) return;
+    if (SetTimer(hwnd_, kAnimationTimerId, kAnimationTimerIntervalMs, nullptr) != 0) {
+        timerRunning_ = true;
+    }
+}
+
+void CandidateWindow::StopTimerIfIdle() {
+    if (!timerRunning_ || hwnd_ == nullptr) return;
+    const bool pendingAnimating =
+        pendingColumn_ > 0 && columnFillDurationMs_ > 0 &&
+        PendingColumnProgress(NowMs()) < 1.0;
+    if (!commit_.active && !pendingAnimating) {
+        KillTimer(hwnd_, kAnimationTimerId);
+        timerRunning_ = false;
+    }
+}
+
+double CandidateWindow::PendingColumnProgress(double nowMs) const {
+    if (pendingColumn_ <= 0) return 0.0;
+    if (columnFillDurationMs_ <= 0) return 1.0;
+    return std::clamp((nowMs - columnStartMs_) / static_cast<double>(columnFillDurationMs_),
+                      0.0, 1.0);
+}
+
+double CandidateWindow::CommitColumnProgress(double nowMs) const {
+    if (!commit_.hasColumnFill) return 0.0;
+    if (commit_.columnDurationMs <= 0) return 1.0;
+    return std::clamp((nowMs - commit_.columnStartMs) /
+                          static_cast<double>(commit_.columnDurationMs),
+                      0.0, 1.0);
+}
+
+double CandidateWindow::CommitRowProgress(double nowMs) const {
+    if (!commit_.badge) return 1.0;
+    if (commit_.rowDurationMs <= 0) return 1.0;
+    return std::clamp((nowMs - commit_.startMs) /
+                          static_cast<double>(commit_.rowDurationMs),
+                      0.0, 1.0);
+}
+
+void CandidateWindow::StartColumnFill(int column) {
+    if (!animation_.enabled || column < 1 || column > kGridCols) {
+        pendingColumn_ = 0;
+        return;
+    }
+    pendingColumn_ = column;
+    columnStartMs_ = NowMs();
+    columnFillDurationMs_ = animation_.columnFillDurationMs;
+    if (columnFillDurationMs_ > 0) EnsureTimer();
+    if (visible_ && hwnd_ != nullptr) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void CandidateWindow::CancelPendingSelection() {
+    if (pendingColumn_ == 0) return;
+    pendingColumn_ = 0;
+    if (visible_ && hwnd_ != nullptr) InvalidateRect(hwnd_, nullptr, FALSE);
+    StopTimerIfIdle();
+}
+
+void CandidateWindow::StartCommitAnimation(int localIndex, int badgeColumn, int badgeRow,
+                                           double typingSpeedFactor) {
+    if (!animation_.enabled || !visible_ || hwnd_ == nullptr || items_ == nullptr ||
+        localIndex < 0 || localIndex >= itemCount_) {
+        pendingColumn_ = 0;
+        return;
+    }
+    if (commit_.active) FinishCommitAnimation();
+
+    const int capturedPendingColumn = pendingColumn_;
+    const double capturedColumnStart = columnStartMs_;
+    const int capturedColumnDuration = columnFillDurationMs_;
+    pendingColumn_ = 0;
+
+    commit_ = CommitAnimation{};
+    commit_.active = true;
+    commit_.localIndex = localIndex;
+    commit_.badge = badgeColumn >= 1 && badgeColumn <= kGridCols &&
+                    badgeRow >= 1 && badgeRow <= kGridRows;
+    commit_.column = badgeColumn;
+    commit_.row = badgeRow;
+    commit_.title = title_;
+    commit_.items = snapshotItems_;
+    commit_.page = page_;
+    commit_.pageCount = pageCount_;
+    commit_.pageStart = 0;
+    commit_.itemCount = static_cast<int>(commit_.items.size());
+    commit_.selected = selected_;
+    if (localIndex >= 0 && localIndex < static_cast<int>(commit_.items.size())) {
+        commit_.text = commit_.items[static_cast<size_t>(localIndex)];
+    }
+    commit_.startMs = NowMs();
+    commit_.rowDurationMs = commit_.badge ? animation_.rowFillDurationMs : 0;
+    if (commit_.badge) {
+        commit_.hasColumnFill = true;
+        if (capturedPendingColumn == commit_.column) {
+            commit_.columnStartMs = capturedColumnStart;
+            commit_.columnDurationMs = capturedColumnDuration;
+        } else {
+            commit_.columnStartMs = commit_.startMs;
+            commit_.columnDurationMs = 0;
+        }
+    }
+    commit_.scaleDurationMs = animation_.scaleDurationMs;
+    commit_.scalePercent = animation_.scalePercent;
+    commit_.parabolaMinHeight = animation_.parabolaMinHeight;
+    commit_.parabolaMaxHeight = animation_.parabolaMaxHeight;
+    commit_.flightBaseDurationMs = animation_.flightBaseDurationMs;
+    commit_.typingSpeedInfluence = animation_.typingSpeedInfluence;
+    commit_.typingSpeedFactor = std::clamp(typingSpeedFactor, 0.0, 1.0);
+    commit_.flightDurationMs = ComputeFlightDuration(
+        static_cast<double>(commit_.flightBaseDurationMs),
+        commit_.typingSpeedInfluence, commit_.typingSpeedFactor);
+    commit_.columnColor = animation_.columnFillColor;
+    commit_.rowColor = animation_.rowFillColor;
+    commit_.selectionColor = animation_.selectionColor;
+    commit_.cellRect = CellRect(localIndex);
+    POINT center{(commit_.cellRect.left + commit_.cellRect.right) / 2,
+                 (commit_.cellRect.top + commit_.cellRect.bottom) / 2};
+    ClientToScreen(hwnd_, &center);
+    commit_.startCenterScreen = center;
+    commit_.currentCenterScreen = center;
+    commit_.currentScale = 1.0;
+    if (hasAnchor_) {
+        commit_.targetScreen = POINT{anchor_.left, (anchor_.top + anchor_.bottom) / 2};
+    } else {
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        commit_.targetScreen = cursor;
+    }
+    commit_.flightHeight = RandomFlightHeight(Scale(commit_.parabolaMinHeight, dpi_),
+                                              Scale(commit_.parabolaMaxHeight, dpi_));
+    commit_.overlayShown = false;
+    PositionOverlayWindow(false);
+    EnsureTimer();
+    if (IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void CandidateWindow::SetCommitAnimationTarget(const RECT* caretScreen) {
+    if (!commit_.active) return;
+    if (caretScreen != nullptr &&
+        (caretScreen->right > caretScreen->left || caretScreen->bottom > caretScreen->top)) {
+        commit_.targetScreen = POINT{caretScreen->left,
+                                     (caretScreen->top + caretScreen->bottom) / 2};
+    } else {
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        commit_.targetScreen = cursor;
+    }
+    commit_.flightHeight = RandomFlightHeight(Scale(commit_.parabolaMinHeight, dpi_),
+                                              Scale(commit_.parabolaMaxHeight, dpi_));
+    PositionOverlayWindow(commit_.overlayShown);
+}
+
+void CandidateWindow::PositionOverlayWindow(bool show) {
+    if (overlayHwnd_ == nullptr || !commit_.active) return;
+    const double maxScale = std::max(1.0, commit_.scalePercent / 100.0);
+    const int margin = Scale(10, dpi_);
+    const int halfW =
+        static_cast<int>(std::lround(cellWidth_ * maxScale / 2.0)) + margin;
+    const int halfH =
+        static_cast<int>(std::lround(cellHeight_ * maxScale / 2.0)) + margin;
+    const POINT start = commit_.startCenterScreen;
+    const POINT target = commit_.targetScreen;
+    const POINT apex{(start.x + target.x) / 2,
+                     (start.y + target.y) / 2 - commit_.flightHeight};
+    const int left = std::min(std::min(start.x, target.x), apex.x) - halfW;
+    const int right = std::max(std::max(start.x, target.x), apex.x) + halfW;
+    const int top = std::min(std::min(start.y, target.y), apex.y) - halfH;
+    const int bottom = std::max(std::max(start.y, target.y), apex.y) + halfH;
+    commit_.overlayX = left;
+    commit_.overlayY = top;
+    commit_.overlayW = std::max(1, right - left);
+    commit_.overlayH = std::max(1, bottom - top);
+    commit_.overlayShown = show;
+    UINT flags = SWP_NOACTIVATE;
+    flags |= show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+    SetWindowPos(overlayHwnd_, HWND_TOPMOST, commit_.overlayX, commit_.overlayY,
+                 commit_.overlayW, commit_.overlayH, flags);
+    if (show) UpdateWindow(overlayHwnd_);
+}
+
+void CandidateWindow::UpdateCommitVisual(double nowMs) {
+    const double rowEnd = commit_.startMs + static_cast<double>(commit_.rowDurationMs);
+    const double scaleEnd = rowEnd + static_cast<double>(commit_.scaleDurationMs);
+    const double maxScale = std::max(1.0, commit_.scalePercent / 100.0);
+    if (nowMs < rowEnd) {
+        commit_.currentScale = 1.0;
+        commit_.currentCenterScreen = commit_.startCenterScreen;
+        return;
+    }
+    if (nowMs < scaleEnd) {
+        const double raw = commit_.scaleDurationMs > 0
+                               ? (nowMs - rowEnd) / static_cast<double>(commit_.scaleDurationMs)
+                               : 1.0;
+        const double t = std::clamp(raw, 0.0, 1.0);
+        const double eased = 1.0 - (1.0 - t) * (1.0 - t);
+        commit_.currentScale = 1.0 + (maxScale - 1.0) * eased;
+        commit_.currentCenterScreen = commit_.startCenterScreen;
+        return;
+    }
+    const double u = std::clamp((nowMs - scaleEnd) / commit_.flightDurationMs, 0.0, 1.0);
+    commit_.currentCenterScreen = ParabolaPoint(commit_.startCenterScreen,
+                                                commit_.targetScreen,
+                                                commit_.flightHeight, u);
+    if (u < 0.72) {
+        commit_.currentScale = maxScale;
+    } else {
+        const double shrink = std::clamp((u - 0.72) / 0.28, 0.0, 1.0);
+        commit_.currentScale = std::max(0.02, maxScale * (1.0 - shrink));
+    }
+}
+
+void CandidateWindow::FinishCommitAnimation() {
+    if (overlayHwnd_ != nullptr) {
+        if (IsWindowVisible(overlayHwnd_)) ShowWindow(overlayHwnd_, SW_HIDE);
+    }
+    commit_ = CommitAnimation{};
+    StopTimerIfIdle();
+}
+
+void CandidateWindow::TickAnimation() {
+    const double now = NowMs();
+    if (commit_.active) {
+        const double rowEnd = commit_.startMs + static_cast<double>(commit_.rowDurationMs);
+        const double scaleEnd = rowEnd + static_cast<double>(commit_.scaleDurationMs);
+        const double flightEnd = scaleEnd + commit_.flightDurationMs;
+        if (now >= flightEnd) {
+            FinishCommitAnimation();
+            if (hwnd_ != nullptr && IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_HIDE);
+            visible_ = false;
+            StopTimerIfIdle();
+            return;
+        }
+        if (now < rowEnd) {
+            // Row fill sweep runs on the candidate grid only.
+            if (commit_.overlayShown) PositionOverlayWindow(false);
+            if (IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if (now < scaleEnd) {
+            // Scale-up phase: the grid remains behind the growing blue/white
+            // selected cell rendered on the overlay.
+            UpdateCommitVisual(now);
+            if (!commit_.overlayShown) PositionOverlayWindow(true);
+            if (IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
+            if (overlayHwnd_ != nullptr) InvalidateRect(overlayHwnd_, nullptr, FALSE);
+        } else {
+            // Flight phase: hide the candidate grid and fly to the caret.
+            UpdateCommitVisual(now);
+            if (!commit_.gridHidden) {
+                commit_.gridHidden = true;
+                visible_ = false;
+                if (hwnd_ != nullptr && IsWindowVisible(hwnd_)) {
+                    ShowWindow(hwnd_, SW_HIDE);
+                }
+            }
+            if (!commit_.overlayShown) PositionOverlayWindow(true);
+            if (overlayHwnd_ != nullptr) InvalidateRect(overlayHwnd_, nullptr, FALSE);
+        }
+    } else if (pendingColumn_ > 0) {
+        if (IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    StopTimerIfIdle();
+}
+
+// ------------------------------------------------------------------ painting
 
 void CandidateWindow::PositionAndShow() {
     if (hwnd_ == nullptr || !visible_) return;
@@ -378,31 +787,92 @@ void CandidateWindow::RecreateBackBuffer(HDC reference) {
     }
 }
 
+void CandidateWindow::RecreateOverlayBackBuffer(HDC reference) {
+    if (overlayMemDc_ == nullptr) {
+        overlayMemDc_ = CreateCompatibleDC(reference);
+        if (overlayMemDc_ == nullptr) return;
+    }
+    if (overlayBitmap_ == nullptr || overlayMemWidth_ != commit_.overlayW ||
+        overlayMemHeight_ != commit_.overlayH) {
+        if (overlayOldBitmap_ != nullptr) {
+            SelectObject(overlayMemDc_, overlayOldBitmap_);
+            overlayOldBitmap_ = nullptr;
+        }
+        if (overlayBitmap_ != nullptr) {
+            DeleteObject(overlayBitmap_);
+            overlayBitmap_ = nullptr;
+        }
+        overlayBitmap_ =
+            CreateCompatibleBitmap(reference, commit_.overlayW, commit_.overlayH);
+        if (overlayBitmap_ == nullptr) return;
+        overlayOldBitmap_ =
+            static_cast<HBITMAP>(SelectObject(overlayMemDc_, overlayBitmap_));
+        overlayMemWidth_ = commit_.overlayW;
+        overlayMemHeight_ = commit_.overlayH;
+    }
+}
+
 void CandidateWindow::Paint(HDC target) {
     if (target == nullptr || width_ <= 0 || height_ <= 0) return;
     RecreateBackBuffer(target);
     if (memDc_ == nullptr || memBitmap_ == nullptr) return;
 
+    if (commit_.active) {
+        const double now = NowMs();
+        const double rowProgress = CommitRowProgress(now);
+        const double columnProgress = CommitColumnProgress(now);
+        int effectiveSelected = commit_.localIndex;
+        if (commit_.badge) {
+            effectiveSelected = rowProgress >= 1.0 ? commit_.localIndex : -1;
+        }
+        PaintGrid(memDc_, commit_.title, &commit_.items, commit_.page, commit_.pageCount,
+                  0, commit_.itemCount, effectiveSelected,
+                  commit_.hasColumnFill ? commit_.column : 0, columnProgress,
+                  commit_.badge ? commit_.row : 0, rowProgress, commit_.columnColor,
+                  commit_.rowColor, commit_.selectionColor);
+    } else {
+        const double columnProgress =
+            pendingColumn_ > 0 ? PendingColumnProgress(NowMs()) : 0.0;
+        PaintGrid(memDc_, title_, items_, page_, pageCount_, pageStart_, itemCount_,
+                  selected_, pendingColumn_, columnProgress, 0, 0.0,
+                  animation_.columnFillColor, animation_.rowFillColor,
+                  animation_.selectionColor);
+    }
+
+    BitBlt(target, 0, 0, width_, height_, memDc_, 0, 0, SRCCOPY);
+}
+
+void CandidateWindow::PaintGrid(HDC dc, const std::wstring& title,
+                                const std::vector<std::wstring>* items, int page,
+                                int pageCount, int pageStart, int itemCount, int selected,
+                                int columnFill, double columnProgress, int rowFill,
+                                double rowProgress, COLORREF columnColor,
+                                COLORREF rowColor, COLORREF selectionColor) {
     const RECT full{0, 0, width_, height_};
-    FillRect(memDc_, &full, backgroundBrush_);
+    FillRect(dc, &full, backgroundBrush_);
 
     // Header: composition buffer or palette name at left, page at right.
-    SetBkMode(memDc_, TRANSPARENT);
+    SetBkMode(dc, TRANSPARENT);
     if (headerVisible_) {
-        if (headerFont_ != nullptr) SelectObject(memDc_, headerFont_);
-        SetTextColor(memDc_, kHeaderTextColor);
+        if (headerFont_ != nullptr) SelectObject(dc, headerFont_);
+        SetTextColor(dc, kHeaderTextColor);
         RECT headerLeft{pad_ + Scale(2, dpi_), pad_, width_ - pad_ - Scale(44, dpi_),
                         pad_ + headerHeight_};
-        DrawTextW(memDc_, title_.c_str(), static_cast<int>(title_.size()), &headerLeft,
+        DrawTextW(dc, title.c_str(), static_cast<int>(title.size()), &headerLeft,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        std::wstring pageText = std::to_wstring(page_ + 1) + L"/" + std::to_wstring(std::max(1, pageCount_));
+        std::wstring pageText =
+            std::to_wstring(page + 1) + L"/" + std::to_wstring(std::max(1, pageCount));
         RECT headerRight{width_ - pad_ - Scale(48, dpi_), pad_, width_ - pad_,
                          pad_ + headerHeight_};
-        DrawTextW(memDc_, pageText.c_str(), static_cast<int>(pageText.size()), &headerRight,
+        DrawTextW(dc, pageText.c_str(), static_cast<int>(pageText.size()), &headerRight,
                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    if (candidateFont_ != nullptr) SelectObject(memDc_, candidateFont_);
+    HBRUSH columnBrush = CreateSolidBrush(columnColor);
+    HBRUSH rowBrush = CreateSolidBrush(rowColor);
+    HBRUSH selectionBrush = CreateSolidBrush(selectionColor);
+
+    if (candidateFont_ != nullptr) SelectObject(dc, candidateFont_);
     const int gridTop = GridTop();
     for (int index = 0; index < kPageSize; ++index) {
         const int col = index % kGridCols;
@@ -414,22 +884,47 @@ void CandidateWindow::Paint(HDC target) {
             0};
         cell.right = cell.left + cellWidth_;
         cell.bottom = cell.top + cellHeight_;
-        const bool hasItem = index < itemCount_ && items_ != nullptr;
-        const bool isSelected = hasItem && index == selected_;
-        FillRect(memDc_, &cell, isSelected ? selectedBrush_ : cellBrush_);
+        const bool hasItem =
+            index < itemCount && items != nullptr &&
+            index < static_cast<int>(items->size());
+        const bool isSelected = hasItem && selected >= 0 && index == selected;
+        FillRect(dc, &cell, isSelected ? selectionBrush : cellBrush_);
+
+        double cellColumnProgress = 0.0;
+        if (columnFill == col + 1 && columnFill >= 1 && columnProgress > 0.0) {
+            cellColumnProgress = std::clamp(columnProgress, 0.0, 1.0);
+            if (cellColumnProgress > 0.0) {
+                RECT fill = cell;
+                fill.bottom =
+                    cell.top + static_cast<int>(std::lround(cellHeight_ * cellColumnProgress));
+                if (fill.bottom > fill.top) FillRect(dc, &fill, columnBrush);
+            }
+        }
+        double cellRowProgress = 0.0;
+        if (rowFill == row + 1 && rowFill >= 1 && rowProgress > 0.0) {
+            cellRowProgress = std::clamp(rowProgress, 0.0, 1.0);
+            if (cellRowProgress > 0.0) {
+                RECT fill = cell;
+                fill.right =
+                    cell.left + static_cast<int>(std::lround(cellWidth_ * cellRowProgress));
+                if (fill.right > fill.left) FillRect(dc, &fill, rowBrush);
+            }
+        }
+        // The selected cell is always blue with white text once the selection
+        // is active, covering any partial column/row fill underneath it.
+        if (isSelected) FillRect(dc, &cell, selectionBrush);
 
         if (!hasItem) continue;
-        if (candidateFont_ != nullptr) SelectObject(memDc_, candidateFont_);
-        const std::wstring& text = (*items_)[static_cast<size_t>(pageStart_ + index)];
-        SetTextColor(memDc_, isSelected ? kSelectedTextColor : kTextColor);
-        DrawTextW(memDc_, text.c_str(), static_cast<int>(text.size()), &cell,
+        if (candidateFont_ != nullptr) SelectObject(dc, candidateFont_);
+        const bool fullyFilled = cellColumnProgress >= 1.0 || cellRowProgress >= 1.0;
+        const bool lightText = isSelected || fullyFilled;
+        const std::wstring& text = (*items)[static_cast<size_t>(pageStart + index)];
+        SetTextColor(dc, lightText ? kSelectedTextColor : kTextColor);
+        DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &cell,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-        // Top-right badge shows the cell's longitude/latitude grid coordinate:
-        // first digit = column (经线 1-8), second digit = row (纬线 1-8), e.g.
-        // "16" is column 1, row 6, in the configured highlight colour.
-        if (badgeFont_ != nullptr) SelectObject(memDc_, badgeFont_);
-        SetTextColor(memDc_, isSelected ? kSelectedTextColor : candidateBadgeColor_);
+        if (badgeFont_ != nullptr) SelectObject(dc, badgeFont_);
+        SetTextColor(dc, lightText ? kSelectedTextColor : candidateBadgeColor_);
         const wchar_t badge[2] = {
             static_cast<wchar_t>(L'0' + BadgeColumnForIndex(index)),
             static_cast<wchar_t>(L'0' + BadgeRowForIndex(index))};
@@ -438,20 +933,80 @@ void CandidateWindow::Paint(HDC target) {
         badgeRect.top += Scale(1, dpi_);
         badgeRect.right -= Scale(3, dpi_);
         badgeRect.bottom = cell.top + Scale(16, dpi_);
-        DrawTextW(memDc_, badge, 2, &badgeRect,
+        DrawTextW(dc, badge, 2, &badgeRect,
                   DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    HPEN oldPen = static_cast<HPEN>(SelectObject(memDc_, borderPen_));
-    HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(memDc_, GetStockObject(NULL_BRUSH)));
-    Rectangle(memDc_, 0, 0, width_, height_);
-    SelectObject(memDc_, oldBrush);
-    SelectObject(memDc_, oldPen);
+    if (columnBrush != nullptr) DeleteObject(columnBrush);
+    if (rowBrush != nullptr) DeleteObject(rowBrush);
+    if (selectionBrush != nullptr) DeleteObject(selectionBrush);
 
-    BitBlt(target, 0, 0, width_, height_, memDc_, 0, 0, SRCCOPY);
+    HPEN oldPen = static_cast<HPEN>(SelectObject(dc, borderPen_));
+    HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(dc, GetStockObject(NULL_BRUSH)));
+    Rectangle(dc, 0, 0, width_, height_);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
 }
 
-LRESULT CALLBACK CandidateWindow::StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+void CandidateWindow::PaintOverlay(HDC target) {
+    if (target == nullptr || overlayHwnd_ == nullptr || !commit_.active) return;
+    if (commit_.overlayW <= 0 || commit_.overlayH <= 0) return;
+    RecreateOverlayBackBuffer(target);
+    if (overlayMemDc_ == nullptr || overlayBitmap_ == nullptr) return;
+
+    const RECT full{0, 0, commit_.overlayW, commit_.overlayH};
+    FillRect(overlayMemDc_, &full, overlayKeyBrush_);
+
+    if (!commit_.text.empty() && commit_.currentScale > 0.001) {
+        const int spriteW =
+            std::max(1, static_cast<int>(std::lround(cellWidth_ * commit_.currentScale)));
+        const int spriteH =
+            std::max(1, static_cast<int>(std::lround(cellHeight_ * commit_.currentScale)));
+        const int cx = commit_.currentCenterScreen.x - commit_.overlayX;
+        const int cy = commit_.currentCenterScreen.y - commit_.overlayY;
+        RECT box{cx - spriteW / 2, cy - spriteH / 2, cx - spriteW / 2 + spriteW,
+                 cy - spriteH / 2 + spriteH};
+
+        HBRUSH fillBrush = CreateSolidBrush(commit_.selectionColor);
+        HPEN fillPen = CreatePen(PS_SOLID, 1, commit_.selectionColor);
+        HGDIOBJ oldBrush = SelectObject(overlayMemDc_, fillBrush);
+        HGDIOBJ oldPen = SelectObject(overlayMemDc_, fillPen);
+        const int corner = std::max(2, std::min(spriteW, spriteH) / 6);
+        RoundRect(overlayMemDc_, box.left, box.top, box.right, box.bottom,
+                  corner * 2, corner * 2);
+
+        const int baseFontPx = Scale(candidateFontSize_, dpi_);
+        const int scaledFontPx =
+            std::max(1, static_cast<int>(std::lround(baseFontPx * commit_.currentScale)));
+        HFONT font = CreateFontW(
+            -scaledFontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+            candidateFontFamily_.empty() ? kDefaultCandidateFontFamily
+                                         : candidateFontFamily_.c_str());
+        HGDIOBJ oldFont = nullptr;
+        if (font != nullptr) oldFont = SelectObject(overlayMemDc_, font);
+        SetBkMode(overlayMemDc_, TRANSPARENT);
+        SetTextColor(overlayMemDc_, kSelectedTextColor);
+        DrawTextW(overlayMemDc_, commit_.text.c_str(),
+                  static_cast<int>(commit_.text.size()), &box,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (font != nullptr) {
+            SelectObject(overlayMemDc_, oldFont);
+            DeleteObject(font);
+        }
+        SelectObject(overlayMemDc_, oldPen);
+        SelectObject(overlayMemDc_, oldBrush);
+        DeleteObject(fillPen);
+        DeleteObject(fillBrush);
+    }
+
+    BitBlt(target, 0, 0, commit_.overlayW, commit_.overlayH, overlayMemDc_, 0, 0,
+           SRCCOPY);
+}
+
+LRESULT CALLBACK CandidateWindow::StaticWndProc(HWND hwnd, UINT message, WPARAM wParam,
+                                                LPARAM lParam) {
     if (message == WM_NCCREATE) {
         auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
         auto* self = static_cast<CandidateWindow*>(create->lpCreateParams);
@@ -461,6 +1016,40 @@ LRESULT CALLBACK CandidateWindow::StaticWndProc(HWND hwnd, UINT message, WPARAM 
     auto* self = reinterpret_cast<CandidateWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (self != nullptr) return self->WndProc(message, wParam, lParam);
     return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+LRESULT CALLBACK CandidateWindow::StaticOverlayWndProc(HWND hwnd, UINT message,
+                                                       WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        auto* self = static_cast<CandidateWindow*>(create->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        if (self != nullptr) self->overlayHwnd_ = hwnd;
+    }
+    auto* self = reinterpret_cast<CandidateWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self != nullptr) return self->OverlayWndProc(message, wParam, lParam);
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+LRESULT CandidateWindow::OverlayWndProc(UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(overlayHwnd_, &ps);
+            PaintOverlay(dc);
+            EndPaint(overlayHwnd_, &ps);
+            return 0;
+        }
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        default:
+            break;
+    }
+    return DefWindowProcW(overlayHwnd_, message, wParam, lParam);
 }
 
 LRESULT CandidateWindow::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
@@ -473,6 +1062,12 @@ LRESULT CandidateWindow::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
         case WM_ERASEBKGND:
             return 1;
+        case WM_TIMER:
+            if (wParam == kAnimationTimerId) {
+                TickAnimation();
+                return 0;
+            }
+            break;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(hwnd_, &ps);

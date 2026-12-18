@@ -2,8 +2,10 @@
 
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cwctype>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace conime_win {
@@ -15,6 +17,18 @@ constexpr wchar_t kCandidateFontSizeValue[] = L"CandidateFontSize";
 constexpr wchar_t kCandidateFontFamilyValue[] = L"CandidateFontFamily";
 constexpr wchar_t kCandidateBadgeColorValue[] = L"CandidateBadgeColor";
 constexpr wchar_t kShowVirtualKeyboardValue[] = L"ShowVirtualKeyboard";
+constexpr wchar_t kAnimationsEnabledValue[] = L"AnimationsEnabled";
+constexpr wchar_t kColumnFillDurationValue[] = L"ColumnFillDurationMs";
+constexpr wchar_t kRowFillDurationValue[] = L"RowFillDurationMs";
+constexpr wchar_t kColumnFillColorValue[] = L"ColumnFillColor";
+constexpr wchar_t kRowFillColorValue[] = L"RowFillColor";
+constexpr wchar_t kSelectionColorValue[] = L"SelectionColor";
+constexpr wchar_t kScaleDurationValue[] = L"ScaleDurationMs";
+constexpr wchar_t kScalePercentValue[] = L"ScalePercent";
+constexpr wchar_t kParabolaMinHeightValue[] = L"ParabolaMinHeight";
+constexpr wchar_t kParabolaMaxHeightValue[] = L"ParabolaMaxHeight";
+constexpr wchar_t kFlightBaseDurationValue[] = L"FlightBaseDurationMs";
+constexpr wchar_t kTypingSpeedInfluenceValue[] = L"TypingSpeedInfluence";
 constexpr wchar_t kSettingsChangedMessageName[] = L"ConimeSettingsChangedMessage";
 constexpr wchar_t kTrayMutexName[] = L"Local\\ConimeTraySingleton";
 
@@ -62,13 +76,21 @@ bool ReadDword(const wchar_t* name, DWORD& out) {
 }
 
 bool WriteValues(const AppSettings& settings, bool writeScript, bool writeFontSize,
-                 bool writeFontFamily, bool writeBadgeColor, bool writeVirtualKeyboard) {
+                 bool writeFontFamily, bool writeBadgeColor, bool writeVirtualKeyboard,
+                 bool writeAnimation) {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0,
                         KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
         return false;
     }
     bool ok = true;
+    auto writeDword = [&](const wchar_t* name, DWORD value) {
+        if (RegSetValueExW(key, name, 0, REG_DWORD,
+                           reinterpret_cast<const BYTE*>(&value), sizeof(value)) !=
+            ERROR_SUCCESS) {
+            ok = false;
+        }
+    };
     if (writeScript) {
         const std::wstring normalized = NormalizeScriptMode(settings.scriptMode);
         const DWORD bytes = static_cast<DWORD>((normalized.size() + 1) * sizeof(wchar_t));
@@ -111,6 +133,28 @@ bool WriteValues(const AppSettings& settings, bool writeScript, bool writeFontSi
             ok = false;
         }
     }
+    if (writeAnimation) {
+        AnimationSettings animation = settings.animation;
+        NormalizeAnimationSettings(animation);
+        writeDword(kAnimationsEnabledValue, animation.enabled ? 1u : 0u);
+        writeDword(kColumnFillDurationValue,
+                   static_cast<DWORD>(animation.columnFillDurationMs));
+        writeDword(kRowFillDurationValue,
+                   static_cast<DWORD>(animation.rowFillDurationMs));
+        writeDword(kColumnFillColorValue, static_cast<DWORD>(animation.columnFillColor));
+        writeDword(kRowFillColorValue, static_cast<DWORD>(animation.rowFillColor));
+        writeDword(kSelectionColorValue, static_cast<DWORD>(animation.selectionColor));
+        writeDword(kScaleDurationValue, static_cast<DWORD>(animation.scaleDurationMs));
+        writeDword(kScalePercentValue, static_cast<DWORD>(animation.scalePercent));
+        writeDword(kParabolaMinHeightValue,
+                   static_cast<DWORD>(animation.parabolaMinHeight));
+        writeDword(kParabolaMaxHeightValue,
+                   static_cast<DWORD>(animation.parabolaMaxHeight));
+        writeDword(kFlightBaseDurationValue,
+                   static_cast<DWORD>(animation.flightBaseDurationMs));
+        writeDword(kTypingSpeedInfluenceValue,
+                   static_cast<DWORD>(animation.typingSpeedInfluence));
+    }
     RegCloseKey(key);
     return ok;
 }
@@ -121,6 +165,60 @@ int ClampCandidateFontSize(int size) {
     if (size < kMinCandidateFontSize) return kMinCandidateFontSize;
     if (size > kMaxCandidateFontSize) return kMaxCandidateFontSize;
     return size;
+}
+
+int ClampFillDurationMs(int value) {
+    if (value < 0) return 0;
+    if (value > kMaxFillDurationMs) return kMaxFillDurationMs;
+    return value;
+}
+
+int ClampScaleDurationMs(int value) {
+    if (value < 0) return 0;
+    if (value > kMaxScaleDurationMs) return kMaxScaleDurationMs;
+    return value;
+}
+
+int ClampScalePercent(int value) {
+    if (value < kMinScalePercent) return kMinScalePercent;
+    if (value > kMaxScalePercent) return kMaxScalePercent;
+    return value;
+}
+
+int ClampParabolaHeight(int value) {
+    if (value < 0) return 0;
+    if (value > kMaxParabolaHeight) return kMaxParabolaHeight;
+    return value;
+}
+
+int ClampFlightDurationMs(int value) {
+    if (value < kMinFlightDurationMs) return kMinFlightDurationMs;
+    if (value > kMaxFlightDurationMs) return kMaxFlightDurationMs;
+    return value;
+}
+
+int ClampTypingSpeedInfluence(int value) {
+    if (value < 0) return 0;
+    if (value > kMaxTypingSpeedInfluence) return kMaxTypingSpeedInfluence;
+    return value;
+}
+
+void NormalizeAnimationSettings(AnimationSettings& settings) {
+    settings.columnFillDurationMs = ClampFillDurationMs(settings.columnFillDurationMs);
+    settings.rowFillDurationMs = ClampFillDurationMs(settings.rowFillDurationMs);
+    settings.columnFillColor = NormalizeCandidateBadgeColor(settings.columnFillColor);
+    settings.rowFillColor = NormalizeCandidateBadgeColor(settings.rowFillColor);
+    settings.selectionColor = NormalizeCandidateBadgeColor(settings.selectionColor);
+    settings.scaleDurationMs = ClampScaleDurationMs(settings.scaleDurationMs);
+    settings.scalePercent = ClampScalePercent(settings.scalePercent);
+    settings.parabolaMinHeight = ClampParabolaHeight(settings.parabolaMinHeight);
+    settings.parabolaMaxHeight = ClampParabolaHeight(settings.parabolaMaxHeight);
+    if (settings.parabolaMinHeight > settings.parabolaMaxHeight) {
+        std::swap(settings.parabolaMinHeight, settings.parabolaMaxHeight);
+    }
+    settings.flightBaseDurationMs = ClampFlightDurationMs(settings.flightBaseDurationMs);
+    settings.typingSpeedInfluence =
+        ClampTypingSpeedInfluence(settings.typingSpeedInfluence);
 }
 
 std::wstring NormalizeScriptMode(const std::wstring& value) {
@@ -173,6 +271,7 @@ AppSettings LoadSettings() {
     if (ReadDword(kShowVirtualKeyboardValue, showVirtualKeyboard)) {
         settings.showVirtualKeyboard = showVirtualKeyboard != 0;
     }
+    settings.animation = LoadAnimationSettings();
     return settings;
 }
 
@@ -201,38 +300,81 @@ bool LoadShowVirtualKeyboard() {
     return value != 0;
 }
 
+AnimationSettings LoadAnimationSettings() {
+    AnimationSettings settings;
+    DWORD value = 0;
+    if (ReadDword(kAnimationsEnabledValue, value)) settings.enabled = value != 0;
+    if (ReadDword(kColumnFillDurationValue, value)) {
+        settings.columnFillDurationMs = ClampFillDurationMs(static_cast<int>(value));
+    }
+    if (ReadDword(kRowFillDurationValue, value)) {
+        settings.rowFillDurationMs = ClampFillDurationMs(static_cast<int>(value));
+    }
+    if (ReadDword(kColumnFillColorValue, value)) {
+        settings.columnFillColor =
+            NormalizeCandidateBadgeColor(static_cast<COLORREF>(value));
+    }
+    if (ReadDword(kRowFillColorValue, value)) {
+        settings.rowFillColor = NormalizeCandidateBadgeColor(static_cast<COLORREF>(value));
+    }
+    if (ReadDword(kSelectionColorValue, value)) {
+        settings.selectionColor = NormalizeCandidateBadgeColor(static_cast<COLORREF>(value));
+    }
+    if (ReadDword(kScaleDurationValue, value)) {
+        settings.scaleDurationMs = ClampScaleDurationMs(static_cast<int>(value));
+    }
+    if (ReadDword(kScalePercentValue, value)) {
+        settings.scalePercent = ClampScalePercent(static_cast<int>(value));
+    }
+    if (ReadDword(kParabolaMinHeightValue, value)) {
+        settings.parabolaMinHeight = ClampParabolaHeight(static_cast<int>(value));
+    }
+    if (ReadDword(kParabolaMaxHeightValue, value)) {
+        settings.parabolaMaxHeight = ClampParabolaHeight(static_cast<int>(value));
+    }
+    if (ReadDword(kFlightBaseDurationValue, value)) {
+        settings.flightBaseDurationMs = ClampFlightDurationMs(static_cast<int>(value));
+    }
+    if (ReadDword(kTypingSpeedInfluenceValue, value)) {
+        settings.typingSpeedInfluence =
+            ClampTypingSpeedInfluence(static_cast<int>(value));
+    }
+    NormalizeAnimationSettings(settings);
+    return settings;
+}
+
 bool SaveScriptMode(const std::wstring& value) {
     AppSettings settings;
     settings.scriptMode = value;
-    return WriteValues(settings, true, false, false, false, false);
+    return WriteValues(settings, true, false, false, false, false, false);
 }
 
 bool SaveCandidateFontSize(int size) {
     AppSettings settings;
     settings.candidateFontSize = size;
-    return WriteValues(settings, false, true, false, false, false);
+    return WriteValues(settings, false, true, false, false, false, false);
 }
 
 bool SaveCandidateFontFamily(const std::wstring& family) {
     AppSettings settings;
     settings.candidateFontFamily = family;
-    return WriteValues(settings, false, false, true, false, false);
+    return WriteValues(settings, false, false, true, false, false, false);
 }
 
 bool SaveCandidateBadgeColor(COLORREF color) {
     AppSettings settings;
     settings.candidateBadgeColor = color;
-    return WriteValues(settings, false, false, false, true, false);
+    return WriteValues(settings, false, false, false, true, false, false);
 }
 
 bool SaveShowVirtualKeyboard(bool show) {
     AppSettings settings;
     settings.showVirtualKeyboard = show;
-    return WriteValues(settings, false, false, false, false, true);
+    return WriteValues(settings, false, false, false, false, true, false);
 }
 
 bool SaveSettings(const AppSettings& settings) {
-    return WriteValues(settings, true, true, true, true, true);
+    return WriteValues(settings, true, true, true, true, true, true);
 }
 
 UINT SettingsChangedMessage() {

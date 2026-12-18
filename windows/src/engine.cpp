@@ -721,6 +721,11 @@ void Engine::HandleBadgeDigit(uint32_t vk, EngineOutcome& out) {
     EngineOutcome commit = CommitAt(LocalIndexForBadge(column, row));
     commit.eaten = true;
     commit.badgeInput = true;
+    if (!commit.commitText.empty()) {
+        commit.badgeCommit = true;
+        commit.badgeColumn = column;
+        commit.badgeRow = row;
+    }
     out = commit;
 }
 

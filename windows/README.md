@@ -43,6 +43,7 @@
 - 标题左侧显示当前注音串（符号面板显示“符號”），右侧显示 `当前页/总页数`。
 - 每个候选格右上角以设置中的高亮色显示经纬角标：横向为经线 1–8（第一位），竖向为纬线 1–8（第二位），例如左上角为 `11`，第 1 列第 6 行为 `16`（默认 `#E53935`，选中格为白色）；颜色保存在 `HKCU\Software\Conime\IME\CandidateBadgeColor`。
 - 候选窗或符号面板显示时按住 `Shift` 输入两位经纬数字即可上屏对应项：例如按住 `Shift` 依次按 `1`、`6` 选中角标 `16`（经线 1、纬线 6，即第 1 列第 6 行）的候选；第一位 `1`–`8` 为经线，待输入第二位 `1`–`8` 纬线后立即上屏；`0`、`9`、未完成输入以及超出当前页实际项数的空格被吞掉并保持组合；松开 `Shift` 会清除未完成的第一位数字。
+- 按住 `Shift` 选字时带有可调的选字与上屏动效（见下节）：第一位数字自上而下用红色填充对应列，第二位数字自左至右用青色填充对应行，随后选中字变为蓝底白字并在 100 ms 内放大到 200%，再以随机高度的抛物线抛向输入光标位置并消失；打字越快，抛射速度越快。
 - 候选窗默认选中第 1 个候选；`Tab`：移到下一个候选，`Shift+Tab`：移到上一个候选，均按从左到右、从上到下循环（到达最后一个后再按回到第一个，反之亦然）。
 - 方向键 `↑ ↓ ← →`：在 64 格网格中移动选中项（`←/→` 为 ±1，`↑/↓` 为 ±8，边界处夹紧）。
 - `Space` 或 `Enter`：将当前选中候选上屏并结束组合；`Enter` 在空闲时透传给应用（换行/发送）。
@@ -52,6 +53,19 @@
 - 空闲时 `Space`、`Enter`、`Backspace`、`Esc`、`Tab` 和普通字符均透传给应用。
 - 鼠标左键点击候选窗中的任意候选或符号面板中的任意符号：直接上屏该项并关闭窗口（无需先按 Tab 选中）；点击空白处无效果。
 - 鼠标右键点击候选窗或符号面板：打开“Conime 设置”窗口；候选窗不会抢占宿主焦点。
+
+### 选字与上屏动效
+
+- 所有动效参数均可在“Conime 设置”中调整并即时生效（主开关关闭时恢复为直接选字/上屏，无填充与抛射动画），保存在 `HKCU\Software\Conime\IME`：
+  - `AnimationsEnabled`：是否启用选字与上屏动效（默认开启）。
+  - `ColumnFillColor` / `ColumnFillDurationMs`：第一位经纬数字的列填充颜色（默认红色 `#E53935`）与自上而下填充时长（默认 220 ms，0 为立即完成）。
+  - `RowFillColor` / `RowFillDurationMs`：第二位经纬数字的行填充颜色（默认青色 `#00BCD4`）与自左至右填充时长（默认 220 ms，0 为立即完成）。
+  - `SelectionColor`：选中格的蓝底颜色（默认蓝色 `#2F6BFF`，选中文字固定为白色）。
+  - `ScaleDurationMs` / `ScalePercent`：上屏时选中字蓝底白字放大到指定比例的时长（默认 100 ms、200%，放大比例范围 100–400%）。
+  - `ParabolaMinHeight` / `ParabolaMaxHeight`：抛物线抛射高度随机范围（默认 40–180 逻辑像素，96 DPI 基准，按高 DPI 缩放；若最低大于最高会自动交换）。
+  - `FlightBaseDurationMs`：慢速打字时的基础抛射时长（默认 420 ms，范围 100–2000 ms，数值越小越快）。
+  - `TypingSpeedInfluence`：打字速度对抛射速度的影响比例（默认 100%，范围 0–100%；设为 0 时抛射时长固定为基础时长，100% 且最快打字时抛射速度可达基础速度的 4 倍）。输入法会按最近按键间隔的滑动平均值估算打字速度。
+- 动效由原生 Win32/GDI 实现，不引入额外运行时：列/行填充和放大阶段绘制在候选窗网格上；抛射阶段使用独立的透明鼠标穿透置顶分层窗口渲染蓝底白字精灵，因此可以飞出候选窗范围并到达应用中的输入光标位置，最终缩小消失。新的组合、取消、失焦或窗口隐藏会立即结束并清理未完成的动效。
 
 ### 符号面板与标点
 
@@ -110,7 +124,9 @@
 - **候选字大小**：14–30 逻辑像素（96 DPI 基准，默认 21），滑块实时预览，候选窗格子与字体同步缩放。
 - **候选角标颜色**：点击“选择颜色…”打开系统调色板设置 8×8 候选格经纬角标的颜色（默认 `#E53935`），右侧色块实时预览。
 - **展示虚拟键盘**：复选框，开启后在候选窗上方显示虚拟键盘并按色表高亮按键（默认关闭）。
-- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode`、`CandidateFontSize`、`CandidateFontFamily`、`CandidateBadgeColor` 与 `ShowVirtualKeyboard`），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
+- **选字动效**：右侧分组可启用/关闭动效，设置列填充颜色与时长、行填充颜色与时长、选中蓝底颜色。
+- **上屏抛射动效**：右侧分组可设置放大时长与比例、抛物线最低/最高高度、抛射基础时长、打字速度影响比例。
+- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode`、`CandidateFontSize`、`CandidateFontFamily`、`CandidateBadgeColor`、`ShowVirtualKeyboard` 以及上列动效参数），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
 - 支持高 DPI 系统缩放；可用 `Tab` 在控件间切换，`Enter` 保存，`Esc` 关闭。
 
 ## 构建
@@ -218,10 +234,10 @@ windows/
   src/
     engine.h / engine.cpp     可移植注音输入状态机：缓冲、声调替换、自动上屏、
                               8×8 分页、Tab/方向键导航、鼠标点击直上屏、符号面板、标点、学习、简繁模式
-    settings.h / settings.cpp 设置注册表读写（ScriptMode、CandidateFontSize、CandidateFontFamily、CandidateBadgeColor、ShowVirtualKeyboard）、变更广播、打开设置与托盘助手
-    settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字体下拉、候选字大小滑块与预览、角标高亮色选择、虚拟键盘开关，单实例）
+    settings.h / settings.cpp 设置注册表读写（ScriptMode、CandidateFontSize、CandidateFontFamily、CandidateBadgeColor、ShowVirtualKeyboard 及选字/上屏动效参数）、变更广播、打开设置与托盘助手
+    settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字体下拉、候选字大小滑块与预览、角标高亮色选择、虚拟键盘开关、选字与上屏动效参数，单实例）
     tray_app.cpp              通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）
-    candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、左键点字上屏、右键打开设置）
+    candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、左键点字上屏、右键打开设置、行列填充/放大/抛物线抛射动效及透明分层抛射浮窗）
     virtual_keyboard.h/.cpp   原生 Win32/GDI 虚拟键盘窗口（完整 QWERTY + 注音标注、始终始终紧贴候选窗上方同宽无缝拼接、按键赤橙黄绿青蓝紫循环高亮、依次连线箭头与上屏重置）
     impl_api.h                壳与实现 DLL 的私有版本化 ABI（IConimeImpl 与导出函数类型）
     shell_service.h/.cpp      稳定壳 ShellTextService：TSF/COM 接收端、TSF sink 注册、IConimeImpl 转发、

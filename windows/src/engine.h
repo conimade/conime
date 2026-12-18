@@ -41,6 +41,9 @@ struct KeyInput {
 struct EngineOutcome {
     bool eaten = false;
     bool badgeInput = false;
+    bool badgeCommit = false;
+    int badgeColumn = 0;
+    int badgeRow = 0;
     uint32_t removedKey = 0;
     bool removedKeyStillUsed = false;
     uint32_t replacedKey = 0;
@@ -84,6 +87,7 @@ public:
     // row is latitude 1-8 (second digit), so badge "16" is column 1, row 6.
     // While Shift is held a first digit 1-8 stays pending until the second.
     bool HasPendingBadge() const { return badgeColumn_ > 0; }
+    int PendingBadgeColumn() const { return badgeColumn_; }
     void CancelPendingBadge() { badgeColumn_ = 0; }
     WindowState GetWindowState() const;
     void Reset();

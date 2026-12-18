@@ -6,6 +6,7 @@
 #include "settings.h"
 #include "tsf_guids.h"
 
+#include <algorithm>
 #include <new>
 #include <string>
 #include <utility>
@@ -189,10 +190,17 @@ HRESULT TextService::Activate(ITfThreadMgr* threadMgr, TfClientId clientId) {
         UpdateCandidateWindow();
     });
     window_.SetItemClickedCallback([this](int index) {
+        const WindowState before = engine_.GetWindowState();
         const EngineOutcome outcome = engine_.CommitAt(index);
         if (!outcome.eaten) return;
         if (!outcome.commitText.empty()) keyboard_.ResetHighlights();
+        if (!outcome.commitText.empty() && before.visible && outcome.newBuffer.empty()) {
+            window_.StartCommitAnimation(index, 0, 0, TypingSpeedFactor());
+        }
         RequestEdit(outcome.commitText, outcome.newBuffer, !outcome.newBuffer.empty());
+        if (window_.IsCommitAnimating()) {
+            window_.SetCommitAnimationTarget(hasAnchor_ ? &anchor_ : nullptr);
+        }
         UpdateCandidateWindow();
     });
     EnsureTrayRunning();
@@ -232,6 +240,8 @@ STDMETHODIMP TextService::Deactivate() {
     anchor_ = {};
     hasAnchor_ = false;
     for (bool& key : eatenKeys_) key = false;
+    lastTypingKeyMs_ = 0;
+    averageKeyIntervalMs_ = 300.0;
     return S_OK;
 }
 
@@ -289,12 +299,22 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
 
     if (context != nullptr) SetActiveContext(context);
 
+    const WindowState beforeState = engine_.GetWindowState();
+    const bool gridWasVisible = beforeState.visible;
+    const int previouslySelected = beforeState.selected;
     const std::wstring previousBuffer = engine_.Buffer();
     const EngineOutcome outcome = engine_.HandleKey(input);
     if (!outcome.eaten) return S_OK;
 
     if (input.vk < 256) eatenKeys_[input.vk] = true;
     *eaten = TRUE;
+
+    const bool isTypingKey =
+        input.vk != VK_BACK && input.vk != VK_ESCAPE && input.vk != VK_TAB &&
+        input.vk != VK_LEFT && input.vk != VK_RIGHT && input.vk != VK_UP &&
+        input.vk != VK_DOWN && input.vk != VK_PRIOR && input.vk != VK_NEXT;
+    if (!repeated && isTypingKey) RecordTypingKey();
+
     if (!outcome.commitText.empty()) {
         // A character was committed: clear the highlight trail and restart the
         // colour cycle at 赤. If this same key also starts a new syllable, it
@@ -315,6 +335,32 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         if (!outcome.badgeInput) keyboard_.Highlight(input.vk);
     }
 
+    // Badge selection animations. The first digit starts a top-to-bottom
+    // column fill; the second digit consumes it and starts the row fill /
+    // selection / launch sequence before the composition is removed.
+    if (!outcome.badgeInput) {
+        window_.CancelPendingSelection();
+    } else if (!outcome.badgeCommit) {
+        if (engine_.HasPendingBadge()) {
+            window_.StartColumnFill(engine_.PendingBadgeColumn());
+        } else {
+            window_.CancelPendingSelection();
+        }
+    }
+
+    if (!outcome.commitText.empty() && gridWasVisible && outcome.newBuffer.empty()) {
+        int animationIndex = previouslySelected;
+        int badgeColumn = 0;
+        int badgeRow = 0;
+        if (outcome.badgeCommit) {
+            badgeColumn = outcome.badgeColumn;
+            badgeRow = outcome.badgeRow;
+            animationIndex = LocalIndexForBadge(badgeColumn, badgeRow);
+        }
+        window_.StartCommitAnimation(animationIndex, badgeColumn, badgeRow,
+                                     TypingSpeedFactor());
+    }
+
     // Navigation keys (Tab/arrows/page keys) only move the highlight. Avoid
     // rewriting the composition for them, otherwise some hosts recompute the
     // caret rectangle and make the candidate window jump on every key press.
@@ -323,6 +369,9 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
                           (composition_ == nullptr && !outcome.newBuffer.empty());
     if (needEdit) {
         RequestEdit(outcome.commitText, outcome.newBuffer, !outcome.newBuffer.empty());
+    }
+    if (window_.IsCommitAnimating()) {
+        window_.SetCommitAnimationTarget(hasAnchor_ ? &anchor_ : nullptr);
     }
     UpdateCandidateWindow();
     return S_OK;
@@ -339,6 +388,7 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext* /*context*/, WPARAM wParam, LPARAM
     if (active_ && engine_.HasPendingBadge() &&
         (wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT)) {
         engine_.CancelPendingBadge();
+        window_.CancelPendingSelection();
     }
     return S_OK;
 }
@@ -616,9 +666,28 @@ void TextService::UpdateAnchor(ITfContext* context, TfEditCookie ec) {
     }
 }
 
+void TextService::RecordTypingKey() {
+    const ULONGLONG now = GetTickCount64();
+    if (lastTypingKeyMs_ != 0 && now > lastTypingKeyMs_) {
+        const double interval =
+            std::clamp(static_cast<double>(now - lastTypingKeyMs_), 20.0, 2000.0);
+        averageKeyIntervalMs_ = averageKeyIntervalMs_ * 0.65 + interval * 0.35;
+    }
+    lastTypingKeyMs_ = now;
+}
+
+double TextService::TypingSpeedFactor() const {
+    // Map the smoothed key interval to 0..1: slower than 450 ms is 0 (slow),
+    // 80 ms or faster is 1 (fast). Commit flight duration maps this to speed.
+    const double factor =
+        (450.0 - averageKeyIntervalMs_) / (450.0 - 80.0);
+    return std::clamp(factor, 0.0, 1.0);
+}
+
 void TextService::UpdateCandidateWindow() {
     if (!active_ || window_.hwnd() == nullptr) {
         engine_.CancelPendingBadge();
+        window_.CancelPendingSelection();
         window_.Hide();
         keyboard_.Hide();
         keyboard_.ResetHighlights();
@@ -628,10 +697,16 @@ void TextService::UpdateCandidateWindow() {
     const WindowState state = engine_.GetWindowState();
     if (!state.visible) {
         engine_.CancelPendingBadge();
-        window_.Hide();
         keyboard_.Hide();
         keyboard_.ResetHighlights();
         window_.SetJoinEdge(WindowJoinEdge::kNone);
+        if (window_.IsCommitAnimating()) {
+            // Keep the frozen candidate grid on screen while the commit
+            // animation finishes its row fill, scale-up and parabolic flight.
+            return;
+        }
+        window_.CancelPendingSelection();
+        window_.Hide();
         return;
     }
     // The virtual keyboard renders the composition/page header above its keys,

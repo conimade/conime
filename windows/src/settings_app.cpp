@@ -5,7 +5,9 @@
 #include "settings.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cwchar>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -28,6 +30,21 @@ constexpr int IDC_FONT_FAMILY = 1014;
 constexpr int IDC_VIRTUAL_KEYBOARD = 1015;
 constexpr int IDC_BADGE_COLOR = 1016;
 constexpr int IDC_BADGE_SWATCH = 1017;
+constexpr int IDC_ANIM_ENABLED = 1020;
+constexpr int IDC_COLUMN_COLOR = 1021;
+constexpr int IDC_COLUMN_SWATCH = 1022;
+constexpr int IDC_ROW_COLOR = 1023;
+constexpr int IDC_ROW_SWATCH = 1024;
+constexpr int IDC_SELECTION_COLOR = 1025;
+constexpr int IDC_SELECTION_SWATCH = 1026;
+constexpr int IDC_COLUMN_DURATION = 1027;
+constexpr int IDC_ROW_DURATION = 1028;
+constexpr int IDC_SCALE_DURATION = 1029;
+constexpr int IDC_SCALE_PERCENT = 1030;
+constexpr int IDC_PARABOLA_MIN = 1031;
+constexpr int IDC_PARABOLA_MAX = 1032;
+constexpr int IDC_FLIGHT_DURATION = 1033;
+constexpr int IDC_SPEED_INFLUENCE = 1034;
 
 int Scale(int value, int dpi) {
     return MulDiv(value, dpi, 96);
@@ -47,11 +64,32 @@ struct AppState {
     HWND virtualKeyboardCheck = nullptr;
     HWND badgeColorButton = nullptr;
     HWND badgeSwatch = nullptr;
+    HWND animEnabledCheck = nullptr;
+    HWND columnColorButton = nullptr;
+    HWND columnSwatch = nullptr;
+    HWND rowColorButton = nullptr;
+    HWND rowSwatch = nullptr;
+    HWND selectionColorButton = nullptr;
+    HWND selectionSwatch = nullptr;
+    HWND columnDurationEdit = nullptr;
+    HWND rowDurationEdit = nullptr;
+    HWND scaleDurationEdit = nullptr;
+    HWND scalePercentEdit = nullptr;
+    HWND parabolaMinEdit = nullptr;
+    HWND parabolaMaxEdit = nullptr;
+    HWND flightDurationEdit = nullptr;
+    HWND speedInfluenceEdit = nullptr;
     HWND status = nullptr;
     HFONT uiFont = nullptr;
     HFONT previewFont = nullptr;
     HBRUSH badgeBrush = nullptr;
+    HBRUSH columnBrush = nullptr;
+    HBRUSH rowBrush = nullptr;
+    HBRUSH selectionBrush = nullptr;
     COLORREF badgeColor = kDefaultCandidateBadgeColor;
+    COLORREF columnFillColor = kDefaultColumnFillColor;
+    COLORREF rowFillColor = kDefaultRowFillColor;
+    COLORREF selectionColor = kDefaultSelectionColor;
     COLORREF customColors[16] = {};
     int dpi = 96;
     std::vector<std::wstring> fontFamilies;
@@ -133,38 +171,84 @@ void PopulateFontFamilies(const std::wstring& selected) {
     SendMessageW(g_app.fontCombo, CB_SETCURSEL, static_cast<WPARAM>(selectedIndex), 0);
 }
 
-std::wstring BadgeColorText(COLORREF color) {
+std::wstring ColorText(COLORREF color) {
     wchar_t buffer[16] = {};
     swprintf_s(buffer, L"#%02X%02X%02X", GetRValue(color), GetGValue(color),
                GetBValue(color));
     return buffer;
 }
 
-void UpdateBadgeSwatch() {
-    if (g_app.badgeSwatch != nullptr) {
-        const std::wstring text = BadgeColorText(g_app.badgeColor);
-        SetWindowTextW(g_app.badgeSwatch, text.c_str());
+void UpdateSwatch(HWND swatch, HBRUSH& brush, COLORREF color) {
+    if (swatch != nullptr) {
+        const std::wstring text = ColorText(color);
+        SetWindowTextW(swatch, text.c_str());
     }
-    if (g_app.badgeBrush != nullptr) {
-        DeleteObject(g_app.badgeBrush);
-        g_app.badgeBrush = nullptr;
+    if (brush != nullptr) {
+        DeleteObject(brush);
+        brush = nullptr;
     }
-    g_app.badgeBrush = CreateSolidBrush(g_app.badgeColor);
-    if (g_app.badgeSwatch != nullptr) {
-        InvalidateRect(g_app.badgeSwatch, nullptr, TRUE);
-    }
+    brush = CreateSolidBrush(color);
+    if (swatch != nullptr) InvalidateRect(swatch, nullptr, TRUE);
 }
 
-void ChooseBadgeColor(HWND owner) {
+void UpdateBadgeSwatch() {
+    UpdateSwatch(g_app.badgeSwatch, g_app.badgeBrush, g_app.badgeColor);
+}
+
+void UpdateAnimationSwatches() {
+    UpdateSwatch(g_app.columnSwatch, g_app.columnBrush, g_app.columnFillColor);
+    UpdateSwatch(g_app.rowSwatch, g_app.rowBrush, g_app.rowFillColor);
+    UpdateSwatch(g_app.selectionSwatch, g_app.selectionBrush, g_app.selectionColor);
+}
+
+bool ChooseColorFor(HWND owner, COLORREF& color) {
     CHOOSECOLORW chooser{};
     chooser.lStructSize = sizeof(chooser);
     chooser.hwndOwner = owner;
-    chooser.rgbResult = g_app.badgeColor;
+    chooser.rgbResult = color;
     chooser.lpCustColors = g_app.customColors;
     chooser.Flags = CC_FULLOPEN | CC_RGBINIT;
-    if (!ChooseColorW(&chooser)) return;
-    g_app.badgeColor = NormalizeCandidateBadgeColor(chooser.rgbResult);
-    UpdateBadgeSwatch();
+    if (!ChooseColorW(&chooser)) return false;
+    color = NormalizeCandidateBadgeColor(chooser.rgbResult);
+    return true;
+}
+
+void ChooseBadgeColor(HWND owner) {
+    if (ChooseColorFor(owner, g_app.badgeColor)) UpdateBadgeSwatch();
+}
+
+void ChooseColumnColor(HWND owner) {
+    if (ChooseColorFor(owner, g_app.columnFillColor)) {
+        UpdateSwatch(g_app.columnSwatch, g_app.columnBrush, g_app.columnFillColor);
+    }
+}
+
+void ChooseRowColor(HWND owner) {
+    if (ChooseColorFor(owner, g_app.rowFillColor)) {
+        UpdateSwatch(g_app.rowSwatch, g_app.rowBrush, g_app.rowFillColor);
+    }
+}
+
+void ChooseSelectionColor(HWND owner) {
+    if (ChooseColorFor(owner, g_app.selectionColor)) {
+        UpdateSwatch(g_app.selectionSwatch, g_app.selectionBrush, g_app.selectionColor);
+    }
+}
+
+int ReadEditInt(HWND edit, int fallback) {
+    if (edit == nullptr) return fallback;
+    wchar_t buffer[32] = {};
+    GetWindowTextW(edit, buffer, static_cast<int>(std::size(buffer)));
+    wchar_t* end = nullptr;
+    const long value = wcstol(buffer, &end, 10);
+    if (end == buffer) return fallback;
+    return static_cast<int>(value);
+}
+
+void SetEditInt(HWND edit, int value) {
+    if (edit == nullptr) return;
+    const std::wstring text = std::to_wstring(value);
+    SetWindowTextW(edit, text.c_str());
 }
 
 void UpdatePreview() {
@@ -200,6 +284,30 @@ void SaveCurrentSettings() {
     settings.showVirtualKeyboard =
         g_app.virtualKeyboardCheck != nullptr &&
         SendMessageW(g_app.virtualKeyboardCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    AnimationSettings animation;
+    animation.enabled = g_app.animEnabledCheck == nullptr ||
+                        SendMessageW(g_app.animEnabledCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    animation.columnFillDurationMs = ClampFillDurationMs(
+        ReadEditInt(g_app.columnDurationEdit, kDefaultColumnFillDurationMs));
+    animation.rowFillDurationMs = ClampFillDurationMs(
+        ReadEditInt(g_app.rowDurationEdit, kDefaultRowFillDurationMs));
+    animation.columnFillColor = g_app.columnFillColor;
+    animation.rowFillColor = g_app.rowFillColor;
+    animation.selectionColor = g_app.selectionColor;
+    animation.scaleDurationMs =
+        ClampScaleDurationMs(ReadEditInt(g_app.scaleDurationEdit, kDefaultScaleDurationMs));
+    animation.scalePercent =
+        ClampScalePercent(ReadEditInt(g_app.scalePercentEdit, kDefaultScalePercent));
+    animation.parabolaMinHeight = ClampParabolaHeight(
+        ReadEditInt(g_app.parabolaMinEdit, kDefaultParabolaMinHeight));
+    animation.parabolaMaxHeight = ClampParabolaHeight(
+        ReadEditInt(g_app.parabolaMaxEdit, kDefaultParabolaMaxHeight));
+    animation.flightBaseDurationMs = ClampFlightDurationMs(
+        ReadEditInt(g_app.flightDurationEdit, kDefaultFlightBaseDurationMs));
+    animation.typingSpeedInfluence = ClampTypingSpeedInfluence(
+        ReadEditInt(g_app.speedInfluenceEdit, kDefaultTypingSpeedInfluence));
+    NormalizeAnimationSettings(animation);
+    settings.animation = animation;
     if (SaveSettings(settings)) {
         NotifySettingsChanged();
         SetWindowTextW(g_app.status, L"已保存，设置立即生效。");
@@ -222,6 +330,7 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
         return control;
     };
 
+    // Left column: existing script mode and candidate appearance settings.
     add(L"BUTTON", L"中文简繁模式", BS_GROUPBOX, 0, 16, 12, 448, 132);
     g_app.radioSc = add(L"BUTTON", L"简体（候选显示简体，上屏简体）",
                         BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
@@ -261,9 +370,65 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
     g_app.virtualKeyboardCheck = add(
         L"BUTTON", L"展示虚拟键盘（候选窗上方显示按键，按键按色表循环高亮）",
         BS_AUTOCHECKBOX | WS_TABSTOP, IDC_VIRTUAL_KEYBOARD, 30, 414, 420, 24);
-    g_app.status = add(L"STATIC", L"设置保存后立即生效。", SS_LEFT, IDC_STATUS, 16, 444, 448, 22);
-    add(L"BUTTON", L"保存", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 278, 476, 88, 30);
-    add(L"BUTTON", L"关闭", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 376, 476, 88, 30);
+
+    // Right column: selection grid fills and commit launch animation.
+    add(L"BUTTON", L"选字动效", BS_GROUPBOX, 0, 476, 12, 228, 190);
+    g_app.animEnabledCheck = add(
+        L"BUTTON", L"启用选字与上屏动效",
+        BS_AUTOCHECKBOX | WS_TABSTOP, IDC_ANIM_ENABLED, 490, 36, 204, 22);
+
+    add(L"STATIC", L"列填充颜色：", SS_LEFT, 0, 490, 66, 84, 18);
+    g_app.columnColorButton = add(L"BUTTON", L"选择…", BS_PUSHBUTTON | WS_TABSTOP,
+                                  IDC_COLUMN_COLOR, 576, 61, 52, 24);
+    g_app.columnSwatch = add(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | WS_BORDER,
+                             IDC_COLUMN_SWATCH, 634, 63, 62, 20);
+
+    add(L"STATIC", L"列填充时长(ms)：", SS_LEFT, 0, 490, 92, 112, 18);
+    g_app.columnDurationEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
+                                   IDC_COLUMN_DURATION, 606, 88, 58, 22);
+
+    add(L"STATIC", L"行填充颜色：", SS_LEFT, 0, 490, 115, 84, 18);
+    g_app.rowColorButton = add(L"BUTTON", L"选择…", BS_PUSHBUTTON | WS_TABSTOP,
+                               IDC_ROW_COLOR, 576, 110, 52, 24);
+    g_app.rowSwatch = add(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | WS_BORDER,
+                          IDC_ROW_SWATCH, 634, 112, 62, 20);
+
+    add(L"STATIC", L"行填充时长(ms)：", SS_LEFT, 0, 490, 141, 112, 18);
+    g_app.rowDurationEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
+                                IDC_ROW_DURATION, 606, 137, 58, 22);
+
+    add(L"STATIC", L"选中底色：", SS_LEFT, 0, 490, 165, 84, 18);
+    g_app.selectionColorButton = add(L"BUTTON", L"选择…", BS_PUSHBUTTON | WS_TABSTOP,
+                                     IDC_SELECTION_COLOR, 576, 160, 52, 24);
+    g_app.selectionSwatch = add(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | WS_BORDER,
+                                IDC_SELECTION_SWATCH, 634, 162, 62, 20);
+
+    add(L"BUTTON", L"上屏抛射动效", BS_GROUPBOX, 0, 476, 206, 228, 288);
+    add(L"STATIC", L"放大时长(ms)：", SS_LEFT, 0, 490, 236, 118, 18);
+    g_app.scaleDurationEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
+                                  IDC_SCALE_DURATION, 610, 232, 80, 22);
+    add(L"STATIC", L"放大比例(%)：", SS_LEFT, 0, 490, 264, 118, 18);
+    g_app.scalePercentEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
+                                 IDC_SCALE_PERCENT, 610, 260, 80, 22);
+    add(L"STATIC", L"抛物最低高度(px)：", SS_LEFT, 0, 490, 292, 136, 18);
+    g_app.parabolaMinEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
+                                IDC_PARABOLA_MIN, 630, 288, 60, 22);
+    add(L"STATIC", L"抛物最高高度(px)：", SS_LEFT, 0, 490, 320, 136, 18);
+    g_app.parabolaMaxEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
+                                IDC_PARABOLA_MAX, 630, 316, 60, 22);
+    add(L"STATIC", L"抛射基础时长(ms)：", SS_LEFT, 0, 490, 348, 136, 18);
+    g_app.flightDurationEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
+                                   IDC_FLIGHT_DURATION, 630, 344, 60, 22);
+    add(L"STATIC", L"打字速度影响(%)：", SS_LEFT, 0, 490, 376, 136, 18);
+    g_app.speedInfluenceEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
+                                   IDC_SPEED_INFLUENCE, 630, 372, 60, 22);
+    add(L"STATIC",
+        L"说明：打字越快，抛射越快；影响设为 0 时抛射速度固定。抛射高度在最低与最高之间随机。",
+        SS_LEFT, 0, 490, 404, 204, 76);
+
+    g_app.status = add(L"STATIC", L"设置保存后立即生效。", SS_LEFT, IDC_STATUS, 16, 534, 488, 22);
+    add(L"BUTTON", L"保存", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 520, 528, 88, 30);
+    add(L"BUTTON", L"关闭", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 616, 528, 88, 30);
 
     if (g_app.slider != nullptr) {
         SendMessageW(g_app.slider, TBM_SETRANGE, TRUE,
@@ -286,8 +451,25 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
         SendMessageW(g_app.virtualKeyboardCheck, BM_SETCHECK,
                      initial.showVirtualKeyboard ? BST_CHECKED : BST_UNCHECKED, 0);
     }
+    if (g_app.animEnabledCheck != nullptr) {
+        SendMessageW(g_app.animEnabledCheck, BM_SETCHECK,
+                     initial.animation.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    SetEditInt(g_app.columnDurationEdit, initial.animation.columnFillDurationMs);
+    SetEditInt(g_app.rowDurationEdit, initial.animation.rowFillDurationMs);
+    SetEditInt(g_app.scaleDurationEdit, initial.animation.scaleDurationMs);
+    SetEditInt(g_app.scalePercentEdit, initial.animation.scalePercent);
+    SetEditInt(g_app.parabolaMinEdit, initial.animation.parabolaMinHeight);
+    SetEditInt(g_app.parabolaMaxEdit, initial.animation.parabolaMaxHeight);
+    SetEditInt(g_app.flightDurationEdit, initial.animation.flightBaseDurationMs);
+    SetEditInt(g_app.speedInfluenceEdit, initial.animation.typingSpeedInfluence);
+
     g_app.badgeColor = NormalizeCandidateBadgeColor(initial.candidateBadgeColor);
+    g_app.columnFillColor = NormalizeCandidateBadgeColor(initial.animation.columnFillColor);
+    g_app.rowFillColor = NormalizeCandidateBadgeColor(initial.animation.rowFillColor);
+    g_app.selectionColor = NormalizeCandidateBadgeColor(initial.animation.selectionColor);
     UpdateBadgeSwatch();
+    UpdateAnimationSwatches();
     UpdatePreview();
 }
 
@@ -309,6 +491,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 DeleteObject(g_app.badgeBrush);
                 g_app.badgeBrush = nullptr;
             }
+            if (g_app.columnBrush != nullptr) {
+                DeleteObject(g_app.columnBrush);
+                g_app.columnBrush = nullptr;
+            }
+            if (g_app.rowBrush != nullptr) {
+                DeleteObject(g_app.rowBrush);
+                g_app.rowBrush = nullptr;
+            }
+            if (g_app.selectionBrush != nullptr) {
+                DeleteObject(g_app.selectionBrush);
+                g_app.selectionBrush = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
         case WM_COMMAND: {
@@ -323,6 +517,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             }
             if (id == IDC_BADGE_COLOR && HIWORD(wParam) == BN_CLICKED) {
                 ChooseBadgeColor(hwnd);
+                return 0;
+            }
+            if (id == IDC_COLUMN_COLOR && HIWORD(wParam) == BN_CLICKED) {
+                ChooseColumnColor(hwnd);
+                return 0;
+            }
+            if (id == IDC_ROW_COLOR && HIWORD(wParam) == BN_CLICKED) {
+                ChooseRowColor(hwnd);
+                return 0;
+            }
+            if (id == IDC_SELECTION_COLOR && HIWORD(wParam) == BN_CLICKED) {
+                ChooseSelectionColor(hwnd);
                 return 0;
             }
             if (id == IDOK) {
@@ -348,16 +554,36 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 SetBkColor(dc, RGB(255, 255, 255));
                 return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
             }
-            if (control != nullptr && GetDlgCtrlID(control) == IDC_BADGE_SWATCH &&
-                g_app.badgeBrush != nullptr) {
-                const int luminance = (GetRValue(g_app.badgeColor) * 299 +
-                                       GetGValue(g_app.badgeColor) * 587 +
-                                       GetBValue(g_app.badgeColor) * 114) /
-                                      1000;
-                SetBkMode(dc, OPAQUE);
-                SetBkColor(dc, g_app.badgeColor);
-                SetTextColor(dc, luminance > 150 ? RGB(0, 0, 0) : RGB(255, 255, 255));
-                return reinterpret_cast<LRESULT>(g_app.badgeBrush);
+            if (control != nullptr) {
+                const int id = GetDlgCtrlID(control);
+                COLORREF swatchColor = 0;
+                HBRUSH swatchBrush = nullptr;
+                bool isSwatch = true;
+                if (id == IDC_BADGE_SWATCH) {
+                    swatchColor = g_app.badgeColor;
+                    swatchBrush = g_app.badgeBrush;
+                } else if (id == IDC_COLUMN_SWATCH) {
+                    swatchColor = g_app.columnFillColor;
+                    swatchBrush = g_app.columnBrush;
+                } else if (id == IDC_ROW_SWATCH) {
+                    swatchColor = g_app.rowFillColor;
+                    swatchBrush = g_app.rowBrush;
+                } else if (id == IDC_SELECTION_SWATCH) {
+                    swatchColor = g_app.selectionColor;
+                    swatchBrush = g_app.selectionBrush;
+                } else {
+                    isSwatch = false;
+                }
+                if (isSwatch && swatchBrush != nullptr) {
+                    const int luminance = (GetRValue(swatchColor) * 299 +
+                                           GetGValue(swatchColor) * 587 +
+                                           GetBValue(swatchColor) * 114) /
+                                          1000;
+                    SetBkMode(dc, OPAQUE);
+                    SetBkColor(dc, swatchColor);
+                    SetTextColor(dc, luminance > 150 ? RGB(0, 0, 0) : RGB(255, 255, 255));
+                    return reinterpret_cast<LRESULT>(swatchBrush);
+                }
             }
             SetBkMode(dc, TRANSPARENT);
             return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
@@ -428,7 +654,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if (RegisterClassExW(&wc) == 0) return 1;
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rect{0, 0, Scale(480, g_app.dpi), Scale(528, g_app.dpi)};
+    RECT rect{0, 0, Scale(720, g_app.dpi), Scale(576, g_app.dpi)};
     AdjustWindowRectEx(&rect, style, FALSE, 0);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);

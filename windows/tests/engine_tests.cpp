@@ -78,6 +78,41 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(NextVirtualKeyColor(7) == 0);
     CHECK(NormalizeCandidateBadgeColor(RGB(1, 2, 3)) == RGB(1, 2, 3));
     CHECK((NormalizeCandidateBadgeColor(0xAA123456u) & 0xFF000000u) == 0);
+    CHECK(ClampFillDurationMs(-5) == 0);
+    CHECK(ClampFillDurationMs(99999) == kMaxFillDurationMs);
+    CHECK(ClampScaleDurationMs(100) == 100);
+    CHECK(ClampScalePercent(10) == kMinScalePercent);
+    CHECK(ClampScalePercent(999) == kMaxScalePercent);
+    CHECK(ClampParabolaHeight(-1) == 0);
+    CHECK(ClampParabolaHeight(9999) == kMaxParabolaHeight);
+    CHECK(ClampFlightDurationMs(0) == kMinFlightDurationMs);
+    CHECK(ClampFlightDurationMs(9999) == kMaxFlightDurationMs);
+    CHECK(ClampTypingSpeedInfluence(150) == kMaxTypingSpeedInfluence);
+    {
+        AnimationSettings animation;
+        animation.columnFillDurationMs = -1;
+        animation.rowFillDurationMs = 5000;
+        animation.columnFillColor = 0xFF112233u;
+        animation.rowFillColor = 0xFF445566u;
+        animation.selectionColor = 0xFF778899u;
+        animation.scaleDurationMs = 9999;
+        animation.scalePercent = 1;
+        animation.parabolaMinHeight = 600;
+        animation.parabolaMaxHeight = 100;
+        animation.flightBaseDurationMs = 1;
+        animation.typingSpeedInfluence = 500;
+        NormalizeAnimationSettings(animation);
+        CHECK(animation.columnFillDurationMs == 0);
+        CHECK(animation.rowFillDurationMs == kMaxFillDurationMs);
+        CHECK(animation.columnFillColor == 0x00112233u);
+        CHECK(animation.rowFillColor == 0x00445566u);
+        CHECK(animation.selectionColor == 0x00778899u);
+        CHECK(animation.scaleDurationMs == kMaxScaleDurationMs);
+        CHECK(animation.scalePercent == kMinScalePercent);
+        CHECK(animation.parabolaMinHeight == 100 && animation.parabolaMaxHeight == 600);
+        CHECK(animation.flightBaseDurationMs == kMinFlightDurationMs);
+        CHECK(animation.typingSpeedInfluence == kMaxTypingSpeedInfluence);
+    }
     {
         VirtualKeyboard keyboard;
         CHECK(keyboard.Highlight('1'));
@@ -353,6 +388,8 @@ int wmain(int argc, wchar_t** argv) {
             out = engine.HandleKey(Key('6', true));
             CHECK(out.eaten);
             CHECK(out.badgeInput);
+            CHECK(out.badgeCommit);
+            CHECK(out.badgeColumn == 1 && out.badgeRow == 6);
             CHECK(out.commitText == item16);
             CHECK(!engine.IsComposing());
             CHECK(!engine.HasPendingBadge());
