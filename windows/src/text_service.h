@@ -109,6 +109,7 @@ private:
     void UpdateAnchor(ITfContext* context, TfEditCookie ec);
     void UpdateCandidateWindow();
     void UpdateVirtualKeyboard(const WindowState& state);
+    void CommitPendingEdit();
     void RecordTypingKey();
     double TypingSpeedFactor() const;
 
@@ -126,6 +127,10 @@ private:
     bool eatenKeys_[256] = {};
     ULONGLONG lastTypingKeyMs_ = 0;
     double averageKeyIntervalMs_ = 300.0;
+    bool pendingCommitActive_ = false;
+    std::wstring pendingCommitText_;
+    std::wstring pendingCommitBuffer_;
+    bool pendingCommitHasBuffer_ = false;
 };
 
 }  // namespace conime_win

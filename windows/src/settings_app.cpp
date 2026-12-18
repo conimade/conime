@@ -45,6 +45,7 @@ constexpr int IDC_PARABOLA_MIN = 1031;
 constexpr int IDC_PARABOLA_MAX = 1032;
 constexpr int IDC_FLIGHT_DURATION = 1033;
 constexpr int IDC_SPEED_INFLUENCE = 1034;
+constexpr int IDC_COMMIT_DELAY = 1035;
 
 int Scale(int value, int dpi) {
     return MulDiv(value, dpi, 96);
@@ -73,6 +74,7 @@ struct AppState {
     HWND selectionSwatch = nullptr;
     HWND columnDurationEdit = nullptr;
     HWND rowDurationEdit = nullptr;
+    HWND commitDelayEdit = nullptr;
     HWND scaleDurationEdit = nullptr;
     HWND scalePercentEdit = nullptr;
     HWND parabolaMinEdit = nullptr;
@@ -294,6 +296,8 @@ void SaveCurrentSettings() {
     animation.columnFillColor = g_app.columnFillColor;
     animation.rowFillColor = g_app.rowFillColor;
     animation.selectionColor = g_app.selectionColor;
+    animation.commitDelayMs =
+        ClampCommitDelayMs(ReadEditInt(g_app.commitDelayEdit, kDefaultCommitDelayMs));
     animation.scaleDurationMs =
         ClampScaleDurationMs(ReadEditInt(g_app.scaleDurationEdit, kDefaultScaleDurationMs));
     animation.scalePercent =
@@ -403,28 +407,31 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
     g_app.selectionSwatch = add(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | WS_BORDER,
                                 IDC_SELECTION_SWATCH, 634, 162, 62, 20);
 
-    add(L"BUTTON", L"上屏抛射动效", BS_GROUPBOX, 0, 476, 206, 228, 288);
-    add(L"STATIC", L"放大时长(ms)：", SS_LEFT, 0, 490, 236, 118, 18);
+    add(L"BUTTON", L"上屏抛射动效", BS_GROUPBOX, 0, 476, 206, 228, 306);
+    add(L"STATIC", L"选字后上屏延迟(ms)：", SS_LEFT, 0, 490, 236, 136, 18);
+    g_app.commitDelayEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
+                                IDC_COMMIT_DELAY, 630, 232, 60, 22);
+    add(L"STATIC", L"放大时长(ms)：", SS_LEFT, 0, 490, 264, 118, 18);
     g_app.scaleDurationEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
-                                  IDC_SCALE_DURATION, 610, 232, 80, 22);
-    add(L"STATIC", L"放大比例(%)：", SS_LEFT, 0, 490, 264, 118, 18);
+                                  IDC_SCALE_DURATION, 610, 260, 80, 22);
+    add(L"STATIC", L"放大比例(%)：", SS_LEFT, 0, 490, 292, 118, 18);
     g_app.scalePercentEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
-                                 IDC_SCALE_PERCENT, 610, 260, 80, 22);
-    add(L"STATIC", L"抛物最低高度(px)：", SS_LEFT, 0, 490, 292, 136, 18);
+                                 IDC_SCALE_PERCENT, 610, 288, 80, 22);
+    add(L"STATIC", L"抛物最低高度(px)：", SS_LEFT, 0, 490, 320, 136, 18);
     g_app.parabolaMinEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
-                                IDC_PARABOLA_MIN, 630, 288, 60, 22);
-    add(L"STATIC", L"抛物最高高度(px)：", SS_LEFT, 0, 490, 320, 136, 18);
+                                IDC_PARABOLA_MIN, 630, 316, 60, 22);
+    add(L"STATIC", L"抛物最高高度(px)：", SS_LEFT, 0, 490, 348, 136, 18);
     g_app.parabolaMaxEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
-                                IDC_PARABOLA_MAX, 630, 316, 60, 22);
-    add(L"STATIC", L"抛射基础时长(ms)：", SS_LEFT, 0, 490, 348, 136, 18);
+                                IDC_PARABOLA_MAX, 630, 344, 60, 22);
+    add(L"STATIC", L"抛射基础时长(ms)：", SS_LEFT, 0, 490, 376, 136, 18);
     g_app.flightDurationEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
-                                   IDC_FLIGHT_DURATION, 630, 344, 60, 22);
-    add(L"STATIC", L"打字速度影响(%)：", SS_LEFT, 0, 490, 376, 136, 18);
+                                   IDC_FLIGHT_DURATION, 630, 372, 60, 22);
+    add(L"STATIC", L"打字速度影响(%)：", SS_LEFT, 0, 490, 404, 136, 18);
     g_app.speedInfluenceEdit = add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP,
-                                   IDC_SPEED_INFLUENCE, 630, 372, 60, 22);
+                                   IDC_SPEED_INFLUENCE, 630, 400, 60, 22);
     add(L"STATIC",
-        L"说明：打字越快，抛射越快；影响设为 0 时抛射速度固定。抛射高度在最低与最高之间随机。",
-        SS_LEFT, 0, 490, 404, 204, 76);
+        L"说明：SHIFT 选字后先停留指定延迟再上屏；打字越快抛射越快，影响为 0 时速度固定；抛射高度在最低与最高之间随机。",
+        SS_LEFT, 0, 490, 432, 204, 72);
 
     g_app.status = add(L"STATIC", L"设置保存后立即生效。", SS_LEFT, IDC_STATUS, 16, 534, 488, 22);
     add(L"BUTTON", L"保存", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 520, 528, 88, 30);
@@ -457,6 +464,7 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
     }
     SetEditInt(g_app.columnDurationEdit, initial.animation.columnFillDurationMs);
     SetEditInt(g_app.rowDurationEdit, initial.animation.rowFillDurationMs);
+    SetEditInt(g_app.commitDelayEdit, initial.animation.commitDelayMs);
     SetEditInt(g_app.scaleDurationEdit, initial.animation.scaleDurationMs);
     SetEditInt(g_app.scalePercentEdit, initial.animation.scalePercent);
     SetEditInt(g_app.parabolaMinEdit, initial.animation.parabolaMinHeight);

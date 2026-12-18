@@ -80,6 +80,10 @@ int wmain(int argc, wchar_t** argv) {
     CHECK((NormalizeCandidateBadgeColor(0xAA123456u) & 0xFF000000u) == 0);
     CHECK(ClampFillDurationMs(-5) == 0);
     CHECK(ClampFillDurationMs(99999) == kMaxFillDurationMs);
+    CHECK(ClampCommitDelayMs(-1) == 0);
+    CHECK(ClampCommitDelayMs(350) == 350);
+    CHECK(ClampCommitDelayMs(99999) == kMaxCommitDelayMs);
+    CHECK(kDefaultCommitDelayMs == 350);
     CHECK(ClampScaleDurationMs(100) == 100);
     CHECK(ClampScalePercent(10) == kMinScalePercent);
     CHECK(ClampScalePercent(999) == kMaxScalePercent);
@@ -95,6 +99,7 @@ int wmain(int argc, wchar_t** argv) {
         animation.columnFillColor = 0xFF112233u;
         animation.rowFillColor = 0xFF445566u;
         animation.selectionColor = 0xFF778899u;
+        animation.commitDelayMs = 99999;
         animation.scaleDurationMs = 9999;
         animation.scalePercent = 1;
         animation.parabolaMinHeight = 600;
@@ -107,6 +112,7 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(animation.columnFillColor == 0x00112233u);
         CHECK(animation.rowFillColor == 0x00445566u);
         CHECK(animation.selectionColor == 0x00778899u);
+        CHECK(animation.commitDelayMs == kMaxCommitDelayMs);
         CHECK(animation.scaleDurationMs == kMaxScaleDurationMs);
         CHECK(animation.scalePercent == kMinScalePercent);
         CHECK(animation.parabolaMinHeight == 100 && animation.parabolaMaxHeight == 600);

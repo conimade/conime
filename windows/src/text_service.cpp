@@ -189,6 +189,7 @@ HRESULT TextService::Activate(ITfThreadMgr* threadMgr, TfClientId clientId) {
         engine_.ReloadScriptMode();
         UpdateCandidateWindow();
     });
+    window_.SetCommitDelayCallback([this]() { CommitPendingEdit(); });
     window_.SetItemClickedCallback([this](int index) {
         const WindowState before = engine_.GetWindowState();
         const EngineOutcome outcome = engine_.CommitAt(index);
@@ -217,6 +218,7 @@ STDMETHODIMP_(BOOL) TextService::IsComposing() {
 STDMETHODIMP TextService::Deactivate() {
     if (!active_ && threadMgr_ == nullptr) return S_OK;
     active_ = false;
+    CommitPendingEdit();
 
     if (composition_ != nullptr && context_ != nullptr &&
         clientId_ != TF_CLIENTID_NULL) {
@@ -228,6 +230,7 @@ STDMETHODIMP TextService::Deactivate() {
     context_.Reset();
     window_.SetSettingsChangedCallback(nullptr);
     window_.SetItemClickedCallback(nullptr);
+    window_.SetCommitDelayCallback(nullptr);
     window_.Hide();
     keyboard_.Hide();
     keyboard_.ResetHighlights();
@@ -249,6 +252,7 @@ STDMETHODIMP TextService::Deactivate() {
 
 STDMETHODIMP TextService::OnSetFocus(BOOL foreground) {
     if (!foreground) {
+        CommitPendingEdit();
         engine_.CancelPendingBadge();
         window_.Hide();
         keyboard_.Hide();
@@ -283,6 +287,9 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     *eaten = FALSE;
     if (!active_ || !engine_.IsInitialized()) return S_OK;
 
+    // A previous SHIFT selection may still be waiting out its pre-commit
+    // delay; apply it before processing the new key so text stays in order.
+    CommitPendingEdit();
     engine_.ReloadScriptMode();
     const KeyInput input = BuildKeyInput(wParam);
     if (!engine_.CanHandle(input)) return S_OK;
@@ -348,6 +355,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         }
     }
 
+    bool deferredCommit = false;
     if (!outcome.commitText.empty() && gridWasVisible && outcome.newBuffer.empty()) {
         int animationIndex = previouslySelected;
         int badgeColumn = 0;
@@ -357,8 +365,8 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
             badgeRow = outcome.badgeRow;
             animationIndex = LocalIndexForBadge(badgeColumn, badgeRow);
         }
-        window_.StartCommitAnimation(animationIndex, badgeColumn, badgeRow,
-                                     TypingSpeedFactor());
+        deferredCommit = window_.StartCommitAnimation(
+            animationIndex, badgeColumn, badgeRow, TypingSpeedFactor());
     }
 
     // Navigation keys (Tab/arrows/page keys) only move the highlight. Avoid
@@ -367,11 +375,20 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     const bool bufferChanged = outcome.newBuffer != previousBuffer;
     const bool needEdit = !outcome.commitText.empty() || bufferChanged ||
                           (composition_ == nullptr && !outcome.newBuffer.empty());
-    if (needEdit) {
-        RequestEdit(outcome.commitText, outcome.newBuffer, !outcome.newBuffer.empty());
-    }
-    if (window_.IsCommitAnimating()) {
-        window_.SetCommitAnimationTarget(hasAnchor_ ? &anchor_ : nullptr);
+    if (deferredCommit) {
+        // SHIFT selection with a configured delay: keep the selected cell on
+        // screen, then commit from CommitPendingEdit when the delay elapses.
+        pendingCommitActive_ = true;
+        pendingCommitText_ = outcome.commitText;
+        pendingCommitBuffer_ = outcome.newBuffer;
+        pendingCommitHasBuffer_ = !outcome.newBuffer.empty();
+    } else {
+        if (needEdit) {
+            RequestEdit(outcome.commitText, outcome.newBuffer, !outcome.newBuffer.empty());
+        }
+        if (window_.IsCommitAnimating()) {
+            window_.SetCommitAnimationTarget(hasAnchor_ ? &anchor_ : nullptr);
+        }
     }
     UpdateCandidateWindow();
     return S_OK;
@@ -419,6 +436,7 @@ STDMETHODIMP TextService::OnThreadSetFocus(ITfDocumentMgr* focus,
         document->GetTop(context.GetAddressOf());
     }
     if (context.Get() != context_.Get()) {
+        CommitPendingEdit();
         composition_.Reset();
         engine_.Reset();
         context_ = context;
@@ -433,6 +451,7 @@ STDMETHODIMP TextService::OnThreadSetFocus(ITfDocumentMgr* focus,
 STDMETHODIMP TextService::OnPushContext(ITfContext* context) {
     if (context != nullptr) {
         const bool changed = context != context_.Get();
+        if (changed) CommitPendingEdit();
         SetActiveContext(context);
         if (changed) UpdateCandidateWindow();
     }
@@ -441,6 +460,7 @@ STDMETHODIMP TextService::OnPushContext(ITfContext* context) {
 
 STDMETHODIMP TextService::OnPopContext(ITfContext* context) {
     if (context != nullptr && context == context_.Get()) {
+        CommitPendingEdit();
         composition_.Reset();
         engine_.Reset();
         context_.Reset();
@@ -457,6 +477,7 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie /*ec*/,
                                                   ITfComposition* composition) {
     if (composition != nullptr && composition == composition_.Get()) {
         composition_.Reset();
+        CommitPendingEdit();
         engine_.Reset();
         for (bool& key : eatenKeys_) key = false;
         UpdateCandidateWindow();
@@ -682,6 +703,21 @@ double TextService::TypingSpeedFactor() const {
     const double factor =
         (450.0 - averageKeyIntervalMs_) / (450.0 - 80.0);
     return std::clamp(factor, 0.0, 1.0);
+}
+
+void TextService::CommitPendingEdit() {
+    if (!pendingCommitActive_) return;
+    pendingCommitActive_ = false;
+    std::wstring commitText = std::move(pendingCommitText_);
+    std::wstring buffer = std::move(pendingCommitBuffer_);
+    const bool hasBuffer = pendingCommitHasBuffer_;
+    pendingCommitText_.clear();
+    pendingCommitBuffer_.clear();
+    pendingCommitHasBuffer_ = false;
+    RequestEdit(commitText, buffer, hasBuffer);
+    if (window_.IsCommitAnimating()) {
+        window_.SetCommitAnimationTarget(hasAnchor_ ? &anchor_ : nullptr);
+    }
 }
 
 void TextService::UpdateCandidateWindow() {

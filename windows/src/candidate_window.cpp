@@ -77,6 +77,7 @@ bool SameAnimationSettings(const AnimationSettings& left, const AnimationSetting
            left.columnFillColor == right.columnFillColor &&
            left.rowFillColor == right.rowFillColor &&
            left.selectionColor == right.selectionColor &&
+           left.commitDelayMs == right.commitDelayMs &&
            left.scaleDurationMs == right.scaleDurationMs &&
            left.scalePercent == right.scalePercent &&
            left.parabolaMinHeight == right.parabolaMinHeight &&
@@ -197,6 +198,7 @@ void CandidateWindow::Destroy() {
         timerRunning_ = false;
     }
     commit_ = CommitAnimation{};
+    commitDelayCallback_ = nullptr;
     pendingColumn_ = 0;
     if (overlayHwnd_ != nullptr) {
         DestroyWindow(overlayHwnd_);
@@ -525,12 +527,12 @@ void CandidateWindow::CancelPendingSelection() {
     StopTimerIfIdle();
 }
 
-void CandidateWindow::StartCommitAnimation(int localIndex, int badgeColumn, int badgeRow,
+bool CandidateWindow::StartCommitAnimation(int localIndex, int badgeColumn, int badgeRow,
                                            double typingSpeedFactor) {
     if (!animation_.enabled || !visible_ || hwnd_ == nullptr || items_ == nullptr ||
         localIndex < 0 || localIndex >= itemCount_) {
         pendingColumn_ = 0;
-        return;
+        return false;
     }
     if (commit_.active) FinishCommitAnimation();
 
@@ -558,6 +560,8 @@ void CandidateWindow::StartCommitAnimation(int localIndex, int badgeColumn, int 
     }
     commit_.startMs = NowMs();
     commit_.rowDurationMs = commit_.badge ? animation_.rowFillDurationMs : 0;
+    commit_.commitDelayMs = commit_.badge ? animation_.commitDelayMs : 0;
+    commit_.delayNotified = commit_.commitDelayMs <= 0;
     if (commit_.badge) {
         commit_.hasColumnFill = true;
         if (capturedPendingColumn == commit_.column) {
@@ -601,6 +605,7 @@ void CandidateWindow::StartCommitAnimation(int localIndex, int badgeColumn, int 
     PositionOverlayWindow(false);
     EnsureTimer();
     if (IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
+    return commit_.active && commit_.commitDelayMs > 0;
 }
 
 void CandidateWindow::SetCommitAnimationTarget(const RECT* caretScreen) {
@@ -617,6 +622,10 @@ void CandidateWindow::SetCommitAnimationTarget(const RECT* caretScreen) {
     commit_.flightHeight = RandomFlightHeight(Scale(commit_.parabolaMinHeight, dpi_),
                                               Scale(commit_.parabolaMaxHeight, dpi_));
     PositionOverlayWindow(commit_.overlayShown);
+}
+
+void CandidateWindow::SetCommitDelayCallback(std::function<void()> callback) {
+    commitDelayCallback_ = std::move(callback);
 }
 
 void CandidateWindow::PositionOverlayWindow(bool show) {
@@ -649,17 +658,19 @@ void CandidateWindow::PositionOverlayWindow(bool show) {
 
 void CandidateWindow::UpdateCommitVisual(double nowMs) {
     const double rowEnd = commit_.startMs + static_cast<double>(commit_.rowDurationMs);
-    const double scaleEnd = rowEnd + static_cast<double>(commit_.scaleDurationMs);
+    const double launchStart = rowEnd + static_cast<double>(commit_.commitDelayMs);
+    const double scaleEnd = launchStart + static_cast<double>(commit_.scaleDurationMs);
     const double maxScale = std::max(1.0, commit_.scalePercent / 100.0);
-    if (nowMs < rowEnd) {
+    if (nowMs < launchStart) {
         commit_.currentScale = 1.0;
         commit_.currentCenterScreen = commit_.startCenterScreen;
         return;
     }
     if (nowMs < scaleEnd) {
-        const double raw = commit_.scaleDurationMs > 0
-                               ? (nowMs - rowEnd) / static_cast<double>(commit_.scaleDurationMs)
-                               : 1.0;
+        const double raw =
+            commit_.scaleDurationMs > 0
+                ? (nowMs - launchStart) / static_cast<double>(commit_.scaleDurationMs)
+                : 1.0;
         const double t = std::clamp(raw, 0.0, 1.0);
         const double eased = 1.0 - (1.0 - t) * (1.0 - t);
         commit_.currentScale = 1.0 + (maxScale - 1.0) * eased;
@@ -690,8 +701,13 @@ void CandidateWindow::TickAnimation() {
     const double now = NowMs();
     if (commit_.active) {
         const double rowEnd = commit_.startMs + static_cast<double>(commit_.rowDurationMs);
-        const double scaleEnd = rowEnd + static_cast<double>(commit_.scaleDurationMs);
+        const double launchStart = rowEnd + static_cast<double>(commit_.commitDelayMs);
+        const double scaleEnd = launchStart + static_cast<double>(commit_.scaleDurationMs);
         const double flightEnd = scaleEnd + commit_.flightDurationMs;
+        if (!commit_.delayNotified && now >= launchStart) {
+            commit_.delayNotified = true;
+            if (commitDelayCallback_) commitDelayCallback_();
+        }
         if (now >= flightEnd) {
             FinishCommitAnimation();
             if (hwnd_ != nullptr && IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_HIDE);
@@ -701,6 +717,11 @@ void CandidateWindow::TickAnimation() {
         }
         if (now < rowEnd) {
             // Row fill sweep runs on the candidate grid only.
+            if (commit_.overlayShown) PositionOverlayWindow(false);
+            if (IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if (now < launchStart) {
+            // Post-selection delay: the blue/white selected cell stays on the
+            // grid until the configured delay before launch elapses.
             if (commit_.overlayShown) PositionOverlayWindow(false);
             if (IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (now < scaleEnd) {

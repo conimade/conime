@@ -25,6 +25,7 @@ constexpr COLORREF kDefaultRowFillColor = RGB(0, 188, 212);      // cyan
 constexpr COLORREF kDefaultSelectionColor = RGB(47, 107, 255);   // blue
 constexpr int kDefaultColumnFillDurationMs = 220;
 constexpr int kDefaultRowFillDurationMs = 220;
+constexpr int kDefaultCommitDelayMs = 350;
 constexpr int kDefaultScaleDurationMs = 100;
 constexpr int kDefaultScalePercent = 200;
 constexpr int kDefaultParabolaMinHeight = 40;
@@ -33,6 +34,7 @@ constexpr int kDefaultFlightBaseDurationMs = 420;
 constexpr int kDefaultTypingSpeedInfluence = 100;
 
 constexpr int kMaxFillDurationMs = 2000;
+constexpr int kMaxCommitDelayMs = 2000;
 constexpr int kMaxScaleDurationMs = 1000;
 constexpr int kMinScalePercent = 100;
 constexpr int kMaxScalePercent = 400;
@@ -50,6 +52,7 @@ struct AnimationSettings {
     COLORREF columnFillColor = kDefaultColumnFillColor;
     COLORREF rowFillColor = kDefaultRowFillColor;
     COLORREF selectionColor = kDefaultSelectionColor;
+    int commitDelayMs = kDefaultCommitDelayMs;
     int scaleDurationMs = kDefaultScaleDurationMs;
     int scalePercent = kDefaultScalePercent;
     int parabolaMinHeight = kDefaultParabolaMinHeight;
@@ -69,6 +72,7 @@ struct AppSettings {
 
 int ClampCandidateFontSize(int size);
 int ClampFillDurationMs(int value);
+int ClampCommitDelayMs(int value);
 int ClampScaleDurationMs(int value);
 int ClampScalePercent(int value);
 int ClampParabolaHeight(int value);

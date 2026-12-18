@@ -23,6 +23,7 @@ constexpr wchar_t kRowFillDurationValue[] = L"RowFillDurationMs";
 constexpr wchar_t kColumnFillColorValue[] = L"ColumnFillColor";
 constexpr wchar_t kRowFillColorValue[] = L"RowFillColor";
 constexpr wchar_t kSelectionColorValue[] = L"SelectionColor";
+constexpr wchar_t kCommitDelayValue[] = L"CommitDelayMs";
 constexpr wchar_t kScaleDurationValue[] = L"ScaleDurationMs";
 constexpr wchar_t kScalePercentValue[] = L"ScalePercent";
 constexpr wchar_t kParabolaMinHeightValue[] = L"ParabolaMinHeight";
@@ -144,6 +145,7 @@ bool WriteValues(const AppSettings& settings, bool writeScript, bool writeFontSi
         writeDword(kColumnFillColorValue, static_cast<DWORD>(animation.columnFillColor));
         writeDword(kRowFillColorValue, static_cast<DWORD>(animation.rowFillColor));
         writeDword(kSelectionColorValue, static_cast<DWORD>(animation.selectionColor));
+        writeDword(kCommitDelayValue, static_cast<DWORD>(animation.commitDelayMs));
         writeDword(kScaleDurationValue, static_cast<DWORD>(animation.scaleDurationMs));
         writeDword(kScalePercentValue, static_cast<DWORD>(animation.scalePercent));
         writeDword(kParabolaMinHeightValue,
@@ -170,6 +172,12 @@ int ClampCandidateFontSize(int size) {
 int ClampFillDurationMs(int value) {
     if (value < 0) return 0;
     if (value > kMaxFillDurationMs) return kMaxFillDurationMs;
+    return value;
+}
+
+int ClampCommitDelayMs(int value) {
+    if (value < 0) return 0;
+    if (value > kMaxCommitDelayMs) return kMaxCommitDelayMs;
     return value;
 }
 
@@ -209,6 +217,7 @@ void NormalizeAnimationSettings(AnimationSettings& settings) {
     settings.columnFillColor = NormalizeCandidateBadgeColor(settings.columnFillColor);
     settings.rowFillColor = NormalizeCandidateBadgeColor(settings.rowFillColor);
     settings.selectionColor = NormalizeCandidateBadgeColor(settings.selectionColor);
+    settings.commitDelayMs = ClampCommitDelayMs(settings.commitDelayMs);
     settings.scaleDurationMs = ClampScaleDurationMs(settings.scaleDurationMs);
     settings.scalePercent = ClampScalePercent(settings.scalePercent);
     settings.parabolaMinHeight = ClampParabolaHeight(settings.parabolaMinHeight);
@@ -319,6 +328,9 @@ AnimationSettings LoadAnimationSettings() {
     }
     if (ReadDword(kSelectionColorValue, value)) {
         settings.selectionColor = NormalizeCandidateBadgeColor(static_cast<COLORREF>(value));
+    }
+    if (ReadDword(kCommitDelayValue, value)) {
+        settings.commitDelayMs = ClampCommitDelayMs(static_cast<int>(value));
     }
     if (ReadDword(kScaleDurationValue, value)) {
         settings.scaleDurationMs = ClampScaleDurationMs(static_cast<int>(value));

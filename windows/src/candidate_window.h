@@ -54,9 +54,13 @@ public:
     // localIndex is the page-local cell selected for commit; badgeColumn and
     // badgeRow are 1-based coordinates for Shift+badge commits, or 0 otherwise.
     // typingSpeedFactor is 0..1 where higher means the user is typing faster.
-    void StartCommitAnimation(int localIndex, int badgeColumn, int badgeRow,
+    // Returns true when the commit is waiting for the SHIFT-selection delay
+    // before it should be applied; the caller defers the edit and commits it
+    // from SetCommitDelayCallback.
+    bool StartCommitAnimation(int localIndex, int badgeColumn, int badgeRow,
                               double typingSpeedFactor);
     void SetCommitAnimationTarget(const RECT* caretScreen);
+    void SetCommitDelayCallback(std::function<void()> callback);
     bool IsCommitAnimating() const { return commit_.active; }
 
 private:
@@ -80,6 +84,8 @@ private:
         int columnDurationMs = 0;
         double startMs = 0.0;
         int rowDurationMs = 0;
+        int commitDelayMs = 0;
+        bool delayNotified = false;
         int scaleDurationMs = 0;
         int scalePercent = 200;
         int parabolaMinHeight = 0;
@@ -191,6 +197,7 @@ private:
     bool hasAnchor_ = false;
     std::function<void()> settingsChangedCallback_;
     std::function<void(int)> itemClickedCallback_;
+    std::function<void()> commitDelayCallback_;
 
     // Pending first-digit column fill.
     int pendingColumn_ = 0;
