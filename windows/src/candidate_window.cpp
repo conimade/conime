@@ -821,20 +821,25 @@ void CandidateWindow::Paint(HDC target) {
         const double now = NowMs();
         const double rowProgress = CommitRowProgress(now);
         const double columnProgress = CommitColumnProgress(now);
-        int effectiveSelected = commit_.localIndex;
-        if (commit_.badge) {
-            effectiveSelected = rowProgress >= 1.0 ? commit_.localIndex : -1;
-        }
+        const bool selectionActive = !commit_.badge || rowProgress >= 1.0;
+        // Once the selected cell turns blue/white, clear both the column and
+        // row fills immediately so the grid returns to its unfilled state.
+        const int effectiveSelected = selectionActive ? commit_.localIndex : -1;
+        const int columnFill =
+            selectionActive ? 0 : (commit_.hasColumnFill ? commit_.column : 0);
+        const double effectiveColumnProgress = selectionActive ? 0.0 : columnProgress;
+        const int rowFill = selectionActive ? 0 : (commit_.badge ? commit_.row : 0);
+        const double effectiveRowProgress = selectionActive ? 0.0 : rowProgress;
         PaintGrid(memDc_, commit_.title, &commit_.items, commit_.page, commit_.pageCount,
-                  0, commit_.itemCount, effectiveSelected,
-                  commit_.hasColumnFill ? commit_.column : 0, columnProgress,
-                  commit_.badge ? commit_.row : 0, rowProgress, commit_.columnColor,
-                  commit_.rowColor, commit_.selectionColor);
+                  0, commit_.itemCount, effectiveSelected, columnFill,
+                  effectiveColumnProgress, rowFill, effectiveRowProgress,
+                  commit_.columnColor, commit_.rowColor, commit_.selectionColor);
     } else {
         const double columnProgress =
             pendingColumn_ > 0 ? PendingColumnProgress(NowMs()) : 0.0;
+        const int effectiveSelected = pendingColumn_ > 0 ? -1 : selected_;
         PaintGrid(memDc_, title_, items_, page_, pageCount_, pageStart_, itemCount_,
-                  selected_, pendingColumn_, columnProgress, 0, 0.0,
+                  effectiveSelected, pendingColumn_, columnProgress, 0, 0.0,
                   animation_.columnFillColor, animation_.rowFillColor,
                   animation_.selectionColor);
     }
@@ -868,12 +873,80 @@ void CandidateWindow::PaintGrid(HDC dc, const std::wstring& title,
                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
+    const int gridLeft = pad_;
+    const int gridTop = GridTop();
+    const int gridRight = width_ - pad_;
+    const int gridBottom = gridTop + kGridRows * cellHeight_ + (kGridRows - 1) * gap_;
+
+    // First draw every cell's base background. The colour sweeps are then
+    // painted as one continuous rectangle over the whole column/row (including
+    // the gaps between cells) rather than filling cells one by one.
+    const bool drawsColumnFill =
+        columnFill >= 1 && columnFill <= kGridCols && columnProgress > 0.0;
+    const bool drawsRowFill =
+        rowFill >= 1 && rowFill <= kGridRows && rowProgress > 0.0;
+    const int columnLeft =
+        drawsColumnFill ? pad_ + (columnFill - 1) * (cellWidth_ + gap_) : 0;
+    const int columnRight = drawsColumnFill ? columnLeft + cellWidth_ : 0;
+    const int columnFillBottom =
+        drawsColumnFill
+            ? gridTop + static_cast<int>(std::lround(
+                            (gridBottom - gridTop) *
+                            std::clamp(columnProgress, 0.0, 1.0)))
+            : gridTop;
+    const int rowTop =
+        drawsRowFill ? gridTop + (rowFill - 1) * (cellHeight_ + gap_) : 0;
+    const int rowBottom = drawsRowFill ? rowTop + cellHeight_ : 0;
+    const int rowFillRight =
+        drawsRowFill
+            ? gridLeft + static_cast<int>(std::lround(
+                             (gridRight - gridLeft) *
+                             std::clamp(rowProgress, 0.0, 1.0)))
+            : gridLeft;
+
+    for (int index = 0; index < kPageSize; ++index) {
+        const int col = index % kGridCols;
+        const int row = index / kGridCols;
+        RECT cell{
+            pad_ + col * (cellWidth_ + gap_),
+            gridTop + row * (cellHeight_ + gap_),
+            0,
+            0};
+        cell.right = cell.left + cellWidth_;
+        cell.bottom = cell.top + cellHeight_;
+        FillRect(dc, &cell, cellBrush_);
+    }
+
     HBRUSH columnBrush = CreateSolidBrush(columnColor);
     HBRUSH rowBrush = CreateSolidBrush(rowColor);
     HBRUSH selectionBrush = CreateSolidBrush(selectionColor);
 
+    if (drawsColumnFill && columnFillBottom > gridTop) {
+        RECT fill{columnLeft, gridTop, columnRight, columnFillBottom};
+        FillRect(dc, &fill, columnBrush);
+    }
+    if (drawsRowFill && rowFillRight > gridLeft) {
+        RECT fill{gridLeft, rowTop, rowFillRight, rowBottom};
+        FillRect(dc, &fill, rowBrush);
+    }
+
+    // Only the selected cell keeps the blue/white highlight; fills are already
+    // cleared by the caller when the selection becomes active.
+    if (selected >= 0 && selected < itemCount && items != nullptr &&
+        selected < static_cast<int>(items->size())) {
+        const int col = selected % kGridCols;
+        const int row = selected / kGridCols;
+        RECT cell{
+            pad_ + col * (cellWidth_ + gap_),
+            gridTop + row * (cellHeight_ + gap_),
+            0,
+            0};
+        cell.right = cell.left + cellWidth_;
+        cell.bottom = cell.top + cellHeight_;
+        FillRect(dc, &cell, selectionBrush);
+    }
+
     if (candidateFont_ != nullptr) SelectObject(dc, candidateFont_);
-    const int gridTop = GridTop();
     for (int index = 0; index < kPageSize; ++index) {
         const int col = index % kGridCols;
         const int row = index / kGridCols;
@@ -887,37 +960,14 @@ void CandidateWindow::PaintGrid(HDC dc, const std::wstring& title,
         const bool hasItem =
             index < itemCount && items != nullptr &&
             index < static_cast<int>(items->size());
-        const bool isSelected = hasItem && selected >= 0 && index == selected;
-        FillRect(dc, &cell, isSelected ? selectionBrush : cellBrush_);
-
-        double cellColumnProgress = 0.0;
-        if (columnFill == col + 1 && columnFill >= 1 && columnProgress > 0.0) {
-            cellColumnProgress = std::clamp(columnProgress, 0.0, 1.0);
-            if (cellColumnProgress > 0.0) {
-                RECT fill = cell;
-                fill.bottom =
-                    cell.top + static_cast<int>(std::lround(cellHeight_ * cellColumnProgress));
-                if (fill.bottom > fill.top) FillRect(dc, &fill, columnBrush);
-            }
-        }
-        double cellRowProgress = 0.0;
-        if (rowFill == row + 1 && rowFill >= 1 && rowProgress > 0.0) {
-            cellRowProgress = std::clamp(rowProgress, 0.0, 1.0);
-            if (cellRowProgress > 0.0) {
-                RECT fill = cell;
-                fill.right =
-                    cell.left + static_cast<int>(std::lround(cellWidth_ * cellRowProgress));
-                if (fill.right > fill.left) FillRect(dc, &fill, rowBrush);
-            }
-        }
-        // The selected cell is always blue with white text once the selection
-        // is active, covering any partial column/row fill underneath it.
-        if (isSelected) FillRect(dc, &cell, selectionBrush);
-
         if (!hasItem) continue;
-        if (candidateFont_ != nullptr) SelectObject(dc, candidateFont_);
-        const bool fullyFilled = cellColumnProgress >= 1.0 || cellRowProgress >= 1.0;
+        const bool isSelected = selected >= 0 && index == selected;
+        const bool fullyFilled =
+            (drawsColumnFill && columnFill == col + 1 &&
+             columnFillBottom >= cell.bottom) ||
+            (drawsRowFill && rowFill == row + 1 && rowFillRight >= cell.right);
         const bool lightText = isSelected || fullyFilled;
+        if (candidateFont_ != nullptr) SelectObject(dc, candidateFont_);
         const std::wstring& text = (*items)[static_cast<size_t>(pageStart + index)];
         SetTextColor(dc, lightText ? kSelectedTextColor : kTextColor);
         DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &cell,
