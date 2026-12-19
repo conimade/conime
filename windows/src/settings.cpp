@@ -17,6 +17,7 @@ constexpr wchar_t kCandidateFontSizeValue[] = L"CandidateFontSize";
 constexpr wchar_t kCandidateFontFamilyValue[] = L"CandidateFontFamily";
 constexpr wchar_t kCandidateBadgeColorValue[] = L"CandidateBadgeColor";
 constexpr wchar_t kShowVirtualKeyboardValue[] = L"ShowVirtualKeyboard";
+constexpr wchar_t kFullWidthSymbolsValue[] = L"FullWidthSymbols";
 constexpr wchar_t kAnimationsEnabledValue[] = L"AnimationsEnabled";
 constexpr wchar_t kColumnFillDurationValue[] = L"ColumnFillDurationMs";
 constexpr wchar_t kRowFillDurationValue[] = L"RowFillDurationMs";
@@ -78,7 +79,7 @@ bool ReadDword(const wchar_t* name, DWORD& out) {
 
 bool WriteValues(const AppSettings& settings, bool writeScript, bool writeFontSize,
                  bool writeFontFamily, bool writeBadgeColor, bool writeVirtualKeyboard,
-                 bool writeAnimation) {
+                 bool writeAnimation, bool writeFullWidthSymbols) {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0,
                         KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
@@ -129,6 +130,14 @@ bool WriteValues(const AppSettings& settings, bool writeScript, bool writeFontSi
     if (writeVirtualKeyboard) {
         const DWORD value = settings.showVirtualKeyboard ? 1 : 0;
         if (RegSetValueExW(key, kShowVirtualKeyboardValue, 0, REG_DWORD,
+                           reinterpret_cast<const BYTE*>(&value), sizeof(value)) !=
+            ERROR_SUCCESS) {
+            ok = false;
+        }
+    }
+    if (writeFullWidthSymbols) {
+        const DWORD value = settings.fullWidthSymbols ? 1 : 0;
+        if (RegSetValueExW(key, kFullWidthSymbolsValue, 0, REG_DWORD,
                            reinterpret_cast<const BYTE*>(&value), sizeof(value)) !=
             ERROR_SUCCESS) {
             ok = false;
@@ -280,6 +289,10 @@ AppSettings LoadSettings() {
     if (ReadDword(kShowVirtualKeyboardValue, showVirtualKeyboard)) {
         settings.showVirtualKeyboard = showVirtualKeyboard != 0;
     }
+    DWORD fullWidthSymbols = 0;
+    if (ReadDword(kFullWidthSymbolsValue, fullWidthSymbols)) {
+        settings.fullWidthSymbols = fullWidthSymbols != 0;
+    }
     settings.animation = LoadAnimationSettings();
     return settings;
 }
@@ -306,6 +319,12 @@ COLORREF LoadCandidateBadgeColor() {
 bool LoadShowVirtualKeyboard() {
     DWORD value = 0;
     if (!ReadDword(kShowVirtualKeyboardValue, value)) return false;
+    return value != 0;
+}
+
+bool LoadFullWidthSymbols() {
+    DWORD value = 0;
+    if (!ReadDword(kFullWidthSymbolsValue, value)) return true;
     return value != 0;
 }
 
@@ -358,35 +377,35 @@ AnimationSettings LoadAnimationSettings() {
 bool SaveScriptMode(const std::wstring& value) {
     AppSettings settings;
     settings.scriptMode = value;
-    return WriteValues(settings, true, false, false, false, false, false);
+    return WriteValues(settings, true, false, false, false, false, false, false);
 }
 
 bool SaveCandidateFontSize(int size) {
     AppSettings settings;
     settings.candidateFontSize = size;
-    return WriteValues(settings, false, true, false, false, false, false);
+    return WriteValues(settings, false, true, false, false, false, false, false);
 }
 
 bool SaveCandidateFontFamily(const std::wstring& family) {
     AppSettings settings;
     settings.candidateFontFamily = family;
-    return WriteValues(settings, false, false, true, false, false, false);
+    return WriteValues(settings, false, false, true, false, false, false, false);
 }
 
 bool SaveCandidateBadgeColor(COLORREF color) {
     AppSettings settings;
     settings.candidateBadgeColor = color;
-    return WriteValues(settings, false, false, false, true, false, false);
+    return WriteValues(settings, false, false, false, true, false, false, false);
 }
 
 bool SaveShowVirtualKeyboard(bool show) {
     AppSettings settings;
     settings.showVirtualKeyboard = show;
-    return WriteValues(settings, false, false, false, false, true, false);
+    return WriteValues(settings, false, false, false, false, true, false, false);
 }
 
 bool SaveSettings(const AppSettings& settings) {
-    return WriteValues(settings, true, true, true, true, true, true);
+    return WriteValues(settings, true, true, true, true, true, true, true);
 }
 
 UINT SettingsChangedMessage() {

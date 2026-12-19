@@ -67,6 +67,7 @@ struct AppSettings {
     std::wstring candidateFontFamily = kDefaultCandidateFontFamily;
     COLORREF candidateBadgeColor = kDefaultCandidateBadgeColor;
     bool showVirtualKeyboard = false;
+    bool fullWidthSymbols = true;
     AnimationSettings animation;
 };
 
@@ -88,6 +89,7 @@ int LoadCandidateFontSize();
 std::wstring LoadCandidateFontFamily();
 COLORREF LoadCandidateBadgeColor();
 bool LoadShowVirtualKeyboard();
+bool LoadFullWidthSymbols();
 AnimationSettings LoadAnimationSettings();
 bool SaveScriptMode(const std::wstring& value);
 bool SaveCandidateFontSize(int size);

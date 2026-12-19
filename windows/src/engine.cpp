@@ -147,6 +147,48 @@ bool AsciiKeyCharacters(uint32_t vk, wchar_t& plain, wchar_t& shifted) {
     return false;
 }
 
+// Convert ASCII punctuation and symbol characters to their traditional
+// full-width forms. Letters and digits stay unchanged: the setting controls
+// symbols/punctuation, not alphanumeric width.
+wchar_t FullWidthSymbolChar(wchar_t ch) {
+    switch (ch) {
+        case L' ': return 0x3000;
+        case L'!': return 0xFF01;
+        case L'"': return 0xFF02;
+        case L'#': return 0xFF03;
+        case L'$': return 0xFF04;
+        case L'%': return 0xFF05;
+        case L'&': return 0xFF06;
+        case L'\'': return 0xFF07;
+        case L'(': return 0xFF08;
+        case L')': return 0xFF09;
+        case L'*': return 0xFF0A;
+        case L'+': return 0xFF0B;
+        case L',': return 0xFF0C;
+        case L'-': return 0xFF0D;
+        case L'.': return 0x3002;
+        case L'/': return 0xFF0F;
+        case L':': return 0xFF1A;
+        case L';': return 0xFF1B;
+        case L'<': return 0xFF1C;
+        case L'=': return 0xFF1D;
+        case L'>': return 0xFF1E;
+        case L'?': return 0xFF1F;
+        case L'@': return 0xFF20;
+        case L'[': return 0xFF3B;
+        case L'\\': return 0xFF3C;
+        case L']': return 0xFF3D;
+        case L'^': return 0xFF3E;
+        case L'_': return 0xFF3F;
+        case L'`': return 0xFF40;
+        case L'{': return 0xFF5B;
+        case L'|': return 0xFF5C;
+        case L'}': return 0xFF5D;
+        case L'~': return 0xFF5E;
+        default: return ch;
+    }
+}
+
 }  // namespace
 
 Engine::Engine() = default;
@@ -178,6 +220,7 @@ bool Engine::Initialize(const std::wstring& assetDir) {
 
     LoadLearned();
     LoadScriptMode();
+    LoadSymbolWidth();
     initialized_ = true;
     return true;
 }
@@ -375,6 +418,18 @@ void Engine::ReloadScriptMode() {
     if (mode != scriptMode_) SetScriptMode(mode);
 }
 
+void Engine::LoadSymbolWidth() {
+    fullWidthSymbols_ = LoadFullWidthSymbols();
+}
+
+void Engine::SetFullWidthSymbols(bool enabled) {
+    fullWidthSymbols_ = enabled;
+}
+
+void Engine::ReloadSymbolWidth() {
+    fullWidthSymbols_ = LoadFullWidthSymbols();
+}
+
 void Engine::SaveLearned() {
     if (learnedPath_.empty()) return;
     std::wstring content;
@@ -414,6 +469,7 @@ std::vector<std::wstring> Engine::LongPressSymbols(uint32_t vk) const {
         if (plain != 0) items.emplace_back(1, plain);
         if (shifted != 0 && shifted != plain) items.emplace_back(1, shifted);
     }
+    for (std::wstring& item : items) item = ApplySymbolWidth(item);
     return items;
 }
 
@@ -595,6 +651,11 @@ std::wstring Engine::CurrentDisplayCandidate() const {
     if (candidates_.empty()) return {};
     const size_t index = selected_ < candidates_.size() ? selected_ : 0;
     return candidates_[index];
+}
+
+std::wstring Engine::ApplySymbolWidth(const std::wstring& symbol) const {
+    if (!fullWidthSymbols_ || symbol.size() != 1) return symbol;
+    return std::wstring(1, FullWidthSymbolChar(symbol[0]));
 }
 
 std::wstring Engine::ToOutputText(const std::wstring& display) const {
@@ -996,7 +1057,10 @@ EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
 
     if (in.shift && (in.vk == VK_OEM_COMMA || in.vk == VK_OEM_PERIOD || in.vk == VK_OEM_2)) {
         if (!buffer_.empty()) out.commitText = finalizeCurrent();
-        out.commitText += in.vk == VK_OEM_COMMA ? L"," : (in.vk == VK_OEM_PERIOD ? L"." : L"?");
+        wchar_t punctuation = in.vk == VK_OEM_COMMA
+                                  ? L','
+                                  : (in.vk == VK_OEM_PERIOD ? L'.' : L'?');
+        out.commitText += ApplySymbolWidth(std::wstring(1, punctuation));
         out.eaten = true;
         return out;
     }

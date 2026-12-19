@@ -76,6 +76,7 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(NextVirtualKeyColor(5) == 6);
     CHECK(NextVirtualKeyColor(6) == 0);
     CHECK(NextVirtualKeyColor(7) == 0);
+    CHECK(AppSettings{}.fullWidthSymbols);
     CHECK(NormalizeCandidateBadgeColor(RGB(1, 2, 3)) == RGB(1, 2, 3));
     CHECK((NormalizeCandidateBadgeColor(0xAA123456u) & 0xFF000000u) == 0);
     CHECK(ClampFillDurationMs(-5) == 0);
@@ -161,6 +162,8 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(engine.Initialize(assetDir));
         CHECK(engine.IsInitialized());
         engine.SetScriptMode(ScriptMode::Traditional);
+        engine.SetFullWidthSymbols(true);
+        CHECK(engine.FullWidthSymbols());
 
         // Idle keys outside the zhuyin/command set pass through.
         CHECK(!engine.CanHandle(Key(VK_F1)));
@@ -503,7 +506,7 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(!engine.CanLongPress(VK_SPACE));
             CHECK(!engine.CanLongPress(VK_BACK));
 
-            // The comma key offers ㄝ, ',' and '<', starting at ㄝ.
+            // The comma key offers ㄝ, '，' and '＜' in full-width mode (default).
             CHECK(engine.BeginLongPress(VK_OEM_COMMA));
             CHECK(engine.IsLongPressOpen());
             WindowState state = engine.GetWindowState();
@@ -511,8 +514,8 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(state.selected == 0);
             CHECK(state.items != nullptr && state.items->size() == 3);
             CHECK((*state.items)[0] == std::wstring(L"\u311D"));
-            CHECK((*state.items)[1] == std::wstring(L","));
-            CHECK((*state.items)[2] == std::wstring(L"<"));
+            CHECK((*state.items)[1] == std::wstring(L"\uFF0C"));
+            CHECK((*state.items)[2] == std::wstring(L"\uFF1C"));
             CHECK(!engine.IsComposing());
 
             // Selection cycles through all symbols in order and wraps around.
@@ -534,13 +537,13 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(engine.BeginLongPress(VK_OEM_COMMA));
             CHECK(engine.CycleLongPress());
             out = engine.FinishLongPress();
-            CHECK(out.eaten && out.commitText == std::wstring(L","));
+            CHECK(out.eaten && out.commitText == std::wstring(L"\uFF0C"));
 
             CHECK(engine.BeginLongPress(VK_OEM_COMMA));
             CHECK(engine.CycleLongPress());
             CHECK(engine.CycleLongPress());
             out = engine.FinishLongPress();
-            CHECK(out.eaten && out.commitText == std::wstring(L"<"));
+            CHECK(out.eaten && out.commitText == std::wstring(L"\uFF1C"));
 
             // Letter keys list bopomofo, lowercase and uppercase: Q -> ㄆ q Q.
             CHECK(engine.BeginLongPress('Q'));
@@ -549,6 +552,40 @@ int wmain(int argc, wchar_t** argv) {
             CHECK((*state.items)[0] == std::wstring(L"\u3106"));
             CHECK((*state.items)[1] == std::wstring(L"q"));
             CHECK((*state.items)[2] == std::wstring(L"Q"));
+            engine.CancelLongPress();
+
+            // Other punctuation keys also convert to full-width forms while
+            // ASCII letters and digits keep their half-width forms.
+            CHECK(engine.BeginLongPress('1'));
+            state = engine.GetWindowState();
+            CHECK(state.itemCount == 3);
+            CHECK((*state.items)[0] == std::wstring(L"\u3105"));
+            CHECK((*state.items)[1] == std::wstring(L"1"));
+            CHECK((*state.items)[2] == std::wstring(L"\uFF01"));
+            engine.CancelLongPress();
+            CHECK(engine.BeginLongPress(VK_OEM_2));
+            state = engine.GetWindowState();
+            CHECK(state.items != nullptr && state.itemCount == 3);
+            CHECK((*state.items)[1] == std::wstring(L"\uFF0F"));
+            CHECK((*state.items)[2] == std::wstring(L"\uFF1F"));
+            engine.CancelLongPress();
+            CHECK(engine.BeginLongPress(VK_OEM_1));
+            state = engine.GetWindowState();
+            CHECK(state.items != nullptr && state.itemCount == 3);
+            CHECK((*state.items)[1] == std::wstring(L"\uFF1B"));
+            CHECK((*state.items)[2] == std::wstring(L"\uFF1A"));
+            engine.CancelLongPress();
+            CHECK(engine.BeginLongPress(VK_OEM_MINUS));
+            state = engine.GetWindowState();
+            CHECK(state.items != nullptr && state.itemCount == 3);
+            CHECK((*state.items)[1] == std::wstring(L"\uFF0D"));
+            CHECK((*state.items)[2] == std::wstring(L"\uFF3F"));
+            engine.CancelLongPress();
+            CHECK(engine.BeginLongPress(VK_OEM_5));
+            state = engine.GetWindowState();
+            CHECK(state.items != nullptr && state.itemCount == 3);
+            CHECK((*state.items)[1] == std::wstring(L"\uFF3C"));
+            CHECK((*state.items)[2] == std::wstring(L"\uFF5C"));
             engine.CancelLongPress();
 
             // Releasing while composing finalizes the preferred candidate and
@@ -561,7 +598,7 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(engine.CycleLongPress());
             out = engine.FinishLongPress();
             CHECK(out.eaten);
-            CHECK(out.commitText == preferred + std::wstring(L","));
+            CHECK(out.commitText == preferred + std::wstring(L"\uFF0C"));
             CHECK(out.newBuffer.empty());
             CHECK(!engine.IsComposing());
 
@@ -737,24 +774,45 @@ int wmain(int argc, wchar_t** argv) {
 
         // ---------------------------------------------------------- Shift punctuation
         {
+            // Default setting is full-width symbols.
             EngineOutcome out = Press(engine, VK_OEM_COMMA, true);
             CHECK(out.eaten);
-            CHECK(out.commitText == std::wstring(L","));
+            CHECK(out.commitText == std::wstring(L"\uFF0C"));
             out = Press(engine, VK_OEM_PERIOD, true);
             CHECK(out.eaten);
-            CHECK(out.commitText == std::wstring(L"."));
+            CHECK(out.commitText == std::wstring(L"\u3002"));
             out = Press(engine, VK_OEM_2, true);
             CHECK(out.eaten);
-            CHECK(out.commitText == std::wstring(L"?"));
+            CHECK(out.commitText == std::wstring(L"\uFF1F"));
 
             Press(engine, '1');
             WindowState state = engine.GetWindowState();
             const std::wstring expected = (*state.items)[0];
             out = Press(engine, VK_OEM_COMMA, true);
             CHECK(out.eaten);
-            CHECK(out.commitText == expected + std::wstring(L","));
+            CHECK(out.commitText == expected + std::wstring(L"\uFF0C"));
             CHECK(out.newBuffer.empty());
             CHECK(!engine.IsComposing());
+
+            // Half-width mode restores literal ASCII punctuation and symbols.
+            engine.SetFullWidthSymbols(false);
+            CHECK(!engine.FullWidthSymbols());
+            out = Press(engine, VK_OEM_COMMA, true);
+            CHECK(out.eaten && out.commitText == std::wstring(L","));
+            out = Press(engine, VK_OEM_PERIOD, true);
+            CHECK(out.eaten && out.commitText == std::wstring(L"."));
+            out = Press(engine, VK_OEM_2, true);
+            CHECK(out.eaten && out.commitText == std::wstring(L"?"));
+            CHECK(engine.BeginLongPress(VK_OEM_COMMA));
+            state = engine.GetWindowState();
+            CHECK(state.items != nullptr && state.itemCount == 3);
+            CHECK((*state.items)[1] == std::wstring(L","));
+            CHECK((*state.items)[2] == std::wstring(L"<"));
+            CHECK(engine.CycleLongPress());
+            out = engine.FinishLongPress();
+            CHECK(out.eaten && out.commitText == std::wstring(L","));
+            engine.SetFullWidthSymbols(true);
+            CHECK(engine.FullWidthSymbols());
         }
 
         // ---------------------------------------------------------- minus/equals and ㄦ

@@ -77,6 +77,10 @@ public:
     void SetScriptMode(ScriptMode mode);
     void ReloadScriptMode();
 
+    bool FullWidthSymbols() const { return fullWidthSymbols_; }
+    void SetFullWidthSymbols(bool enabled);
+    void ReloadSymbolWidth();
+
     bool CanHandle(const KeyInput& in) const;
     EngineOutcome HandleKey(const KeyInput& in);
     // Commits the item at the given page-local cell index (0..63) directly,
@@ -124,6 +128,7 @@ private:
 
     void LoadLearned();
     void LoadScriptMode();
+    void LoadSymbolWidth();
     void SaveLearned();
     void SortLearned(LearnedEntry& entry) const;
     std::wstring LearnedChars(const LearnedEntry& entry) const;
@@ -143,6 +148,7 @@ private:
     bool TrySetRawBuffer(const std::wstring& next);
     std::wstring CurrentDisplayCandidate() const;
     std::wstring ToOutputText(const std::wstring& display) const;
+    std::wstring ApplySymbolWidth(const std::wstring& symbol) const;
     void LearnDisplay(const std::wstring& display);
     void ClearComposition();
     void ResetNavigation();
@@ -165,6 +171,7 @@ private:
     bool initialized_ = false;
 
     ScriptMode scriptMode_ = ScriptMode::Traditional;
+    bool fullWidthSymbols_ = true;
     std::wstring assetDir_;
     std::wstring learnedPath_;
 

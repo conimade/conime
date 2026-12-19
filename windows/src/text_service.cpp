@@ -194,6 +194,7 @@ HRESULT TextService::Activate(ITfThreadMgr* threadMgr, TfClientId clientId) {
     keyboard_.Create(g_hModule);
     window_.SetSettingsChangedCallback([this]() {
         engine_.ReloadScriptMode();
+        engine_.ReloadSymbolWidth();
         UpdateCandidateWindow();
     });
     window_.SetCommitDelayCallback([this]() { CommitPendingEdit(); });
@@ -272,6 +273,7 @@ STDMETHODIMP TextService::OnSetFocus(BOOL foreground) {
         keyboard_.ResetHighlights();
     } else {
         engine_.ReloadScriptMode();
+        engine_.ReloadSymbolWidth();
         UpdateCandidateWindow();
     }
     return S_OK;
@@ -495,6 +497,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     // delay; apply it before processing the new key so text stays in order.
     CommitPendingEdit();
     engine_.ReloadScriptMode();
+    engine_.ReloadSymbolWidth();
 
     // Another key arriving while a chooser or held symbol key is still open
     // completes that gesture first so text stays in order.
@@ -540,6 +543,7 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext* /*context*/, WPARAM wParam, LPARAM
     if (longPressPending_ && wParam == longPressVk_) {
         CommitPendingEdit();
         engine_.ReloadScriptMode();
+        engine_.ReloadSymbolWidth();
         FlushPendingLongPress();
         if (wParam < 256 && badgeHeldVk_ == wParam) badgeHeldVk_ = 0;
         return S_OK;
@@ -547,6 +551,7 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext* /*context*/, WPARAM wParam, LPARAM
     if (engine_.IsLongPressOpen() && wParam == longPressVk_) {
         CommitPendingEdit();
         engine_.ReloadScriptMode();
+        engine_.ReloadSymbolWidth();
         FinishLongPressAndCommit();
         if (wParam < 256 && badgeHeldVk_ == wParam) badgeHeldVk_ = 0;
         return S_OK;
@@ -557,6 +562,7 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext* /*context*/, WPARAM wParam, LPARAM
         (wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT)) {
         CommitPendingEdit();
         engine_.ReloadScriptMode();
+        engine_.ReloadSymbolWidth();
         const uint32_t pendingVk = engine_.PendingBadgeVk();
         const WindowState beforeState = engine_.GetWindowState();
         const std::wstring previousBuffer = engine_.Buffer();

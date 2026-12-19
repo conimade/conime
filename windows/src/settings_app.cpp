@@ -30,6 +30,8 @@ constexpr int IDC_FONT_FAMILY = 1014;
 constexpr int IDC_VIRTUAL_KEYBOARD = 1015;
 constexpr int IDC_BADGE_COLOR = 1016;
 constexpr int IDC_BADGE_SWATCH = 1017;
+constexpr int IDC_SYMBOL_FULL = 1018;
+constexpr int IDC_SYMBOL_HALF = 1019;
 constexpr int IDC_ANIM_ENABLED = 1020;
 constexpr int IDC_COLUMN_COLOR = 1021;
 constexpr int IDC_COLUMN_SWATCH = 1022;
@@ -63,6 +65,8 @@ struct AppState {
     HWND fontCombo = nullptr;
     HWND preview = nullptr;
     HWND virtualKeyboardCheck = nullptr;
+    HWND fullSymbolRadio = nullptr;
+    HWND halfSymbolRadio = nullptr;
     HWND badgeColorButton = nullptr;
     HWND badgeSwatch = nullptr;
     HWND animEnabledCheck = nullptr;
@@ -286,6 +290,9 @@ void SaveCurrentSettings() {
     settings.showVirtualKeyboard =
         g_app.virtualKeyboardCheck != nullptr &&
         SendMessageW(g_app.virtualKeyboardCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    settings.fullWidthSymbols =
+        g_app.fullSymbolRadio == nullptr ||
+        SendMessageW(g_app.fullSymbolRadio, BM_GETCHECK, 0, 0) == BST_CHECKED;
     AnimationSettings animation;
     animation.enabled = g_app.animEnabledCheck == nullptr ||
                         SendMessageW(g_app.animEnabledCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -375,6 +382,14 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
         L"BUTTON", L"展示虚拟键盘（候选窗上方显示按键，按键按色表循环高亮）",
         BS_AUTOCHECKBOX | WS_TABSTOP, IDC_VIRTUAL_KEYBOARD, 30, 414, 420, 24);
 
+    add(L"BUTTON", L"符号宽度（Shift 标点与长按符号输入）", BS_GROUPBOX, 0, 16, 446, 448, 76);
+    g_app.fullSymbolRadio = add(L"BUTTON", L"全角符号（默认）",
+                                BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
+                                IDC_SYMBOL_FULL, 30, 470, 190, 22);
+    g_app.halfSymbolRadio = add(L"BUTTON", L"半角符号",
+                                BS_AUTORADIOBUTTON | WS_TABSTOP,
+                                IDC_SYMBOL_HALF, 230, 470, 190, 22);
+
     // Right column: selection grid fills and commit launch animation.
     add(L"BUTTON", L"选字动效", BS_GROUPBOX, 0, 476, 12, 228, 190);
     g_app.animEnabledCheck = add(
@@ -457,6 +472,11 @@ void CreateControls(HWND hwnd, const AppSettings& initial) {
     if (g_app.virtualKeyboardCheck != nullptr) {
         SendMessageW(g_app.virtualKeyboardCheck, BM_SETCHECK,
                      initial.showVirtualKeyboard ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    HWND symbolWidthSelected =
+        initial.fullWidthSymbols ? g_app.fullSymbolRadio : g_app.halfSymbolRadio;
+    if (symbolWidthSelected != nullptr) {
+        SendMessageW(symbolWidthSelected, BM_SETCHECK, BST_CHECKED, 0);
     }
     if (g_app.animEnabledCheck != nullptr) {
         SendMessageW(g_app.animEnabledCheck, BM_SETCHECK,

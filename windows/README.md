@@ -74,12 +74,13 @@
 
 - `Shift+Tab`：空闲时打开/关闭“全部符号”面板；面板与候选窗一样是 **8×8 = 64 格/页**，共 **477 个符号、8 页**（第 8 页 29 个），来自 Android 版符号分类去重后的合集。组字时 `Shift+Tab` 用于向上一个候选循环选字；需要打开符号面板时先按 `Esc` 取消组字。
 - 面板打开时：`Tab`、方向键选符号；`-` / `=`（及 `Page Up/Down`）翻页；`Space` / `Enter` 上屏选中符号并关闭；`Esc` / `Backspace` / `Shift+Tab` 关闭且不输出；其他按键被吞掉，不会漏字到应用。
-- 空闲时在组字状态下按 `Shift+,`、`Shift+.`、`Shift+/`：分别直接输入字面 ASCII 的 `,`、`.`、`?`；如果正在组字，会先上屏当前首选字，再紧跟标点。
+- 空闲时在组字状态下按 `Shift+,`、`Shift+.`、`Shift+/`：分别直接输入标点；默认“全角符号”输出 `，`、`。`、`？`，设置为“半角符号”时输出字面 ASCII 的 `,`、`.`、`?`；如果正在组字，会先上屏当前首选字，再紧跟标点。
+- 符号宽度设置（`HKCU\Software\Conime\IME\FullWidthSymbols`，默认 `1` 全角符号，`0` 半角符号）同时控制上述 `Shift` 标点与长按符号输入中 ASCII 标点/符号的全角转换（例如 `,`→`，`、`.`→`。`、`?`→`？`、`<`→`＜`、`!`→`！`）；ASCII 字母与数字保持半角不变。符号面板仍按 `symbols.txt` 原样列出全部半角/全角符号供直接选择。
 - 不按 Shift 的 `,`、`.`、`/`、`;` 保留为标准注音键位（ㄝ、ㄡ、ㄥ、ㄤ）。
 
 ### 长按按键输入模式
 
-- 按住任意注音键不放约 450 ms（字母、数字、声调及 `,`、`.`、`/`、`;`、`-`、`\` 键）会弹出候选窗，列出该物理键的全部符号，按“注音/声调 → 未按 Shift 的字符 → 按 Shift 的字符”排列；例如 `,` 键依次为 `ㄝ`、`,`、`<`，`Q` 键依次为 `ㄆ`、`q`、`Q`。
+- 按住任意注音键不放约 450 ms（字母、数字、声调及 `,`、`.`、`/`、`;`、`-`、`\` 键）会弹出候选窗，列出该物理键的全部符号，按“注音/声调 → 未按 Shift 的字符 → 按 Shift 的字符”排列；默认全角符号下 `,` 键依次为 `ㄝ`、`，`、`＜`（设为半角符号时为 `ㄝ`、`,`、`<`），`Q` 键依次为 `ㄆ`、`q`、`Q`（字母与数字始终为半角）。
 - 按住期间选中状态每 500 ms 在全部符号间循环移动，候选窗高亮当前项；松开按键后把当前选中的符号直接上屏。若松开前正在组字，会先上屏当前首选候选字，再紧跟所选符号（与 `Shift+,.` 标点规则一致），随后清空组合。
 - 长按期间系统自动重复的按键事件会被吞掉，不会重复输入；先松开按键（未到长按时间）则按普通按键处理。`Shift` 组合键、符号面板打开时以及组字中的 `-` 翻页键不进入长按模式。
 
@@ -133,9 +134,10 @@
 - **候选字大小**：14–30 逻辑像素（96 DPI 基准，默认 21），滑块实时预览，候选窗格子与字体同步缩放。
 - **候选角标颜色**：点击“选择颜色…”打开系统调色板设置 8×8 候选格经纬角标的颜色（默认 `#E53935`），右侧色块实时预览。
 - **展示虚拟键盘**：复选框，开启后在候选窗上方显示虚拟键盘并按色表高亮按键（默认关闭）。
+- **符号宽度**：全角符号（默认）/ 半角符号二选一，控制 `Shift` 标点与长按符号输入中的标点/符号宽度。
 - **选字动效**：右侧分组可启用/关闭动效，设置列填充颜色与时长、行填充颜色与时长、选中蓝底颜色。
 - **上屏抛射动效**：右侧分组可设置 SHIFT 选字后上屏延迟（默认 350 ms）、放大时长与比例、抛物线最低/最高高度、抛射基础时长、打字速度影响比例。
-- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode`、`CandidateFontSize`、`CandidateFontFamily`、`CandidateBadgeColor`、`ShowVirtualKeyboard` 以及上列动效参数），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
+- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode`、`CandidateFontSize`、`CandidateFontFamily`、`CandidateBadgeColor`、`ShowVirtualKeyboard`、`FullWidthSymbols` 以及上列动效参数），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
 - 支持高 DPI 系统缩放；可用 `Tab` 在控件间切换，`Enter` 保存，`Esc` 关闭。
 
 ## 构建
@@ -243,8 +245,8 @@ windows/
   src/
     engine.h / engine.cpp     可移植注音输入状态机：缓冲、声调替换、自动上屏、
                               8×8 分页、Tab/方向键导航、鼠标点击直上屏、符号面板、标点、长按符号选择、学习、简繁模式
-    settings.h / settings.cpp 设置注册表读写（ScriptMode、CandidateFontSize、CandidateFontFamily、CandidateBadgeColor、ShowVirtualKeyboard 及选字/上屏动效参数）、变更广播、打开设置与托盘助手
-    settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字体下拉、候选字大小滑块与预览、角标高亮色选择、虚拟键盘开关、选字与上屏动效参数，单实例）
+    settings.h / settings.cpp 设置注册表读写（ScriptMode、CandidateFontSize、CandidateFontFamily、CandidateBadgeColor、ShowVirtualKeyboard、FullWidthSymbols 及选字/上屏动效参数）、变更广播、打开设置与托盘助手
+    settings_app.cpp          原生 Win32 设置界面（简繁模式、候选字体下拉、候选字大小滑块与预览、角标高亮色选择、虚拟键盘开关、全角/半角符号、选字与上屏动效参数，单实例）
     tray_app.cpp              通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）
     candidate_window.h/.cpp   原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、左键点字上屏、右键打开设置、行列填充/放大/抛物线抛射动效及透明分层抛射浮窗）
     virtual_keyboard.h/.cpp   原生 Win32/GDI 虚拟键盘窗口（完整 QWERTY + 注音标注、始终始终紧贴候选窗上方同宽无缝拼接、按键赤橙黄绿青蓝紫循环高亮、依次连线箭头与上屏重置）
@@ -287,7 +289,7 @@ windows/
 
 - `windows\build.ps1 -Test`：MSVC x64 Release 构建通过，无编译警告（工程源码）。
 - MSI 验证：`windows\package_msi.ps1 -NoBuild` 生成 `Conime-1.2.0-x64.msi`；管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中仅 `zh-Hans-CN` 出现一个 Conime 简体配置（旧版 `zh-Hant-TW`/`0x0404` 残留会被自动清理），开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
-- `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、Shift 单选第一列后松开提交第 1 行、长按符号循环/提交/组字时追加、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式/字体名归一化检查。
+- `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、Shift 单选第一列后松开提交第 1 行、长按符号循环/提交/组字时追加、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式/字体名归一化检查；同时验证符号宽度默认全角与半角切换下 `Shift` 标点和长按符号列表/提交的转换。
 - `com_smoke`：壳 DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过；并加载实现 DLL 校验 `ConimeImplAbiVersion == 1`、`ConimeImplCreate`、`IConimeImpl` 的 `IUnknown`/`IsComposing`、引用计数与 `ConimeImplCanUnloadNow`。
 - DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`、`DllInstall`。
 - 设置界面自动化验证：启动 `conime_settings.exe`，切换简繁单选项、拖动滑块、点击保存后，预览标签更新且 `HKCU\Software\Conime\IME` 的 `ScriptMode` / `CandidateFontSize` / `CandidateFontFamily` 正确写入；重新打开时能读取已保存值。
@@ -302,7 +304,7 @@ windows/
 - 通过提权的 `windows\install.ps1` 安装到 `C:\Program Files\Conime`（含 `conime_settings.exe` 与开始菜单快捷方式）；`Win+Space` 切换到 Conime 后，新启动的记事本加载 `C:\Program Files\Conime\conime_tsf.dll`。
 - 输入 `1` `u` `4` 显示组合文本 `ㄅㄧˋ` 与 8×8 候选窗（`1/5` 页），`Space` 上屏首选字并隐藏候选窗。
 - `Tab` 开始选字、方向键移动、`Space` 上屏所选候选；`-` 空闲输入 ㄦ、组字中 `=`/`-` 翻页；`Esc` 取消并清空组合文本。
-- `Shift+,` / `Shift+.` / `Shift+/` 直接输出 `,` `.` `?`；`Shift+Tab` 打开 8×8 符号面板（`1/8` 页，477 项），`Tab` + `Space` 上屏所选符号。
+- `Shift+,` / `Shift+.` / `Shift+/` 默认直接输出全角 `，` `。` `？`（设置切换为半角符号后输出 `,` `.` `?`）；`Shift+Tab` 打开 8×8 符号面板（`1/8` 页，477 项），`Tab` + `Space` 上屏所选符号。
 - 简体模式（`sc`）下输入 `j` `4`（ㄨˋ），`Tab` `Tab` `Space` 上屏第二个候选“务”；候选窗隐藏。繁体模式候选为“物、務、誤……”，不含“务”。
 - 设置 `CandidateFontSize=27` 时候选窗实测 `508×520`（96 DPI）；在设置界面改为 `21` 并保存后，下一次组合实测 `412×424`，设置立即被输入法读取。
 
