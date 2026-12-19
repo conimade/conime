@@ -38,6 +38,11 @@ std::wstring ModuleDirectory() {
     return path.substr(0, slash);
 }
 
+constexpr int kLongPressStartTimerId = 2;
+constexpr int kLongPressCycleTimerId = 3;
+constexpr UINT kLongPressDelayMs = 450;
+constexpr UINT kLongPressCycleMs = 500;
+
 }  // namespace
 
 // ------------------------------------------------------------------ EditSession
@@ -157,6 +162,8 @@ void TextService::RefreshContextFromFocus() {
 
 void TextService::SetActiveContext(ITfContext* context) {
     if (context == nullptr || context == context_.Get()) return;
+    CancelPendingLongPress();
+    badgeHeldVk_ = 0;
     composition_.Reset();
     engine_.Reset();
     context_ = context;
@@ -190,6 +197,7 @@ HRESULT TextService::Activate(ITfThreadMgr* threadMgr, TfClientId clientId) {
         UpdateCandidateWindow();
     });
     window_.SetCommitDelayCallback([this]() { CommitPendingEdit(); });
+    window_.SetTimerCallback([this](int timerId) { OnLongPressTimer(timerId); });
     window_.SetItemClickedCallback([this](int index) {
         const WindowState before = engine_.GetWindowState();
         const EngineOutcome outcome = engine_.CommitAt(index);
@@ -224,6 +232,8 @@ STDMETHODIMP TextService::Deactivate() {
         clientId_ != TF_CLIENTID_NULL) {
         RequestEdit(L"", L"", false);
     }
+    CancelPendingLongPress();
+    badgeHeldVk_ = 0;
     composition_.Reset();
     engine_.Reset();
 
@@ -231,6 +241,7 @@ STDMETHODIMP TextService::Deactivate() {
     window_.SetSettingsChangedCallback(nullptr);
     window_.SetItemClickedCallback(nullptr);
     window_.SetCommitDelayCallback(nullptr);
+    window_.SetTimerCallback(nullptr);
     window_.Hide();
     keyboard_.Hide();
     keyboard_.ResetHighlights();
@@ -253,6 +264,8 @@ STDMETHODIMP TextService::Deactivate() {
 STDMETHODIMP TextService::OnSetFocus(BOOL foreground) {
     if (!foreground) {
         CommitPendingEdit();
+        CancelPendingLongPress();
+        badgeHeldVk_ = 0;
         engine_.CancelPendingBadge();
         window_.Hide();
         keyboard_.Hide();
@@ -281,46 +294,104 @@ STDMETHODIMP TextService::OnTestKeyUp(ITfContext* /*context*/, WPARAM wParam,
     return S_OK;
 }
 
-STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM lParam,
-                                    BOOL* eaten) {
-    if (eaten == nullptr) return E_POINTER;
-    *eaten = FALSE;
-    if (!active_ || !engine_.IsInitialized()) return S_OK;
+bool TextService::IsLongPressEligible(const KeyInput& input) const {
+    if (input.ctrl || input.alt || input.shift) return false;
+    if (engine_.IsSymbolsOpen() || engine_.IsLongPressOpen()) return false;
+    // While composing '-' is the previous-page key, not a long-press symbol key.
+    if (input.vk == VK_OEM_MINUS && engine_.IsComposing()) return false;
+    if (!engine_.CanHandle(input)) return false;
+    return engine_.CanLongPress(input.vk);
+}
 
-    // A previous SHIFT selection may still be waiting out its pre-commit
-    // delay; apply it before processing the new key so text stays in order.
-    CommitPendingEdit();
-    engine_.ReloadScriptMode();
-    const KeyInput input = BuildKeyInput(wParam);
-    if (!engine_.CanHandle(input)) return S_OK;
-
-    // Ignore auto-repeat of the first coordinate digit so holding Shift+1
-    // does not accidentally commit badge 11 before the latitude digit.
-    const bool repeated = (lParam & (1LL << 30)) != 0;
-    if (repeated && input.shift && input.vk >= '0' && input.vk <= '9' &&
-        engine_.HasPendingBadge()) {
-        if (input.vk < 256) eatenKeys_[input.vk] = true;
-        *eaten = TRUE;
-        return S_OK;
+void TextService::OnLongPressTimer(int timerId) {
+    if (!active_ || !engine_.IsInitialized()) return;
+    if (timerId == kLongPressStartTimerId) {
+        if (!longPressPending_) return;
+        window_.StopTimer(kLongPressStartTimerId);
+        if (!engine_.BeginLongPress(longPressVk_)) {
+            longPressPending_ = false;
+            longPressVk_ = 0;
+            longPressInput_ = KeyInput{};
+            return;
+        }
+        longPressPending_ = false;
+        keyboard_.Highlight(longPressVk_);
+        window_.StartTimer(kLongPressCycleTimerId, kLongPressCycleMs);
+        UpdateCandidateWindow();
+        return;
     }
+    if (timerId == kLongPressCycleTimerId) {
+        if (!engine_.IsLongPressOpen()) {
+            window_.StopTimer(kLongPressCycleTimerId);
+            return;
+        }
+        engine_.CycleLongPress();
+        UpdateCandidateWindow();
+    }
+}
 
-    if (context != nullptr) SetActiveContext(context);
+void TextService::FlushPendingLongPress() {
+    if (!longPressPending_) return;
+    window_.StopTimer(kLongPressStartTimerId);
+    longPressPending_ = false;
+    const KeyInput pending = longPressInput_;
+    longPressVk_ = 0;
+    longPressInput_ = KeyInput{};
+    if (engine_.CanHandle(pending)) {
+        ProcessKeyInput(pending, false, true);
+    }
+}
 
+void TextService::CancelPendingLongPress() {
+    window_.StopTimer(kLongPressStartTimerId);
+    window_.StopTimer(kLongPressCycleTimerId);
+    longPressPending_ = false;
+    longPressVk_ = 0;
+    longPressInput_ = KeyInput{};
+    engine_.CancelLongPress();
+}
+
+void TextService::FinishLongPressAndCommit() {
+    window_.StopTimer(kLongPressStartTimerId);
+    window_.StopTimer(kLongPressCycleTimerId);
+    if (!engine_.IsLongPressOpen()) {
+        longPressPending_ = false;
+        longPressVk_ = 0;
+        longPressInput_ = KeyInput{};
+        return;
+    }
     const WindowState beforeState = engine_.GetWindowState();
-    const bool gridWasVisible = beforeState.visible;
-    const int previouslySelected = beforeState.selected;
+    const std::wstring previousBuffer = engine_.Buffer();
+    const KeyInput input = longPressInput_;
+    longPressPending_ = false;
+    longPressVk_ = 0;
+    const EngineOutcome outcome = engine_.FinishLongPress();
+    longPressInput_ = KeyInput{};
+    if (!outcome.eaten) return;
+    ApplyEngineOutcome(input, outcome, beforeState, previousBuffer, false, false);
+}
+
+bool TextService::ProcessKeyInput(const KeyInput& input, bool repeated, bool recordTyping) {
+    const WindowState beforeState = engine_.GetWindowState();
     const std::wstring previousBuffer = engine_.Buffer();
     const EngineOutcome outcome = engine_.HandleKey(input);
-    if (!outcome.eaten) return S_OK;
+    if (!outcome.eaten) return false;
+    ApplyEngineOutcome(input, outcome, beforeState, previousBuffer, repeated, recordTyping);
+    return true;
+}
 
-    if (input.vk < 256) eatenKeys_[input.vk] = true;
-    *eaten = TRUE;
+void TextService::ApplyEngineOutcome(const KeyInput& input, const EngineOutcome& outcome,
+                                     const WindowState& beforeState,
+                                     const std::wstring& previousBuffer, bool repeated,
+                                     bool recordTyping) {
+    const bool gridWasVisible = beforeState.visible;
+    const int previouslySelected = beforeState.selected;
 
     const bool isTypingKey =
         input.vk != VK_BACK && input.vk != VK_ESCAPE && input.vk != VK_TAB &&
         input.vk != VK_LEFT && input.vk != VK_RIGHT && input.vk != VK_UP &&
         input.vk != VK_DOWN && input.vk != VK_PRIOR && input.vk != VK_NEXT;
-    if (!repeated && isTypingKey) RecordTypingKey();
+    if (recordTyping && !repeated && isTypingKey) RecordTypingKey();
 
     if (!outcome.commitText.empty()) {
         // A character was committed: clear the highlight trail and restart the
@@ -343,15 +414,18 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     }
 
     // Badge selection animations. The first digit starts a top-to-bottom
-    // column fill; the second digit consumes it and starts the row fill /
-    // selection / launch sequence before the composition is removed.
+    // column fill; the second digit (or Shift release for row 1) consumes it
+    // and starts the row fill / selection / launch sequence.
     if (!outcome.badgeInput) {
         window_.CancelPendingSelection();
-    } else if (!outcome.badgeCommit) {
-        if (engine_.HasPendingBadge()) {
-            window_.StartColumnFill(engine_.PendingBadgeColumn());
-        } else {
-            window_.CancelPendingSelection();
+    } else {
+        badgeHeldVk_ = engine_.HasPendingBadge() ? engine_.PendingBadgeVk() : 0;
+        if (!outcome.badgeCommit) {
+            if (engine_.HasPendingBadge()) {
+                window_.StartColumnFill(engine_.PendingBadgeColumn());
+            } else {
+                window_.CancelPendingSelection();
+            }
         }
     }
 
@@ -391,6 +465,67 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         }
     }
     UpdateCandidateWindow();
+}
+
+STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM lParam,
+                                    BOOL* eaten) {
+    if (eaten == nullptr) return E_POINTER;
+    *eaten = FALSE;
+    if (!active_ || !engine_.IsInitialized()) return S_OK;
+
+    const KeyInput input = BuildKeyInput(wParam);
+    const bool repeated = (lParam & (1LL << 30)) != 0;
+
+    // Swallow auto-repeat of a key that is waiting for or driving the
+    // long-press chooser; its timers own the popup and selection cycling.
+    if ((longPressPending_ || engine_.IsLongPressOpen()) && input.vk == longPressVk_) {
+        if (input.vk < 256) eatenKeys_[input.vk] = true;
+        *eaten = TRUE;
+        return S_OK;
+    }
+    // If Shift was released to commit a single badge column while its digit
+    // is still physically held, swallow that digit's auto-repeat.
+    if (repeated && badgeHeldVk_ != 0 && input.vk == badgeHeldVk_) {
+        if (input.vk < 256) eatenKeys_[input.vk] = true;
+        *eaten = TRUE;
+        return S_OK;
+    }
+
+    // A previous SHIFT selection may still be waiting out its pre-commit
+    // delay; apply it before processing the new key so text stays in order.
+    CommitPendingEdit();
+    engine_.ReloadScriptMode();
+
+    // Another key arriving while a chooser or held symbol key is still open
+    // completes that gesture first so text stays in order.
+    if (engine_.IsLongPressOpen() && input.vk != longPressVk_) FinishLongPressAndCommit();
+    if (longPressPending_ && input.vk != longPressVk_) FlushPendingLongPress();
+    if (!engine_.CanHandle(input)) return S_OK;
+
+    // Ignore auto-repeat of the first coordinate digit so holding Shift+1
+    // does not accidentally commit badge 11 before the latitude digit.
+    if (repeated && input.shift && input.vk >= '0' && input.vk <= '9' &&
+        engine_.HasPendingBadge()) {
+        if (input.vk < 256) eatenKeys_[input.vk] = true;
+        *eaten = TRUE;
+        return S_OK;
+    }
+
+    if (context != nullptr) SetActiveContext(context);
+
+    if (IsLongPressEligible(input)) {
+        longPressPending_ = true;
+        longPressVk_ = input.vk;
+        longPressInput_ = input;
+        if (input.vk < 256) eatenKeys_[input.vk] = true;
+        *eaten = TRUE;
+        window_.StartTimer(kLongPressStartTimerId, kLongPressDelayMs);
+        return S_OK;
+    }
+
+    if (!ProcessKeyInput(input, repeated, true)) return S_OK;
+    if (input.vk < 256) eatenKeys_[input.vk] = true;
+    *eaten = TRUE;
     return S_OK;
 }
 
@@ -400,13 +535,40 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext* /*context*/, WPARAM wParam, LPARAM
     const bool matched = wParam < 256 && eatenKeys_[wParam];
     if (matched) eatenKeys_[wParam] = false;
     *eaten = matched ? TRUE : FALSE;
-    // Releasing Shift before the second coordinate digit cancels the pending
-    // longitude/latitude badge entry.
-    if (active_ && engine_.HasPendingBadge() &&
-        (wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT)) {
-        engine_.CancelPendingBadge();
-        window_.CancelPendingSelection();
+    if (!active_) return S_OK;
+
+    if (longPressPending_ && wParam == longPressVk_) {
+        CommitPendingEdit();
+        engine_.ReloadScriptMode();
+        FlushPendingLongPress();
+        if (wParam < 256 && badgeHeldVk_ == wParam) badgeHeldVk_ = 0;
+        return S_OK;
     }
+    if (engine_.IsLongPressOpen() && wParam == longPressVk_) {
+        CommitPendingEdit();
+        engine_.ReloadScriptMode();
+        FinishLongPressAndCommit();
+        if (wParam < 256 && badgeHeldVk_ == wParam) badgeHeldVk_ = 0;
+        return S_OK;
+    }
+    // Releasing Shift with only the longitude digit entered selects row 1 of
+    // that column (for example Shift+7 release commits column 7, row 1).
+    if (engine_.HasPendingBadge() &&
+        (wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT)) {
+        CommitPendingEdit();
+        engine_.ReloadScriptMode();
+        const uint32_t pendingVk = engine_.PendingBadgeVk();
+        const WindowState beforeState = engine_.GetWindowState();
+        const std::wstring previousBuffer = engine_.Buffer();
+        const EngineOutcome outcome = engine_.CommitPendingBadge();
+        if (outcome.eaten) {
+            KeyInput input;
+            input.vk = static_cast<uint32_t>(wParam);
+            ApplyEngineOutcome(input, outcome, beforeState, previousBuffer, false, false);
+            badgeHeldVk_ = pendingVk;
+        }
+    }
+    if (wParam < 256 && badgeHeldVk_ == wParam) badgeHeldVk_ = 0;
     return S_OK;
 }
 
@@ -437,6 +599,8 @@ STDMETHODIMP TextService::OnThreadSetFocus(ITfDocumentMgr* focus,
     }
     if (context.Get() != context_.Get()) {
         CommitPendingEdit();
+        CancelPendingLongPress();
+        badgeHeldVk_ = 0;
         composition_.Reset();
         engine_.Reset();
         context_ = context;
@@ -461,6 +625,8 @@ STDMETHODIMP TextService::OnPushContext(ITfContext* context) {
 STDMETHODIMP TextService::OnPopContext(ITfContext* context) {
     if (context != nullptr && context == context_.Get()) {
         CommitPendingEdit();
+        CancelPendingLongPress();
+        badgeHeldVk_ = 0;
         composition_.Reset();
         engine_.Reset();
         context_.Reset();
@@ -478,6 +644,8 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie /*ec*/,
     if (composition != nullptr && composition == composition_.Get()) {
         composition_.Reset();
         CommitPendingEdit();
+        CancelPendingLongPress();
+        badgeHeldVk_ = 0;
         engine_.Reset();
         for (bool& key : eatenKeys_) key = false;
         UpdateCandidateWindow();

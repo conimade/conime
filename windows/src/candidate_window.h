@@ -44,6 +44,11 @@ public:
     void SetJoinEdge(WindowJoinEdge edge);
     void SetSettingsChangedCallback(std::function<void()> callback);
     void SetItemClickedCallback(std::function<void(int)> callback);
+    // Generic input timers (for example the long-press symbol chooser) share
+    // the candidate window's message pump so the service needs no extra HWND.
+    void SetTimerCallback(std::function<void(int)> callback);
+    void StartTimer(int timerId, UINT elapseMs);
+    void StopTimer(int timerId);
 
     // Selection animations. The first badge digit starts a top-to-bottom red
     // fill of the chosen column; the second digit commits the cell and plays a
@@ -197,6 +202,7 @@ private:
     bool hasAnchor_ = false;
     std::function<void()> settingsChangedCallback_;
     std::function<void(int)> itemClickedCallback_;
+    std::function<void(int)> timerCallback_;
     std::function<void()> commitDelayCallback_;
 
     // Pending first-digit column fill.

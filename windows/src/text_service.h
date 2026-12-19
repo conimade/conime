@@ -94,6 +94,16 @@ private:
 
     HRESULT RequestEdit(const std::wstring& commitText, const std::wstring& buffer,
                         bool hasBuffer);
+    bool ProcessKeyInput(const KeyInput& input, bool repeated, bool recordTyping);
+    void ApplyEngineOutcome(const KeyInput& input, const EngineOutcome& outcome,
+                            const WindowState& beforeState,
+                            const std::wstring& previousBuffer, bool repeated,
+                            bool recordTyping);
+    bool IsLongPressEligible(const KeyInput& input) const;
+    void OnLongPressTimer(int timerId);
+    void FlushPendingLongPress();
+    void CancelPendingLongPress();
+    void FinishLongPressAndCommit();
     void ApplyEditSession(TfEditCookie ec, ITfContext* context,
                           const std::wstring& commitText, const std::wstring& buffer,
                           bool hasBuffer);
@@ -131,6 +141,10 @@ private:
     std::wstring pendingCommitText_;
     std::wstring pendingCommitBuffer_;
     bool pendingCommitHasBuffer_ = false;
+    bool longPressPending_ = false;
+    uint32_t longPressVk_ = 0;
+    KeyInput longPressInput_{};
+    uint32_t badgeHeldVk_ = 0;
 };
 
 }  // namespace conime_win

@@ -199,6 +199,7 @@ void CandidateWindow::Destroy() {
     }
     commit_ = CommitAnimation{};
     commitDelayCallback_ = nullptr;
+    timerCallback_ = nullptr;
     pendingColumn_ = 0;
     if (overlayHwnd_ != nullptr) {
         DestroyWindow(overlayHwnd_);
@@ -463,6 +464,20 @@ void CandidateWindow::SetSettingsChangedCallback(std::function<void()> callback)
 
 void CandidateWindow::SetItemClickedCallback(std::function<void(int)> callback) {
     itemClickedCallback_ = std::move(callback);
+}
+
+void CandidateWindow::SetTimerCallback(std::function<void(int)> callback) {
+    timerCallback_ = std::move(callback);
+}
+
+void CandidateWindow::StartTimer(int timerId, UINT elapseMs) {
+    if (hwnd_ == nullptr || timerId <= 0) return;
+    SetTimer(hwnd_, static_cast<UINT_PTR>(timerId), elapseMs, nullptr);
+}
+
+void CandidateWindow::StopTimer(int timerId) {
+    if (hwnd_ == nullptr || timerId <= 0) return;
+    KillTimer(hwnd_, static_cast<UINT_PTR>(timerId));
 }
 
 // ------------------------------------------------------------------ animation
@@ -1136,6 +1151,10 @@ LRESULT CandidateWindow::WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_TIMER:
             if (wParam == kAnimationTimerId) {
                 TickAnimation();
+                return 0;
+            }
+            if (timerCallback_) {
+                timerCallback_(static_cast<int>(wParam));
                 return 0;
             }
             break;

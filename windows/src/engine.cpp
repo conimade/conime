@@ -111,6 +111,42 @@ ScriptMode ScriptModeFromValue(const std::wstring& value) {
 constexpr int kConversionS2T = 1;
 constexpr int kConversionT2S = 2;
 
+struct AsciiKeyDef {
+    uint32_t vk;
+    wchar_t plain;
+    wchar_t shifted;
+};
+
+constexpr AsciiKeyDef kAsciiKeys[] = {
+    {'1', L'1', L'!'}, {'2', L'2', L'@'}, {'3', L'3', L'#'},
+    {'4', L'4', L'$'}, {'5', L'5', L'%'}, {'6', L'6', L'^'},
+    {'7', L'7', L'&'}, {'8', L'8', L'*'}, {'9', L'9', L'('},
+    {'0', L'0', L')'},
+    {'A', L'a', L'A'}, {'B', L'b', L'B'}, {'C', L'c', L'C'},
+    {'D', L'd', L'D'}, {'E', L'e', L'E'}, {'F', L'f', L'F'},
+    {'G', L'g', L'G'}, {'H', L'h', L'H'}, {'I', L'i', L'I'},
+    {'J', L'j', L'J'}, {'K', L'k', L'K'}, {'L', L'l', L'L'},
+    {'M', L'm', L'M'}, {'N', L'n', L'N'}, {'O', L'o', L'O'},
+    {'P', L'p', L'P'}, {'Q', L'q', L'Q'}, {'R', L'r', L'R'},
+    {'S', L's', L'S'}, {'T', L't', L'T'}, {'U', L'u', L'U'},
+    {'V', L'v', L'V'}, {'W', L'w', L'W'}, {'X', L'x', L'X'},
+    {'Y', L'y', L'Y'}, {'Z', L'z', L'Z'},
+    {VK_OEM_COMMA, L',', L'<'}, {VK_OEM_PERIOD, L'.', L'>'},
+    {VK_OEM_2, L'/', L'?'}, {VK_OEM_1, L';', L':'},
+    {VK_OEM_MINUS, L'-', L'_'}, {VK_OEM_5, L'\\', L'|'},
+};
+
+bool AsciiKeyCharacters(uint32_t vk, wchar_t& plain, wchar_t& shifted) {
+    for (const AsciiKeyDef& key : kAsciiKeys) {
+        if (key.vk == vk) {
+            plain = key.plain;
+            shifted = key.shifted;
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 Engine::Engine() = default;
@@ -166,6 +202,10 @@ void Engine::Shutdown() {
     symbolKeys_.clear();
     candidates_.clear();
     symbols_.clear();
+    longPressItems_.clear();
+    longPressOpen_ = false;
+    longPressVk_ = 0;
+    longPressSelected_ = 0;
     learned_.clear();
     learnSequence_ = 0;
     symbolsOpen_ = false;
@@ -364,6 +404,75 @@ void Engine::SaveLearned() {
     MoveFileExW(temp.c_str(), learnedPath_.c_str(), MOVEFILE_REPLACE_EXISTING);
 }
 
+std::vector<std::wstring> Engine::LongPressSymbols(uint32_t vk) const {
+    std::vector<std::wstring> items;
+    std::wstring zhuyin;
+    if (MapBopomofo(vk, zhuyin)) items.push_back(zhuyin);
+    wchar_t plain = 0;
+    wchar_t shifted = 0;
+    if (AsciiKeyCharacters(vk, plain, shifted)) {
+        if (plain != 0) items.emplace_back(1, plain);
+        if (shifted != 0 && shifted != plain) items.emplace_back(1, shifted);
+    }
+    return items;
+}
+
+bool Engine::CanLongPress(uint32_t vk) const {
+    return LongPressSymbols(vk).size() >= 2;
+}
+
+bool Engine::BeginLongPress(uint32_t vk) {
+    std::vector<std::wstring> items = LongPressSymbols(vk);
+    if (items.size() < 2) return false;
+    CancelPendingBadge();
+    longPressOpen_ = true;
+    longPressVk_ = vk;
+    longPressItems_ = std::move(items);
+    longPressSelected_ = 0;
+    return true;
+}
+
+bool Engine::CycleLongPress(int delta) {
+    if (!longPressOpen_ || longPressItems_.empty()) return false;
+    const int count = static_cast<int>(longPressItems_.size());
+    int next = longPressSelected_ + delta;
+    next %= count;
+    if (next < 0) next += count;
+    longPressSelected_ = next;
+    return true;
+}
+
+EngineOutcome Engine::FinishLongPress() {
+    EngineOutcome out;
+    if (!longPressOpen_ || longPressItems_.empty()) return out;
+    const int index = std::clamp(longPressSelected_, 0,
+                                 static_cast<int>(longPressItems_.size()) - 1);
+    const std::wstring selectedSymbol = longPressItems_[static_cast<size_t>(index)];
+    longPressOpen_ = false;
+    longPressVk_ = 0;
+    longPressItems_.clear();
+    longPressSelected_ = 0;
+
+    out.eaten = true;
+    if (!buffer_.empty()) {
+        const std::wstring display = CurrentDisplayCandidate();
+        if (!display.empty()) {
+            out.commitText = ToOutputText(display);
+            LearnDisplay(display);
+        }
+        ClearComposition();
+    }
+    out.commitText += selectedSymbol;
+    return out;
+}
+
+void Engine::CancelLongPress() {
+    longPressOpen_ = false;
+    longPressVk_ = 0;
+    longPressItems_.clear();
+    longPressSelected_ = 0;
+}
+
 bool Engine::MapBopomofo(uint32_t vk, std::wstring& symbol) const {
     const wchar_t* mapped = nullptr;
     switch (vk) {
@@ -473,6 +582,7 @@ void Engine::ClearComposition() {
     page_ = 0;
     navActive_ = false;
     badgeColumn_ = 0;
+    badgeVk_ = 0;
 }
 
 void Engine::ResetNavigation() {
@@ -661,6 +771,7 @@ void Engine::CloseSymbols() {
 }
 
 void Engine::Reset() {
+    CancelLongPress();
     ClearComposition();
     CloseSymbols();
 }
@@ -708,16 +819,20 @@ void Engine::HandleBadgeDigit(uint32_t vk, EngineOutcome& out) {
     if (digit < 1 || digit > kGridCols) {
         // Coordinates only use digits 1-8 on both axes.
         badgeColumn_ = 0;
+        badgeVk_ = 0;
         return;
     }
     if (badgeColumn_ == 0) {
-        // First digit = longitude (column), wait for the latitude digit.
+        // First digit = longitude (column), wait for the latitude digit or a
+        // Shift release (which selects row 1).
         badgeColumn_ = digit;
+        badgeVk_ = vk;
         return;
     }
     const int column = badgeColumn_;
     const int row = digit;
     badgeColumn_ = 0;
+    badgeVk_ = 0;
     EngineOutcome commit = CommitAt(LocalIndexForBadge(column, row));
     commit.eaten = true;
     commit.badgeInput = true;
@@ -727,6 +842,25 @@ void Engine::HandleBadgeDigit(uint32_t vk, EngineOutcome& out) {
         commit.badgeRow = row;
     }
     out = commit;
+}
+
+EngineOutcome Engine::CommitPendingBadge() {
+    EngineOutcome out;
+    if (badgeColumn_ <= 0) return out;
+    const int column = badgeColumn_;
+    const int row = 1;
+    badgeColumn_ = 0;
+    badgeVk_ = 0;
+    EngineOutcome commit = CommitAt(LocalIndexForBadge(column, row));
+    commit.eaten = true;
+    commit.badgeInput = true;
+    if (!commit.commitText.empty()) {
+        commit.badgeCommit = true;
+        commit.badgeColumn = column;
+        commit.badgeRow = row;
+    }
+    out = std::move(commit);
+    return out;
 }
 
 EngineOutcome Engine::CommitAt(int localIndex) {
@@ -765,6 +899,11 @@ EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
         return out;
     }
     badgeColumn_ = 0;
+    badgeVk_ = 0;
+    if (longPressOpen_) {
+        out.eaten = true;
+        return out;
+    }
 
     if (symbolsOpen_) {
         if (in.shift && in.vk == VK_TAB) {
@@ -967,6 +1106,18 @@ EngineOutcome Engine::HandleKeyInternal(const KeyInput& in) {
 
 WindowState Engine::GetWindowState() const {
     WindowState state;
+    if (longPressOpen_ && !longPressItems_.empty()) {
+        state.visible = true;
+        state.symbols = true;
+        state.title = L"\u9577\u6309";
+        state.items = &longPressItems_;
+        state.page = 0;
+        state.pageCount = 1;
+        state.pageStart = 0;
+        state.itemCount = static_cast<int>(longPressItems_.size());
+        state.selected = std::clamp(longPressSelected_, 0, state.itemCount - 1);
+        return state;
+    }
     if (symbolsOpen_ && !symbols_.empty()) {
         const int total = static_cast<int>(symbols_.size());
         const int pageCount = (total + kPageSize - 1) / kPageSize;

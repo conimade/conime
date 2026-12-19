@@ -85,10 +85,24 @@ public:
     // Candidate/symbol badges use longitude/latitude grid coordinates:
     // the horizontal column is longitude 1-8 (first digit) and the vertical
     // row is latitude 1-8 (second digit), so badge "16" is column 1, row 6.
-    // While Shift is held a first digit 1-8 stays pending until the second.
+    // While Shift is held a first digit 1-8 stays pending until the second
+    // digit arrives or Shift is released, which selects row 1.
     bool HasPendingBadge() const { return badgeColumn_ > 0; }
     int PendingBadgeColumn() const { return badgeColumn_; }
-    void CancelPendingBadge() { badgeColumn_ = 0; }
+    uint32_t PendingBadgeVk() const { return badgeVk_; }
+    void CancelPendingBadge() { badgeColumn_ = 0; badgeVk_ = 0; }
+    // Finishes a pending first longitude digit as column, row 1.
+    EngineOutcome CommitPendingBadge();
+
+    // Long-press symbol chooser: holding a physical key lists all of its
+    // symbols (for example the comma key offers ㄝ, ',' and '<').
+    bool CanLongPress(uint32_t vk) const;
+    bool IsLongPressOpen() const { return longPressOpen_; }
+    bool BeginLongPress(uint32_t vk);
+    bool CycleLongPress(int delta = 1);
+    EngineOutcome FinishLongPress();
+    void CancelLongPress();
+
     WindowState GetWindowState() const;
     void Reset();
 
@@ -122,6 +136,7 @@ private:
     static bool IsTone(const std::wstring& symbol);
     static bool IsInitial(const std::wstring& symbol);
 
+    std::vector<std::wstring> LongPressSymbols(uint32_t vk) const;
     bool ApplyBuffer(const std::wstring& next, bool requirePrefix, bool requireCandidates);
     bool TrySetBuffer(const std::wstring& next);
     bool TrySetToneBuffer(const std::wstring& next);
@@ -162,6 +177,12 @@ private:
     int page_ = 0;
     bool navActive_ = false;
     int badgeColumn_ = 0;
+    uint32_t badgeVk_ = 0;
+
+    bool longPressOpen_ = false;
+    uint32_t longPressVk_ = 0;
+    std::vector<std::wstring> longPressItems_;
+    int longPressSelected_ = 0;
 
     bool symbolsOpen_ = false;
     std::vector<std::wstring> symbols_;

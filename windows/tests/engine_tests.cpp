@@ -435,12 +435,40 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(!engine.HasPendingBadge() && engine.IsComposing());
             Press(engine, VK_ESCAPE);
 
-            // Cancelling (e.g. releasing Shift) discards a half-typed badge.
+            // Releasing Shift after only the first longitude digit selects
+            // row 1 of that column: Shift+7 release commits badge 71.
+            Press(engine, '1');
+            state = engine.GetWindowState();
+            const std::wstring item71 =
+                (*state.items)[state.pageStart + LocalIndexForBadge(7, 1)];
+            out = Press(engine, '7', true);
+            CHECK(out.eaten && out.badgeInput && out.commitText.empty());
+            CHECK(engine.HasPendingBadge());
+            CHECK(engine.PendingBadgeColumn() == 7);
+            CHECK(engine.PendingBadgeVk() == '7');
+            out = engine.CommitPendingBadge();
+            CHECK(out.eaten && out.badgeInput && out.badgeCommit);
+            CHECK(out.badgeColumn == 7 && out.badgeRow == 1);
+            CHECK(out.commitText == item71);
+            CHECK(!engine.HasPendingBadge() && !engine.IsComposing());
+
+            // The single-digit release path also works for the symbol palette.
+            Press(engine, VK_TAB, true);
+            state = engine.GetWindowState();
+            const std::wstring symbol21 = (*state.items)[LocalIndexForBadge(2, 1)];
+            out = Press(engine, '2', true);
+            CHECK(out.commitText.empty() && engine.HasPendingBadge());
+            out = engine.CommitPendingBadge();
+            CHECK(out.eaten && out.badgeCommit && out.badgeColumn == 2 && out.badgeRow == 1);
+            CHECK(out.commitText == symbol21 && !engine.IsSymbolsOpen());
+
+            // Cancelling (for example on focus loss) discards a half-typed badge.
             Press(engine, '1');
             out = Press(engine, '1', true);
             CHECK(out.commitText.empty() && engine.HasPendingBadge());
             engine.CancelPendingBadge();
             CHECK(!engine.HasPendingBadge() && engine.IsComposing());
+            Press(engine, VK_ESCAPE);
 
             // The symbol palette shares the same longitude/latitude badges.
             Press(engine, VK_ESCAPE);
@@ -465,6 +493,84 @@ int wmain(int argc, wchar_t** argv) {
             out = Press(engine, '6', true);
             CHECK(out.eaten && out.badgeInput && out.commitText.empty());
             CHECK(!engine.HasPendingBadge() && engine.IsSymbolsOpen());
+            Press(engine, VK_ESCAPE);
+        }
+
+        // ---------------------------------------------------------- long-press symbols
+        {
+            CHECK(engine.CanLongPress(VK_OEM_COMMA));
+            CHECK(engine.CanLongPress('Q'));
+            CHECK(!engine.CanLongPress(VK_SPACE));
+            CHECK(!engine.CanLongPress(VK_BACK));
+
+            // The comma key offers ㄝ, ',' and '<', starting at ㄝ.
+            CHECK(engine.BeginLongPress(VK_OEM_COMMA));
+            CHECK(engine.IsLongPressOpen());
+            WindowState state = engine.GetWindowState();
+            CHECK(state.visible && state.symbols && state.itemCount == 3);
+            CHECK(state.selected == 0);
+            CHECK(state.items != nullptr && state.items->size() == 3);
+            CHECK((*state.items)[0] == std::wstring(L"\u311D"));
+            CHECK((*state.items)[1] == std::wstring(L","));
+            CHECK((*state.items)[2] == std::wstring(L"<"));
+            CHECK(!engine.IsComposing());
+
+            // Selection cycles through all symbols in order and wraps around.
+            CHECK(engine.CycleLongPress());
+            CHECK(engine.GetWindowState().selected == 1);
+            CHECK(engine.CycleLongPress());
+            CHECK(engine.GetWindowState().selected == 2);
+            CHECK(engine.CycleLongPress());
+            CHECK(engine.GetWindowState().selected == 0);
+
+            // Releasing commits the currently selected symbol.
+            EngineOutcome out = engine.FinishLongPress();
+            CHECK(out.eaten);
+            CHECK(out.commitText == std::wstring(L"\u311D"));
+            CHECK(out.newBuffer.empty());
+            CHECK(!engine.IsLongPressOpen());
+            CHECK(!engine.GetWindowState().visible);
+
+            CHECK(engine.BeginLongPress(VK_OEM_COMMA));
+            CHECK(engine.CycleLongPress());
+            out = engine.FinishLongPress();
+            CHECK(out.eaten && out.commitText == std::wstring(L","));
+
+            CHECK(engine.BeginLongPress(VK_OEM_COMMA));
+            CHECK(engine.CycleLongPress());
+            CHECK(engine.CycleLongPress());
+            out = engine.FinishLongPress();
+            CHECK(out.eaten && out.commitText == std::wstring(L"<"));
+
+            // Letter keys list bopomofo, lowercase and uppercase: Q -> ㄆ q Q.
+            CHECK(engine.BeginLongPress('Q'));
+            state = engine.GetWindowState();
+            CHECK(state.itemCount == 3);
+            CHECK((*state.items)[0] == std::wstring(L"\u3106"));
+            CHECK((*state.items)[1] == std::wstring(L"q"));
+            CHECK((*state.items)[2] == std::wstring(L"Q"));
+            engine.CancelLongPress();
+
+            // Releasing while composing finalizes the preferred candidate and
+            // appends the chosen symbol, matching Shift-punctuation ordering.
+            Press(engine, '1');
+            Press(engine, 'U');
+            state = engine.GetWindowState();
+            const std::wstring preferred = (*state.items)[0];
+            CHECK(engine.BeginLongPress(VK_OEM_COMMA));
+            CHECK(engine.CycleLongPress());
+            out = engine.FinishLongPress();
+            CHECK(out.eaten);
+            CHECK(out.commitText == preferred + std::wstring(L","));
+            CHECK(out.newBuffer.empty());
+            CHECK(!engine.IsComposing());
+
+            // Cancelling closes the chooser without committing or clearing.
+            Press(engine, '1');
+            CHECK(engine.BeginLongPress(VK_OEM_COMMA));
+            engine.CancelLongPress();
+            CHECK(!engine.IsLongPressOpen());
+            CHECK(engine.IsComposing());
             Press(engine, VK_ESCAPE);
         }
 
