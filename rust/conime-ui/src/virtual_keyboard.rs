@@ -5,6 +5,10 @@ use std::time::Instant;
 
 use conime_config as config;
 
+use crate::animation::{
+    arrow_draw_progress, blend_color, key_color_mix, key_pop_scale, popup_fade_factor,
+};
+
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
@@ -36,6 +40,8 @@ const FADE_TIMER_ID: usize = 1;
 const FADE_TIMER_INTERVAL_MS: u32 = 8;
 const WINDOW_SHOW_DURATION_MS: f64 = 140.0;
 const WINDOW_HIDE_DURATION_MS: f64 = 100.0;
+const KEY_ANIM_DURATION_MS: f64 = 120.0;
+const ARROW_ANIM_DURATION_MS: f64 = 140.0;
 
 fn now_ms() -> f64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -215,7 +221,18 @@ fn arrow_color(color_index: i32) -> u32 {
     COLOR_TABLE_RGB[color_index as usize]
 }
 
-unsafe fn draw_arrow(dc: HDC, from_rect: &RECT, to_rect: &RECT, color_index: i32, dpi: i32) {
+unsafe fn draw_arrow(
+    dc: HDC,
+    from_rect: &RECT,
+    to_rect: &RECT,
+    color_index: i32,
+    dpi: i32,
+    progress: f64,
+) {
+    let progress = progress.clamp(0.0, 1.0);
+    if progress <= 0.001 {
+        return;
+    }
     let from_center = key_center(from_rect);
     let to_center = key_center(to_rect);
     if from_center.x == to_center.x && from_center.y == to_center.y {
@@ -226,16 +243,24 @@ unsafe fn draw_arrow(dc: HDC, from_rect: &RECT, to_rect: &RECT, color_index: i32
         x: (from_center.x as f64 + (from_edge.x - from_center.x) as f64 * 0.5).round() as i32,
         y: (from_center.y as f64 + (from_edge.y - from_center.y) as f64 * 0.5).round() as i32,
     };
-    let tip = rect_edge_toward(to_rect, to_center, from_center);
-    let dx = (tip.x - tail.x) as f64;
-    let dy = (tip.y - tail.y) as f64;
-    let length = (dx * dx + dy * dy).sqrt();
-    if length < 2.0 {
+    let tip_full = rect_edge_toward(to_rect, to_center, from_center);
+    let full_dx = (tip_full.x - tail.x) as f64;
+    let full_dy = (tip_full.y - tail.y) as f64;
+    let full_length = (full_dx * full_dx + full_dy * full_dy).sqrt();
+    if full_length < 2.0 {
         return;
     }
-    let ux = dx / length;
-    let uy = dy / length;
-    let head_length = 4.max(scale(8, dpi).min((length * 0.55) as i32));
+    let ux = full_dx / full_length;
+    let uy = full_dy / full_length;
+    let traveled = full_length * progress;
+    let head_length = 4.max(scale(8, dpi).min((full_length * 0.55) as i32));
+    if traveled < head_length as f64 {
+        return;
+    }
+    let tip = POINT {
+        x: (tail.x as f64 + ux * traveled).round() as i32,
+        y: (tail.y as f64 + uy * traveled).round() as i32,
+    };
     let head_half = 2.max(head_length * 5 / 10);
     let base = POINT {
         x: (tip.x as f64 - ux * head_length as f64).round() as i32,
@@ -290,6 +315,84 @@ pub enum Attachment {
 struct HighlightStep {
     vk: u32,
     color: i32,
+    born_ms: f64,
+}
+
+#[derive(Clone, Copy)]
+struct KeyAnim {
+    active: bool,
+    start_ms: f64,
+    from_fill: u32,
+    to_fill: u32,
+    from_text: u32,
+    to_text: u32,
+    from_active: bool,
+    to_active: bool,
+}
+
+impl KeyAnim {
+    const IDLE: Self = Self {
+        active: false,
+        start_ms: 0.0,
+        from_fill: 0,
+        to_fill: 0,
+        from_text: 0,
+        to_text: 0,
+        from_active: false,
+        to_active: false,
+    };
+}
+
+fn key_is_mapped(vk: u32) -> bool {
+    find_key(vk).map(|key| key.zhuyin.is_some()).unwrap_or(false)
+}
+
+fn base_fill_color(vk: u32) -> u32 {
+    if key_is_mapped(vk) {
+        KEY_COLOR_RGB
+    } else {
+        DISABLED_KEY_COLOR_RGB
+    }
+}
+
+fn base_text_color(vk: u32) -> u32 {
+    if key_is_mapped(vk) {
+        TEXT_COLOR_RGB
+    } else {
+        MUTED_TEXT_COLOR_RGB
+    }
+}
+
+fn active_text_color(color_index: i32) -> u32 {
+    if color_index == 2 {
+        ACTIVE_DARK_TEXT_COLOR_RGB
+    } else {
+        ACTIVE_TEXT_COLOR_RGB
+    }
+}
+
+fn fill_color_for_index(color_index: i32) -> u32 {
+    if color_index >= 0 && (color_index as usize) < COLOR_TABLE_RGB.len() {
+        COLOR_TABLE_RGB[color_index as usize]
+    } else {
+        KEY_COLOR_RGB
+    }
+}
+
+fn scale_rect_about_center(rect: &RECT, scale: f64) -> RECT {
+    if (scale - 1.0).abs() < 0.001 {
+        return *rect;
+    }
+    let center_x = (rect.left + rect.right) as f64 / 2.0;
+    let center_y = (rect.top + rect.bottom) as f64 / 2.0;
+    let half_w = (rect.right - rect.left) as f64 / 2.0 * scale;
+    let half_h = (rect.bottom - rect.top) as f64 / 2.0 * scale;
+    RECT {
+        left: (center_x - half_w).round() as i32,
+        top: (center_y - half_h).round() as i32,
+        right: (center_x + half_w).round() as i32,
+        bottom: (center_y + half_h).round() as i32,
+    }
 }
 
 pub struct VirtualKeyboard {
@@ -342,6 +445,8 @@ pub struct VirtualKeyboard {
     fade_duration_ms: f64,
     fade_timer_running: bool,
     fade_timer_period_active: bool,
+    key_anims: [KeyAnim; 256],
+    highlight_anim_active: bool,
     window_x: i32,
     window_y: i32,
     window_width: i32,
@@ -404,6 +509,8 @@ impl VirtualKeyboard {
             fade_duration_ms: 0.0,
             fade_timer_running: false,
             fade_timer_period_active: false,
+            key_anims: [KeyAnim::IDLE; 256],
+            highlight_anim_active: false,
             window_x: 0,
             window_y: 0,
             window_width: 0,
@@ -471,19 +578,84 @@ impl VirtualKeyboard {
         self.hwnd
     }
 
+    fn start_key_anim(&mut self, vk: u32, from_index: i32, to_index: i32, now: f64) {
+        if (vk as usize) >= self.key_anims.len() || !self.animation_enabled || self.hwnd.is_null() {
+            return;
+        }
+        let from_active = from_index >= 0;
+        let to_active = to_index >= 0;
+        let from_fill = if from_active {
+            fill_color_for_index(from_index)
+        } else {
+            base_fill_color(vk)
+        };
+        let to_fill = if to_active {
+            fill_color_for_index(to_index)
+        } else {
+            base_fill_color(vk)
+        };
+        let from_text = if from_active {
+            active_text_color(from_index)
+        } else {
+            base_text_color(vk)
+        };
+        let to_text = if to_active {
+            active_text_color(to_index)
+        } else {
+            base_text_color(vk)
+        };
+        if from_active == to_active && from_fill == to_fill && from_text == to_text {
+            self.key_anims[vk as usize] = KeyAnim::IDLE;
+            return;
+        }
+        self.key_anims[vk as usize] = KeyAnim {
+            active: true,
+            start_ms: now,
+            from_fill,
+            to_fill,
+            from_text,
+            to_text,
+            from_active,
+            to_active,
+        };
+        self.highlight_anim_active = true;
+        self.ensure_fade_timer();
+    }
+
+    fn clear_key_anims(&mut self) {
+        self.key_anims = [KeyAnim::IDLE; 256];
+        self.highlight_anim_active = false;
+    }
+
     pub fn reset_highlights(&mut self) {
+        let now = now_ms();
+        let animate = self.animation_enabled && !self.hwnd.is_null() && self.visible;
+        if animate {
+            for vk in 0..self.key_colors.len() {
+                let old_index = self.key_colors[vk];
+                if old_index >= 0 {
+                    self.start_key_anim(vk as u32, old_index, -1, now);
+                }
+            }
+        } else {
+            self.clear_key_anims();
+        }
         self.color_index = -1;
         self.key_colors = [-1; 256];
         self.highlight_steps.clear();
         if !self.hwnd.is_null() && self.visible {
             unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
         }
+        self.stop_timer_if_idle();
     }
 
     pub fn remove_highlight(&mut self, vk: u32) -> bool {
         let Some(index) = self.highlight_steps.iter().position(|step| step.vk == vk) else {
             return false;
         };
+        let now = now_ms();
+        let old_index = self.key_colors.get(vk as usize).copied().unwrap_or(-1);
+        let animate = self.animation_enabled && !self.hwnd.is_null() && self.visible;
         self.highlight_steps.remove(index);
         self.key_colors = [-1; 256];
         for step in &self.highlight_steps {
@@ -492,6 +664,9 @@ impl VirtualKeyboard {
             }
         }
         self.color_index = self.highlight_steps.last().map(|s| s.color).unwrap_or(-1);
+        if animate && old_index >= 0 {
+            self.start_key_anim(vk, old_index, -1, now);
+        }
         if !self.hwnd.is_null() && self.visible {
             unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
         }
@@ -499,6 +674,7 @@ impl VirtualKeyboard {
     }
 
     pub fn destroy(&mut self) {
+        self.clear_key_anims();
         self.stop_fade_timer();
         unsafe {
             if !self.hwnd.is_null() {
@@ -653,21 +829,25 @@ impl VirtualKeyboard {
         }
         self.animation_enabled = enabled;
         if !enabled {
+            self.clear_key_anims();
             if self.fade_active {
                 let target_visible = self.fade_target_visible;
                 self.fade_active = false;
                 if target_visible {
                     self.alpha = 255.0;
                     self.apply_alpha();
-                    self.stop_fade_timer();
                 } else {
                     self.hide_now();
+                    return;
                 }
             } else if self.shown && self.alpha < 255.0 {
                 self.alpha = 255.0;
                 self.apply_alpha();
-                self.stop_fade_timer();
             }
+            if !self.hwnd.is_null() && self.visible {
+                unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
+            }
+            self.stop_timer_if_idle();
         }
     }
 
@@ -715,6 +895,13 @@ impl VirtualKeyboard {
         self.end_fade_timer_resolution();
     }
 
+    fn stop_timer_if_idle(&mut self) {
+        if self.fade_active || self.highlight_anim_active {
+            return;
+        }
+        self.stop_fade_timer();
+    }
+
     fn start_fade(&mut self, target_visible: bool, duration_ms: f64) {
         if self.hwnd.is_null() {
             return;
@@ -726,7 +913,7 @@ impl VirtualKeyboard {
             self.alpha = target_alpha;
             self.apply_alpha();
             if target_visible {
-                self.stop_fade_timer();
+                self.stop_timer_if_idle();
             } else {
                 self.hide_now();
             }
@@ -747,8 +934,8 @@ impl VirtualKeyboard {
         }
         let now = now_ms();
         let raw = ((now - self.fade_start_ms) / self.fade_duration_ms.max(1.0)).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - raw) * (1.0 - raw) * (1.0 - raw);
-        self.alpha = self.fade_from_alpha + (self.fade_to_alpha - self.fade_from_alpha) * eased;
+        let factor = popup_fade_factor(raw, self.fade_target_visible);
+        self.alpha = self.fade_from_alpha + (self.fade_to_alpha - self.fade_from_alpha) * factor;
         self.apply_alpha();
         if raw >= 1.0 {
             let target_visible = self.fade_target_visible;
@@ -756,10 +943,39 @@ impl VirtualKeyboard {
             self.alpha = self.fade_to_alpha;
             self.apply_alpha();
             if target_visible {
-                self.stop_fade_timer();
+                self.stop_timer_if_idle();
             } else {
                 self.hide_now();
             }
+        }
+    }
+
+    fn tick_highlight_animations(&mut self) {
+        if !self.highlight_anim_active {
+            return;
+        }
+        let now = now_ms();
+        let mut still_active = false;
+        for anim in self.key_anims.iter_mut() {
+            if anim.active {
+                if now - anim.start_ms >= KEY_ANIM_DURATION_MS {
+                    anim.active = false;
+                } else {
+                    still_active = true;
+                }
+            }
+        }
+        for step in &self.highlight_steps {
+            if now < step.born_ms + ARROW_ANIM_DURATION_MS {
+                still_active = true;
+            }
+        }
+        if !self.hwnd.is_null() && self.visible {
+            unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
+        }
+        if !still_active {
+            self.highlight_anim_active = false;
+            self.stop_timer_if_idle();
         }
     }
 
@@ -767,6 +983,7 @@ impl VirtualKeyboard {
         self.fade_active = false;
         self.shown = false;
         self.alpha = 0.0;
+        self.clear_key_anims();
         unsafe {
             if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
                 ShowWindow(self.hwnd, SW_HIDE);
@@ -833,7 +1050,7 @@ impl VirtualKeyboard {
                     self.fade_active = false;
                     self.alpha = 255.0;
                     self.apply_alpha();
-                    self.stop_fade_timer();
+                    self.stop_timer_if_idle();
                 }
                 self.shown = true;
             } else if self.fade_active && !self.fade_target_visible {
@@ -843,13 +1060,13 @@ impl VirtualKeyboard {
                     self.fade_active = false;
                     self.alpha = 255.0;
                     self.apply_alpha();
-                    self.stop_fade_timer();
+                    self.stop_timer_if_idle();
                 }
             } else if !self.animation_enabled && self.alpha < 255.0 {
                 self.fade_active = false;
                 self.alpha = 255.0;
                 self.apply_alpha();
-                self.stop_fade_timer();
+                self.stop_timer_if_idle();
             }
             if !was_shown
                 || self.window_x != x
@@ -888,12 +1105,24 @@ impl VirtualKeyboard {
         if find_key(vk).is_none() {
             return false;
         }
+        let now = now_ms();
+        let old_index = self.key_colors.get(vk as usize).copied().unwrap_or(-1);
         self.color_index = next_virtual_key_color(self.color_index);
         if (vk as usize) < self.key_colors.len() {
             self.key_colors[vk as usize] = self.color_index;
         }
         self.highlight_steps.retain(|step| step.vk != vk);
-        self.highlight_steps.push(HighlightStep { vk, color: self.color_index });
+        self.highlight_steps.push(HighlightStep {
+            vk,
+            color: self.color_index,
+            born_ms: now,
+        });
+        let animate = self.animation_enabled && !self.hwnd.is_null();
+        if animate {
+            self.start_key_anim(vk, old_index, self.color_index, now);
+            self.highlight_anim_active = true;
+            self.ensure_fade_timer();
+        }
         if !self.hwnd.is_null() && self.visible {
             unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
         }
@@ -973,6 +1202,7 @@ impl VirtualKeyboard {
             &mut header_right,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
+        let now = now_ms();
         let keys_top = self.pad + self.header_height + self.header_gap;
         let mut key_rects = [RECT { left: 0, top: 0, right: 0, bottom: 0 }; 256];
         let mut has_key_rect = [false; 256];
@@ -998,25 +1228,77 @@ impl VirtualKeyboard {
                     -1
                 };
                 let active = key_color >= 0;
-                let active_text = if key_color == 2 { ACTIVE_DARK_TEXT_COLOR_RGB } else { ACTIVE_TEXT_COLOR_RGB };
-                let fill = if active {
+                let active_text = if key_color == 2 {
+                    ACTIVE_DARK_TEXT_COLOR_RGB
+                } else {
+                    ACTIVE_TEXT_COLOR_RGB
+                };
+                let anim = self.key_anims.get(key.vk as usize).copied().unwrap_or(KeyAnim::IDLE);
+                let mut mix = 1.0f64;
+                let mut display_rect = rect;
+                if anim.active {
+                    let t = ((now - anim.start_ms) / KEY_ANIM_DURATION_MS).clamp(0.0, 1.0);
+                    mix = key_color_mix(t);
+                    if anim.to_active {
+                        display_rect = scale_rect_about_center(&rect, key_pop_scale(t));
+                    }
+                }
+                let mut transient_brush: HBRUSH = ptr::null_mut();
+                let fill = if anim.active {
+                    let color = blend_color(anim.from_fill, anim.to_fill, mix);
+                    transient_brush = CreateSolidBrush(color);
+                    if transient_brush.is_null() {
+                        if mapped { self.key_brush } else { self.disabled_brush }
+                    } else {
+                        transient_brush
+                    }
+                } else if active {
                     self.color_brushes[key_color as usize]
                 } else if mapped {
                     self.key_brush
                 } else {
                     self.disabled_brush
                 };
+                let resolve_text = |base: u32, active_color: u32| -> u32 {
+                    if anim.active {
+                        if anim.from_active && anim.to_active {
+                            blend_color(anim.from_text, anim.to_text, mix)
+                        } else if anim.to_active {
+                            blend_color(base, anim.to_text, mix)
+                        } else if anim.from_active {
+                            blend_color(anim.from_text, base, mix)
+                        } else {
+                            base
+                        }
+                    } else if active {
+                        active_color
+                    } else {
+                        base
+                    }
+                };
+                let zhuyin_text = resolve_text(TEXT_COLOR_RGB, active_text);
+                let label_text = resolve_text(MUTED_TEXT_COLOR_RGB, active_text);
                 let old_pen = SelectObject(self.mem_dc, self.key_pen);
                 let old_brush = SelectObject(self.mem_dc, fill);
-                RoundRect(self.mem_dc, rect.left, rect.top, rect.right, rect.bottom,
-                          self.key_radius * 2, self.key_radius * 2);
+                RoundRect(
+                    self.mem_dc,
+                    display_rect.left,
+                    display_rect.top,
+                    display_rect.right,
+                    display_rect.bottom,
+                    self.key_radius * 2,
+                    self.key_radius * 2,
+                );
                 SelectObject(self.mem_dc, old_brush);
                 SelectObject(self.mem_dc, old_pen);
+                if !transient_brush.is_null() {
+                    DeleteObject(transient_brush);
+                }
                 if !mapped {
                     if !self.label_font.is_null() {
                         SelectObject(self.mem_dc, self.label_font);
                     }
-                    SetTextColor(self.mem_dc, if active { active_text } else { MUTED_TEXT_COLOR_RGB });
+                    SetTextColor(self.mem_dc, label_text);
                     let latin = wide(key.latin);
                     let mut label_rect = rect;
                     DrawTextW(self.mem_dc, latin.as_ptr(), latin.len() as i32, &mut label_rect,
@@ -1026,7 +1308,7 @@ impl VirtualKeyboard {
                 if !self.key_font.is_null() {
                     SelectObject(self.mem_dc, self.key_font);
                 }
-                SetTextColor(self.mem_dc, if active { active_text } else { TEXT_COLOR_RGB });
+                SetTextColor(self.mem_dc, zhuyin_text);
                 let zhuyin = wide(key.zhuyin.unwrap());
                 let mut zhuyin_rect = rect;
                 zhuyin_rect.top -= scale(2, self.dpi);
@@ -1035,7 +1317,7 @@ impl VirtualKeyboard {
                 if !self.label_font.is_null() {
                     SelectObject(self.mem_dc, self.label_font);
                 }
-                SetTextColor(self.mem_dc, if active { active_text } else { MUTED_TEXT_COLOR_RGB });
+                SetTextColor(self.mem_dc, label_text);
                 let latin = wide(key.latin);
                 let mut label_rect = rect;
                 label_rect.left += scale(2, self.dpi);
@@ -1055,8 +1337,15 @@ impl VirtualKeyboard {
             if !has_key_rect[from_vk as usize] || !has_key_rect[to_vk as usize] {
                 continue;
             }
+            let raw = if self.animation_enabled {
+                ((now - self.highlight_steps[index].born_ms) / ARROW_ANIM_DURATION_MS)
+                    .clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let progress = arrow_draw_progress(raw);
             draw_arrow(self.mem_dc, &key_rects[from_vk as usize], &key_rects[to_vk as usize],
-                       self.highlight_steps[index - 1].color, self.dpi);
+                       self.highlight_steps[index - 1].color, self.dpi, progress);
         }
         let old_pen = SelectObject(self.mem_dc, self.border_pen);
         let old_brush = SelectObject(self.mem_dc, GetStockObject(NULL_BRUSH as i32));
@@ -1085,6 +1374,7 @@ impl VirtualKeyboard {
             WM_TIMER => {
                 if wparam == FADE_TIMER_ID {
                     self.tick_fade();
+                    self.tick_highlight_animations();
                 }
                 0
             }

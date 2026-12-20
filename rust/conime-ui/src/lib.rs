@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+pub mod animation;
 mod candidate_window;
 mod virtual_keyboard;
 

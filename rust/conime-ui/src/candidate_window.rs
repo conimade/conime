@@ -7,6 +7,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use conime_config as config;
 use conime_engine::{badge_column_for_index, badge_row_for_index, WindowState, GRID_COLS, GRID_ROWS, PAGE_SIZE};
 
+use crate::animation::{
+    blend_color, fill_settle, flight_path_progress, flight_scale_factor, highlight_move,
+    popup_fade_factor, scale_phase_factor, selection_reveal, sweep_progress,
+};
+
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -39,6 +44,9 @@ const ANIMATION_TIMER_INTERVAL_MS: u32 = 8;
 const WINDOW_SHOW_DURATION_MS: f64 = 140.0;
 const WINDOW_HIDE_DURATION_MS: f64 = 100.0;
 const COMMIT_GRID_HIDE_DURATION_MS: f64 = 110.0;
+const SELECTION_REVEAL_DURATION_MS: f64 = 90.0;
+const FILL_SETTLE_DURATION_MS: f64 = 90.0;
+const SELECTION_TRANSITION_DURATION_MS: f64 = 180.0;
 const OVERLAY_KEY_COLOR: u32 = rgb(255, 0, 255);
 
 const BACKGROUND_COLOR: u32 = rgb(238, 242, 247);
@@ -337,6 +345,9 @@ pub struct CandidateWindow {
     pending_column: i32,
     column_start_ms: f64,
     column_fill_duration_ms: i32,
+    selection_prev: i32,
+    selection_change_ms: f64,
+    selection_anim_active: bool,
     commit: CommitAnimation,
     commit_static_painted: bool,
     timer_running: bool,
@@ -417,6 +428,9 @@ impl CandidateWindow {
             pending_column: 0,
             column_start_ms: 0.0,
             column_fill_duration_ms: 0,
+            selection_prev: -1,
+            selection_change_ms: 0.0,
+            selection_anim_active: false,
             commit: CommitAnimation::default(),
             commit_static_painted: false,
             timer_running: false,
@@ -725,6 +739,11 @@ impl CandidateWindow {
         if self.commit.active {
             self.finish_commit_animation();
         }
+        let previous_selected = self.selected;
+        let previous_page = self.page;
+        let previous_symbols = self.symbols;
+        let previous_item_count = self.item_count;
+        let was_visible = self.visible && self.window_shown;
         self.visible = true;
         self.symbols = state.symbols;
         self.title = state.title.clone();
@@ -746,6 +765,24 @@ impl CandidateWindow {
             self.has_anchor = true;
         }
         self.reload_settings();
+        let selection_present = state.selected >= 0 && state.selected < self.item_count;
+        if self.animation.enabled
+            && was_visible
+            && self.pending_column == 0
+            && selection_present
+            && state.selected != previous_selected
+            && state.page == previous_page
+            && state.symbols == previous_symbols
+            && self.item_count == previous_item_count
+        {
+            self.selection_prev = previous_selected;
+            self.selection_change_ms = now_ms();
+            self.selection_anim_active = true;
+            self.ensure_timer();
+        } else if state.selected != previous_selected || state.page != previous_page {
+            self.selection_prev = -1;
+            self.selection_anim_active = false;
+        }
         let dpi = unsafe { GetDpiForWindow(self.hwnd) } as i32;
         if dpi > 0 && dpi != self.dpi {
             self.update_metrics(dpi);
@@ -760,6 +797,8 @@ impl CandidateWindow {
 
     pub fn hide(&mut self) {
         self.pending_column = 0;
+        self.selection_prev = -1;
+        self.selection_anim_active = false;
         self.finish_commit_animation();
         self.visible = false;
         if self.hwnd.is_null() {
@@ -804,6 +843,8 @@ impl CandidateWindow {
         self.animation = animation;
         if !self.animation.enabled {
             self.pending_column = 0;
+            self.selection_prev = -1;
+            self.selection_anim_active = false;
             if self.window_fade_active {
                 let target_visible = self.window_fade_target_visible;
                 self.window_fade_active = false;
@@ -888,10 +929,17 @@ impl CandidateWindow {
         if !self.timer_running || self.hwnd.is_null() {
             return;
         }
+        let now = now_ms();
         let pending_animating = self.pending_column > 0
             && self.column_fill_duration_ms > 0
-            && self.pending_column_progress(now_ms()) < 1.0;
-        if !self.commit.active && !pending_animating && !self.window_fade_active {
+            && self.pending_column_progress(now) < 1.0;
+        let selection_animating = self.selection_anim_active
+            && now < self.selection_change_ms + SELECTION_TRANSITION_DURATION_MS;
+        if !self.commit.active
+            && !pending_animating
+            && !self.window_fade_active
+            && !selection_animating
+        {
             unsafe { KillTimer(self.hwnd, ANIMATION_TIMER_ID); }
             self.timer_running = false;
             self.end_timer_resolution();
@@ -947,9 +995,9 @@ impl CandidateWindow {
         }
         let raw = ((now - self.window_fade_start_ms) / self.window_fade_duration_ms.max(1.0))
             .clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - raw) * (1.0 - raw) * (1.0 - raw);
+        let factor = popup_fade_factor(raw, self.window_fade_target_visible);
         self.window_alpha = self.window_fade_from_alpha
-            + (self.window_fade_to_alpha - self.window_fade_from_alpha) * eased;
+            + (self.window_fade_to_alpha - self.window_fade_from_alpha) * factor;
         self.apply_window_alpha();
         if raw >= 1.0 {
             let target_visible = self.window_fade_target_visible;
@@ -969,7 +1017,9 @@ impl CandidateWindow {
         if self.column_fill_duration_ms <= 0 {
             return 1.0;
         }
-        ((now_ms - self.column_start_ms) / self.column_fill_duration_ms as f64).clamp(0.0, 1.0)
+        let raw = ((now_ms - self.column_start_ms) / self.column_fill_duration_ms as f64)
+            .clamp(0.0, 1.0);
+        sweep_progress(raw)
     }
 
     fn commit_column_progress(&self, now_ms: f64) -> f64 {
@@ -979,8 +1029,9 @@ impl CandidateWindow {
         if self.commit.column_duration_ms <= 0 {
             return 1.0;
         }
-        ((now_ms - self.commit.column_start_ms) / self.commit.column_duration_ms as f64)
-            .clamp(0.0, 1.0)
+        let raw = ((now_ms - self.commit.column_start_ms) / self.commit.column_duration_ms as f64)
+            .clamp(0.0, 1.0);
+        sweep_progress(raw)
     }
 
     fn commit_row_progress(&self, now_ms: f64) -> f64 {
@@ -990,7 +1041,9 @@ impl CandidateWindow {
         if self.commit.row_duration_ms <= 0 {
             return 1.0;
         }
-        ((now_ms - self.commit.start_ms) / self.commit.row_duration_ms as f64).clamp(0.0, 1.0)
+        let raw = ((now_ms - self.commit.start_ms) / self.commit.row_duration_ms as f64)
+            .clamp(0.0, 1.0);
+        sweep_progress(raw)
     }
 
     pub fn start_column_fill(&mut self, column: i32) {
@@ -998,6 +1051,8 @@ impl CandidateWindow {
             self.pending_column = 0;
             return;
         }
+        self.selection_prev = -1;
+        self.selection_anim_active = false;
         self.pending_column = column;
         self.column_start_ms = now_ms();
         self.column_fill_duration_ms = self.animation.column_fill_duration_ms;
@@ -1039,6 +1094,8 @@ impl CandidateWindow {
         if self.commit.active {
             self.finish_commit_animation();
         }
+        self.selection_prev = -1;
+        self.selection_anim_active = false;
         let captured_pending_column = self.pending_column;
         let captured_column_start = self.column_start_ms;
         let captured_column_duration = self.column_fill_duration_ms;
@@ -1323,24 +1380,20 @@ impl CandidateWindow {
                 1.0
             };
             let t = raw.clamp(0.0, 1.0);
-            let eased = 1.0 - (1.0 - t) * (1.0 - t);
-            self.commit.current_scale = 1.0 + (max_scale - 1.0) * eased;
+            let factor = scale_phase_factor(t);
+            self.commit.current_scale = 1.0 + (max_scale - 1.0) * factor;
             self.commit.current_center_screen = self.commit.start_center_screen;
             return;
         }
         let u = ((now_ms - scale_end) / self.commit.flight_duration_ms).clamp(0.0, 1.0);
+        let path = flight_path_progress(u);
         self.commit.current_center_screen = parabola_point(
             self.commit.start_center_screen,
             self.commit.target_screen,
             self.commit.flight_height,
-            u,
+            path,
         );
-        if u < 0.72 {
-            self.commit.current_scale = max_scale;
-        } else {
-            let shrink = ((u - 0.72) / 0.28).clamp(0.0, 1.0);
-            self.commit.current_scale = 0.02f64.max(max_scale * (1.0 - shrink));
-        }
+        self.commit.current_scale = flight_scale_factor(u, max_scale);
     }
 
     fn finish_commit_animation(&mut self) {
@@ -1355,6 +1408,8 @@ impl CandidateWindow {
         self.tick_window_fade(now);
         if self.commit.active {
             let row_end = self.commit.start_ms + self.commit.row_duration_ms as f64;
+            let settle_end = row_end
+                + SELECTION_REVEAL_DURATION_MS.max(FILL_SETTLE_DURATION_MS);
             let launch_start = row_end + self.commit.commit_delay_ms as f64;
             let scale_end = launch_start + self.commit.scale_duration_ms as f64;
             let flight_end = scale_end + self.commit.flight_duration_ms;
@@ -1379,7 +1434,13 @@ impl CandidateWindow {
                     }
                 }
             } else if now < launch_start {
-                if !self.commit_static_painted {
+                if now < settle_end {
+                    unsafe {
+                        if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
+                            InvalidateRect(self.hwnd, ptr::null(), 0);
+                        }
+                    }
+                } else if !self.commit_static_painted {
                     self.commit_static_painted = true;
                     unsafe {
                         if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
@@ -1389,7 +1450,13 @@ impl CandidateWindow {
                 }
             } else if now < scale_end {
                 self.update_commit_visual(now);
-                if !self.commit_static_painted {
+                if now < settle_end {
+                    unsafe {
+                        if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
+                            InvalidateRect(self.hwnd, ptr::null(), 0);
+                        }
+                    }
+                } else if !self.commit_static_painted {
                     self.commit_static_painted = true;
                     unsafe {
                         if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
@@ -1418,6 +1485,22 @@ impl CandidateWindow {
             unsafe {
                 if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
                     InvalidateRect(self.hwnd, ptr::null(), 0);
+                }
+            }
+        } else if self.selection_anim_active {
+            if now < self.selection_change_ms + SELECTION_TRANSITION_DURATION_MS {
+                unsafe {
+                    if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
+                        InvalidateRect(self.hwnd, ptr::null(), 0);
+                    }
+                }
+            } else {
+                self.selection_anim_active = false;
+                self.selection_prev = -1;
+                unsafe {
+                    if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
+                        InvalidateRect(self.hwnd, ptr::null(), 0);
+                    }
                 }
             }
         }
@@ -1584,26 +1667,53 @@ impl CandidateWindow {
         }
         if self.commit.active {
             let now = now_ms();
+            let row_end = self.commit.start_ms + self.commit.row_duration_ms as f64;
+            let badge = self.commit.badge;
             let row_progress = self.commit_row_progress(now);
             let column_progress = self.commit_column_progress(now);
-            let selection_active = !self.commit.badge || row_progress >= 1.0;
+            let selection_active = !badge || now >= row_end;
+            let reveal_raw = if badge {
+                if now < row_end {
+                    0.0
+                } else {
+                    ((now - row_end) / SELECTION_REVEAL_DURATION_MS).clamp(0.0, 1.0)
+                }
+            } else {
+                ((now - self.commit.start_ms) / SELECTION_REVEAL_DURATION_MS).clamp(0.0, 1.0)
+            };
+            let selection_fade = if selection_active {
+                selection_reveal(reveal_raw)
+            } else {
+                0.0
+            };
+            let settle_alpha = if badge {
+                if selection_active {
+                    1.0 - fill_settle(
+                        ((now - row_end) / FILL_SETTLE_DURATION_MS).clamp(0.0, 1.0),
+                    )
+                } else {
+                    1.0
+                }
+            } else {
+                0.0
+            };
             let effective_selected = if selection_active { self.commit.local_index } else { -1 };
-            let column_fill = if selection_active {
-                0
-            } else if self.commit.has_column_fill {
+            let column_fill = if self.commit.has_column_fill
+                && (!selection_active || settle_alpha > 0.001)
+            {
                 self.commit.column
             } else {
                 0
             };
-            let effective_column_progress = if selection_active { 0.0 } else { column_progress };
-            let row_fill = if selection_active {
-                0
-            } else if self.commit.badge {
+            let effective_column_progress = if selection_active { 1.0 } else { column_progress };
+            let row_fill = if badge && (!selection_active || settle_alpha > 0.001) {
                 self.commit.row
             } else {
                 0
             };
-            let effective_row_progress = if selection_active { 0.0 } else { row_progress };
+            let effective_row_progress = if selection_active { 1.0 } else { row_progress };
+            let column_alpha = if self.commit.has_column_fill { settle_alpha } else { 0.0 };
+            let row_alpha = if badge { settle_alpha } else { 0.0 };
             let commit = self.commit.clone();
             self.paint_grid(
                 self.mem_dc,
@@ -1616,19 +1726,37 @@ impl CandidateWindow {
                 effective_selected,
                 column_fill,
                 effective_column_progress,
+                column_alpha,
                 row_fill,
                 effective_row_progress,
+                row_alpha,
                 commit.column_color,
                 commit.row_color,
                 commit.selection_color,
+                selection_fade,
+                -1,
+                0.0,
             );
         } else {
+            let now = now_ms();
             let column_progress = if self.pending_column > 0 {
-                self.pending_column_progress(now_ms())
+                self.pending_column_progress(now)
             } else {
                 0.0
             };
-            let effective_selected = if self.pending_column > 0 { -1 } else { self.selected };
+            let (effective_selected, previous_selected, selection_fade, previous_fade) =
+                if self.pending_column > 0 {
+                    (-1, -1, 0.0, 0.0)
+                } else if self.selection_anim_active && self.animation.enabled {
+                    let raw = ((now - self.selection_change_ms)
+                        / SELECTION_TRANSITION_DURATION_MS)
+                        .clamp(0.0, 1.0);
+                    let moved = highlight_move(raw);
+                    (self.selected, self.selection_prev, moved, 1.0 - moved)
+                } else {
+                    (self.selected, -1, 1.0, 0.0)
+                };
+            let column_alpha = if self.pending_column > 0 { 1.0 } else { 0.0 };
             self.paint_grid(
                 self.mem_dc,
                 &self.title,
@@ -1640,11 +1768,16 @@ impl CandidateWindow {
                 effective_selected,
                 self.pending_column,
                 column_progress,
+                column_alpha,
                 0,
+                0.0,
                 0.0,
                 self.animation.column_fill_color,
                 self.animation.row_fill_color,
                 self.animation.selection_color,
+                selection_fade,
+                previous_selected,
+                previous_fade,
             );
         }
         BitBlt(target, 0, 0, self.width, self.height, self.mem_dc, 0, 0, SRCCOPY);
@@ -1663,11 +1796,16 @@ impl CandidateWindow {
         selected: i32,
         column_fill: i32,
         column_progress: f64,
+        column_alpha: f64,
         row_fill: i32,
         row_progress: f64,
+        row_alpha: f64,
         column_color: u32,
         row_color: u32,
         selection_color: u32,
+        selection_fade: f64,
+        previous_selected: i32,
+        previous_fade: f64,
     ) {
         let full = RECT { left: 0, top: 0, right: self.width, bottom: self.height };
         FillRect(dc, &full, self.background_brush);
@@ -1712,8 +1850,12 @@ impl CandidateWindow {
         let grid_right = self.width - self.pad;
         let grid_bottom = grid_top + GRID_ROWS * self.cell_height + (GRID_ROWS - 1) * self.gap;
 
-        let draws_column_fill = (1..=GRID_COLS).contains(&column_fill) && column_progress > 0.0;
-        let draws_row_fill = (1..=GRID_ROWS).contains(&row_fill) && row_progress > 0.0;
+        let draws_column_fill = (1..=GRID_COLS).contains(&column_fill)
+            && column_progress > 0.0
+            && column_alpha > 0.001;
+        let draws_row_fill = (1..=GRID_ROWS).contains(&row_fill)
+            && row_progress > 0.0
+            && row_alpha > 0.001;
         let column_left = if draws_column_fill {
             self.pad + (column_fill - 1) * (self.cell_width + self.gap)
         } else {
@@ -1753,9 +1895,12 @@ impl CandidateWindow {
             FillRect(dc, &cell, self.cell_brush);
         }
 
-        let column_brush = CreateSolidBrush(column_color);
-        let row_brush = CreateSolidBrush(row_color);
-        let selection_brush = CreateSolidBrush(selection_color);
+        let column_alpha = column_alpha.clamp(0.0, 1.0);
+        let row_alpha = row_alpha.clamp(0.0, 1.0);
+        let selection_fade = selection_fade.clamp(0.0, 1.0);
+        let previous_fade = previous_fade.clamp(0.0, 1.0);
+        let column_brush = CreateSolidBrush(blend_color(CELL_COLOR, column_color, column_alpha));
+        let row_brush = CreateSolidBrush(blend_color(CELL_COLOR, row_color, row_alpha));
         if draws_column_fill && column_fill_bottom > grid_top {
             let fill = RECT { left: column_left, top: grid_top, right: column_right, bottom: column_fill_bottom };
             FillRect(dc, &fill, column_brush);
@@ -1764,7 +1909,47 @@ impl CandidateWindow {
             let fill = RECT { left: grid_left, top: row_top, right: row_fill_right, bottom: row_bottom };
             FillRect(dc, &fill, row_brush);
         }
-        if selected >= 0 && selected < item_count && (selected as usize) < items.len() {
+        let highlight_base = |col: i32, row: i32, cell: &RECT| -> u32 {
+            let mut base = CELL_COLOR;
+            if draws_column_fill
+                && column_fill == col + 1
+                && column_fill_bottom >= cell.bottom
+            {
+                base = blend_color(base, column_color, column_alpha);
+            }
+            if draws_row_fill && row_fill == row + 1 && row_fill_right >= cell.right {
+                base = blend_color(base, row_color, row_alpha);
+            }
+            base
+        };
+        if previous_selected >= 0
+            && previous_selected < item_count
+            && (previous_selected as usize) < items.len()
+            && previous_selected != selected
+            && previous_fade > 0.001
+        {
+            let col = previous_selected % GRID_COLS;
+            let row = previous_selected / GRID_COLS;
+            let left = self.pad + col * (self.cell_width + self.gap);
+            let top = grid_top + row * (self.cell_height + self.gap);
+            let cell = RECT {
+                left,
+                top,
+                right: left + self.cell_width,
+                bottom: top + self.cell_height,
+            };
+            let base = highlight_base(col, row, &cell);
+            let brush = CreateSolidBrush(blend_color(base, selection_color, previous_fade));
+            if !brush.is_null() {
+                FillRect(dc, &cell, brush);
+                DeleteObject(brush);
+            }
+        }
+        if selected >= 0
+            && selected < item_count
+            && (selected as usize) < items.len()
+            && selection_fade > 0.001
+        {
             let col = selected % GRID_COLS;
             let row = selected / GRID_COLS;
             let left = self.pad + col * (self.cell_width + self.gap);
@@ -1775,7 +1960,12 @@ impl CandidateWindow {
                 right: left + self.cell_width,
                 bottom: top + self.cell_height,
             };
-            FillRect(dc, &cell, selection_brush);
+            let base = highlight_base(col, row, &cell);
+            let brush = CreateSolidBrush(blend_color(base, selection_color, selection_fade));
+            if !brush.is_null() {
+                FillRect(dc, &cell, brush);
+                DeleteObject(brush);
+            }
         }
 
         if !self.candidate_font.is_null() {
@@ -1797,16 +1987,29 @@ impl CandidateWindow {
                 continue;
             }
             let is_selected = selected >= 0 && index == selected;
-            let fully_filled = (draws_column_fill
-                && column_fill == col + 1
-                && column_fill_bottom >= cell.bottom)
-                || (draws_row_fill && row_fill == row + 1 && row_fill_right >= cell.right);
-            let light_text = is_selected || fully_filled;
+            let is_previous = previous_selected >= 0
+                && index == previous_selected
+                && previous_selected != selected;
+            let mut fill_light = 0.0f64;
+            if draws_column_fill && column_fill == col + 1 && column_fill_bottom >= cell.bottom {
+                fill_light = fill_light.max(column_alpha);
+            }
+            if draws_row_fill && row_fill == row + 1 && row_fill_right >= cell.right {
+                fill_light = fill_light.max(row_alpha);
+            }
+            let selection_light = if is_selected {
+                selection_fade
+            } else if is_previous {
+                previous_fade
+            } else {
+                0.0
+            };
+            let light_text = (1.0 - (1.0 - fill_light) * (1.0 - selection_light)).clamp(0.0, 1.0);
             if !self.candidate_font.is_null() {
                 SelectObject(dc, self.candidate_font);
             }
             let text = &items[(page_start + index) as usize];
-            SetTextColor(dc, if light_text { SELECTED_TEXT_COLOR } else { TEXT_COLOR });
+            SetTextColor(dc, blend_color(TEXT_COLOR, SELECTED_TEXT_COLOR, light_text));
             DrawTextW(
                 dc,
                 text.as_ptr(),
@@ -1819,7 +2022,7 @@ impl CandidateWindow {
             }
             SetTextColor(
                 dc,
-                if light_text { SELECTED_TEXT_COLOR } else { self.candidate_badge_color },
+                blend_color(self.candidate_badge_color, SELECTED_TEXT_COLOR, light_text),
             );
             let badge = [
                 (b'0' as u16) + badge_column_for_index(index) as u16,
@@ -1842,7 +2045,6 @@ impl CandidateWindow {
 
         if !column_brush.is_null() { DeleteObject(column_brush); }
         if !row_brush.is_null() { DeleteObject(row_brush); }
-        if !selection_brush.is_null() { DeleteObject(selection_brush); }
 
         let old_pen = SelectObject(dc, self.border_pen);
         let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH as i32));

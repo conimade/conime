@@ -10,6 +10,13 @@ use conime_engine::{
     badge_column_for_index, badge_row_for_index, local_index_for_badge, Engine, EngineOutcome,
     KeyInput, ScriptMode, WindowState, PAGE_SIZE,
 };
+use conime_ui::animation::{
+    arrow_draw_progress, blend_color, fill_settle, flight_path_progress, flight_scale_factor,
+    highlight_move, key_color_mix, key_pop_scale, popup_fade_factor, sample_keyframes,
+    scale_phase_factor, selection_reveal, sweep_progress, ARROW_DRAW_FRAMES, FILL_SETTLE_FRAMES,
+    FLIGHT_PATH_FRAMES, HIGHLIGHT_MOVE_FRAMES, KEY_COLOR_FRAMES, KEY_POP_FRAMES, POPUP_HIDE_FRAMES,
+    POPUP_SHOW_FRAMES, SCALE_UP_FRAMES, SELECTION_REVEAL_FRAMES, SWEEP_FRAMES,
+};
 use conime_ui::{next_virtual_key_color, VirtualKeyboard};
 
 static FAILURES: AtomicI32 = AtomicI32::new(0);
@@ -272,6 +279,109 @@ fn main() {
         check(keyboard.remove_highlight(b'U' as u32), "vk remove U", line!());
         keyboard.reset_highlights();
         check(!keyboard.remove_highlight(b'1' as u32), "vk reset", line!());
+    }
+    {
+        let tracks: [&[conime_ui::animation::Keyframe]; 9] = [
+            POPUP_SHOW_FRAMES,
+            POPUP_HIDE_FRAMES,
+            SWEEP_FRAMES,
+            SELECTION_REVEAL_FRAMES,
+            FILL_SETTLE_FRAMES,
+            HIGHLIGHT_MOVE_FRAMES,
+            SCALE_UP_FRAMES,
+            FLIGHT_PATH_FRAMES,
+            KEY_POP_FRAMES,
+        ];
+        for track in tracks {
+            check(track.len() >= 2, "keyframe track length", line!());
+            check(track[0].time == 0.0, "keyframe starts at 0", line!());
+            check(track[track.len() - 1].time == 1.0, "keyframe ends at 1", line!());
+            let mut sorted = true;
+            for pair in track.windows(2) {
+                if pair[1].time <= pair[0].time {
+                    sorted = false;
+                }
+            }
+            check(sorted, "keyframe times ascending", line!());
+        }
+        let _ = KEY_COLOR_FRAMES;
+        let _ = ARROW_DRAW_FRAMES;
+        check(
+            sample_keyframes(POPUP_SHOW_FRAMES, 0.0) == 0.0
+                && sample_keyframes(POPUP_SHOW_FRAMES, 1.0) == 1.0,
+            "popup show endpoints",
+            line!(),
+        );
+        check(
+            sample_keyframes(POPUP_HIDE_FRAMES, 0.0) == 1.0
+                && sample_keyframes(POPUP_HIDE_FRAMES, 1.0) == 0.0,
+            "popup hide endpoints",
+            line!(),
+        );
+        check(
+            popup_fade_factor(0.5, true) > 0.5 && popup_fade_factor(0.5, false) < 0.75,
+            "popup mid eased",
+            line!(),
+        );
+        check(
+            sweep_progress(0.0) == 0.0
+                && sweep_progress(1.0) == 1.0
+                && sweep_progress(0.5) > 0.5,
+            "sweep eased",
+            line!(),
+        );
+        check(
+            selection_reveal(0.0) == 0.0
+                && selection_reveal(1.0) == 1.0
+                && fill_settle(0.0) == 0.0
+                && fill_settle(1.0) == 1.0,
+            "selection transitions",
+            line!(),
+        );
+        check(
+            highlight_move(0.0) == 0.0
+                && highlight_move(1.0) == 1.0
+                && highlight_move(0.3) > 0.5,
+            "highlight move eased",
+            line!(),
+        );
+        check(
+            (scale_phase_factor(1.0) - 1.0).abs() < 1e-9
+                && (flight_path_progress(0.0)).abs() < 1e-9
+                && (flight_path_progress(1.0) - 1.0).abs() < 1e-9,
+            "scale/flight endpoints",
+            line!(),
+        );
+        check(
+            (flight_scale_factor(0.0, 2.0) - 2.0).abs() < 1e-9
+                && flight_scale_factor(1.0, 2.0) <= 0.021
+                && flight_scale_factor(0.24, 2.0) <= 2.01,
+            "flight scale keyframes",
+            line!(),
+        );
+        check(
+            key_pop_scale(0.0) == 1.0
+                && (key_pop_scale(1.0) - 1.0).abs() < 0.01
+                && key_color_mix(0.0) == 0.0
+                && key_color_mix(1.0) == 1.0,
+            "key highlight keyframes",
+            line!(),
+        );
+        check(
+            arrow_draw_progress(0.0) == 0.0
+                && arrow_draw_progress(1.0) == 1.0
+                && arrow_draw_progress(0.5) > 0.5,
+            "arrow draw keyframes",
+            line!(),
+        );
+        check(
+            blend_color(0x000000, 0xFFFFFF, 0.0) == 0x000000
+                && blend_color(0x000000, 0xFFFFFF, 1.0) == 0xFFFFFF,
+            "blend color endpoints",
+            line!(),
+        );
+        let mid = blend_color(0x000000, 0xFFFFFF, 0.5);
+        check(mid == 0x7F7F7F || mid == 0x808080, "blend color mid", line!());
     }
 
     let app_data_root = std::env::temp_dir().join(format!(
