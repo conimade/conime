@@ -1,4 +1,4 @@
-﻿param(
+param(
     [switch]$Clean,
     [switch]$Test,
     [ValidateSet('Release', 'Debug', 'RelWithDebInfo', 'MinSizeRel')]
@@ -7,60 +7,88 @@
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = Split-Path -Parent $here
+$rustDir = Join-Path $repoRoot 'rust'
 $buildDir = Join-Path $here 'build'
+$binDir = Join-Path $buildDir 'bin'
 
 if ($Clean -and (Test-Path $buildDir)) {
     Remove-Item -Recurse -Force $buildDir
 }
+New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 
-function Find-VsDevCmd {
-    $candidates = @()
-    if ($env:CONIME_VSDEVCMD) { $candidates += $env:CONIME_VSDEVCMD }
-
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (Test-Path $vswhere) {
-        $installations = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        foreach ($install in $installations) {
-            if ($install) {
-                $candidates += (Join-Path $install 'Common7\Tools\VsDevCmd.bat')
-            }
-        }
-    }
-    $candidates += 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat'
-    $candidates += 'C:\Program Files\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat'
-    $candidates += 'C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\VsDevCmd.bat'
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path $candidate)) { return $candidate }
-    }
-    return $null
-}
-
-$vsDevCmd = Find-VsDevCmd
-if (-not $vsDevCmd) {
-    throw 'Visual Studio Build Tools with the C++ x64 toolchain were not found. Set CONIME_VSDEVCMD to VsDevCmd.bat.'
-}
-
-# Import the MSVC/x64 environment into this PowerShell process.
-$cmdline = 'call "' + $vsDevCmd + '" -arch=x64 -host_arch=x64 -no_logo >nul && set'
-$envLines = & cmd.exe /d /s /c $cmdline
-if ($LASTEXITCODE -ne 0) { throw 'VsDevCmd.bat failed.' }
-foreach ($line in $envLines) {
-    if ($line -match '^([^=]+)=(.*)$') {
-        Set-Item -Path ('Env:' + $matches[1]) -Value $matches[2]
+$cargo = $null
+$cargoCommand = Get-Command cargo -ErrorAction SilentlyContinue
+if ($cargoCommand) {
+    $cargo = $cargoCommand.Source
+} else {
+    $cargoCandidate = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
+    if (Test-Path -LiteralPath $cargoCandidate) {
+        $cargo = $cargoCandidate
     }
 }
+if (-not $cargo) {
+    throw 'Rust toolchain (cargo) was not found. Install Rust and the x86_64-pc-windows-msvc target.'
+}
 
-& cmake -S $here -B $buildDir -G Ninja "-DCMAKE_BUILD_TYPE=$Config"
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$buildArgs = @('build', '--manifest-path', (Join-Path $rustDir 'Cargo.toml'), '--target', 'x86_64-pc-windows-msvc')
+$profileDir = 'release'
+switch ($Config) {
+    'Debug' {
+        $profileDir = 'debug'
+    }
+    'Release' {
+        $buildArgs += '--release'
+        $profileDir = 'release'
+    }
+    'RelWithDebInfo' {
+        $buildArgs += @('--profile', 'relwithdebinfo')
+        $profileDir = 'relwithdebinfo'
+    }
+    'MinSizeRel' {
+        $buildArgs += @('--profile', 'minsizerel')
+        $profileDir = 'minsizerel'
+    }
+}
+$buildArgs += @('-p', 'conime-tsf', '-p', 'conime-tsf-impl', '-p', 'conime-settings', '-p', 'conime-tray', '-p', 'conime-win-tests')
 
-& cmake --build $buildDir --config $Config
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$buildExit = 0
+Push-Location -LiteralPath $rustDir
+try {
+    & $cargo @buildArgs
+    $buildExit = $LASTEXITCODE
+} finally {
+    Pop-Location
+}
+if ($buildExit -ne 0) { exit $buildExit }
+
+$targetOut = Join-Path $rustDir ("target\x86_64-pc-windows-msvc\" + $profileDir)
+$artifacts = @(
+    'conime_tsf.dll',
+    'conime_tsf_impl.dll',
+    'conime_settings.exe',
+    'conime_tray.exe',
+    'engine_tests.exe',
+    'com_smoke.exe'
+)
+foreach ($artifact in $artifacts) {
+    $source = Join-Path $targetOut $artifact
+    if (-not (Test-Path -LiteralPath $source)) {
+        throw ('Missing Cargo build artifact: ' + $source)
+    }
+    Copy-Item -LiteralPath $source -Destination (Join-Path $binDir $artifact) -Force
+}
+
+Copy-Item -LiteralPath (Join-Path $repoRoot 'app\src\main\assets\conime_core.bin') -Destination (Join-Path $binDir 'conime_core.bin') -Force
+Copy-Item -LiteralPath (Join-Path $here 'assets\symbols.txt') -Destination (Join-Path $binDir 'symbols.txt') -Force
 
 if ($Test) {
-    & ctest --test-dir $buildDir --output-on-failure -C $Config
+    & (Join-Path $binDir 'engine_tests.exe') $binDir
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & (Join-Path $binDir 'com_smoke.exe') (Join-Path $binDir 'conime_tsf.dll')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 Write-Host ''
-Write-Host ('Built: ' + (Join-Path $buildDir 'bin\conime_tsf.dll'))
-Write-Host ('Tests: ' + (Join-Path $buildDir 'bin\engine_tests.exe'))
+Write-Host ('Built: ' + (Join-Path $binDir 'conime_tsf.dll'))
+Write-Host ('Tests: ' + (Join-Path $binDir 'engine_tests.exe'))

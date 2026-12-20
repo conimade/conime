@@ -16,7 +16,7 @@
 
 ## Windows 版（TSF）
 
-`windows/` 目录提供原生 C++ TSF 输入法 DLL，复用同一 C++17 字典核心与 `conime_core.bin`，候选窗为 8×8 网格（每格右上角显示可配置颜色的经纬角标，横向经线 1–8、竖向纬线 1–8，支持 `Shift+数字` 按经纬角标选字，如 `Shift+16`；`Tab` / 方向键选择、`Space` 上屏、`-` / `=` 翻页、`Shift+Tab` 符号面板），并附带原生 Win32 设置界面（简繁四模式、候选字体选择、候选字大小 14–30 px、角标高亮色调节与可选紧贴候选窗同宽无缝拼接的虚拟键盘，按键循环高亮、`Backspace` 移除对应高亮与连线、候选窗隐藏或上屏后清空重置）和通知区域托盘图标（右键或候选窗右键打开设置），候选窗支持鼠标左键点字直接上屏；常用候选按使用次数自动排到前面。`conime_tsf.dll` 为稳定加载壳，输入逻辑位于版本化实现 DLL（`conime_tsf_impl_<hash>.dll`），更新实现并广播设置后可被已启动的宿主热重载；首次从旧单体 DLL 升级仍需重启旧宿主。TSF 注册只保留一个简体中文 Conime 语言配置（简繁输出在设置中切换，旧版繁体 0404 配置会自动清理）。运行 `windows\package_msi.ps1` 可生成 `Conime-<version>-x64.msi`（x64，支持静默安装、升级与卸载，默认保留用户设置与学习数据）。构建、安装、MSI 打包与按键说明见 [windows/README.md](windows/README.md)。
+`windows/` 目录提供原生 Rust TSF 输入法 DLL，复用同一 Rust 字典核心（`rust/conime-core`）与 `conime_core.bin`，候选窗为 8×8 网格（每格右上角显示可配置颜色的经纬角标，横向经线 1–8、竖向纬线 1–8，支持 `Shift+数字` 按经纬角标选字，如 `Shift+16`；`Tab` / 方向键选择、`Space` 上屏、`-` / `=` 翻页、`Shift+Tab` 符号面板），并附带原生 Win32 设置界面（简繁四模式、候选字体选择、候选字大小 14–30 px、角标高亮色调节与可选紧贴候选窗同宽无缝拼接的虚拟键盘，按键循环高亮、`Backspace` 移除对应高亮与连线、候选窗隐藏或上屏后清空重置）和通知区域托盘图标（右键或候选窗右键打开设置），候选窗支持鼠标左键点字直接上屏；常用候选按使用次数自动排到前面。`conime_tsf.dll` 为稳定加载壳，输入逻辑位于版本化实现 DLL（`conime_tsf_impl_<hash>.dll`），更新实现并广播设置后可被已启动的宿主热重载；首次从旧单体 DLL 升级仍需重启旧宿主。TSF 注册只保留一个简体中文 Conime 语言配置（简繁输出在设置中切换，旧版繁体 0404 配置会自动清理）。运行 `windows\package_msi.ps1` 可生成 `Conime-<version>-x64.msi`（x64，支持静默安装、升级与卸载，默认保留用户设置与学习数据）。构建、安装、MSI 打包与按键说明见 [windows/README.md](windows/README.md)。
 
 ## 功能
 
@@ -112,6 +112,7 @@
 ## 架构与性能（v1.2.1）
 
 - 注音候选、英文联想、简繁过滤与转换都在 Rust native 核心（`rust/conime-core` + JNI 桥 `rust/conime-jni`）中完成；字典从 APK 内的 `conime_core.bin` 直接 mmap，冷启动不再解析文本或构建 Kotlin HashMap。
+- Windows 版与 Android 共用 `rust/conime-core`，其余 TSF 稳定壳、可热重载实现 DLL、设置界面、托盘与测试位于同一 Rust workspace（`rust/conime-com` / `conime-config` / `conime-engine` / `conime-ui` / `conime-tsf-impl` / `conime-tsf` / `conime-settings` / `conime-tray` / `conime-win-tests`）；旧 C++ 源码已全部移除。
 - 系统字形检查结果保存在本机 `files/glyph_cache_v2.bin`，首次使用后由低优先级后台线程预热；之后按键到候选不再受 `Paint.hasGlyph` 影响，同时仍会隐藏设备字体缺少字形的候选。
 - 键盘、候选条与展开候选面板都由单个自定义 View 直接 Canvas 绘制，移除了每键 `KeyView` 子 View 以及每次输入重建的候选 `TextView`。
 
@@ -129,7 +130,7 @@
 | 键盘重排 + 绘制 200 次 | 254.3 ms | 160 ms |
 | 展开候选面板 100 次 | 2,486.3 ms | 384 ms |
 
-v1.2.1 将 Android native 核心从 C++17 迁移到 Rust，行为保持不变：差分测试 74,372 项全部通过（0 差异）；OnePlus 7 Pro 实测冷启动约 51 ms，四种模式候选平均约 1.5 / 1.0 / 0.85 / 0.59 ms，`toOutput` 20,000 次约 56 ms，关闭语音时进程 PSS 约 48 MB，与 v1.2.0 持平或略优。
+v1.2.1 将 Android native 核心与 Windows TSF 壳/实现 DLL、设置和托盘全部从 C++17 迁移到 Rust，行为保持不变：Android 差分测试 74,372 项全部通过（0 差异）；OnePlus 7 Pro 实测冷启动约 51 ms，四种模式候选平均约 1.5 / 1.0 / 0.85 / 0.59 ms，`toOutput` 20,000 次约 56 ms，关闭语音时进程 PSS 约 48 MB，与 v1.2.0 持平或略优；Windows 侧 `windows\build.ps1 -Test` 的 `engine_tests` 与 `com_smoke` 全部通过，并生成 `Conime-1.2.1-x64.msi`。
 
 调试构建内置差分测试与基准（不进入 release）：
 
@@ -283,8 +284,10 @@ app/src/main/assets/script_chars.txt 简体 / 繁体候选字符集
 app/src/main/assets/script_s2t.txt   简→繁输出映射
 app/src/main/assets/script_t2s.txt   繁→简输出映射
 app/src/main/assets/conime_core.bin  mmap 紧凑二进制字典（由 build_core_data.py 生成）
-rust/conime-core/                    Rust 字典核心（mmap、候选匹配、简繁转换、学习）
+rust/conime-core/                    Rust 字典核心（mmap、候选匹配、简繁转换、学习；Android/Windows 共用）
 rust/conime-jni/                     Android JNI 动态库（libconime_core.so）
+rust/conime-com/ … conime-win-tests/  Windows TSF/COM 壳与实现 DLL、设置、托盘、引擎/UI 与测试
+windows/                             Windows 构建脚本、WiX 安装包与符号资源（源码在 rust/）
 app/src/debug/java/                  debug-only 差分测试与基准（不进入 release）
 app/src/main/assets/sherpa/          流式 zipformer int8 模型
 app/src/main/assets/sherpa/sensevoice/ SenseVoice int8 定稿模型

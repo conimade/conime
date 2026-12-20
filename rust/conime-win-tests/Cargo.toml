@@ -1,0 +1,22 @@
+[package]
+name = "conime-win-tests"
+version = "1.2.1"
+edition = "2021"
+
+[[bin]]
+name = "engine_tests"
+path = "src/engine_tests.rs"
+
+[[bin]]
+name = "com_smoke"
+path = "src/com_smoke.rs"
+
+[dependencies]
+conime-com = { path = "../conime-com" }
+conime-config = { path = "../conime-config" }
+conime-engine = { path = "../conime-engine" }
+conime-ui = { path = "../conime-ui" }
+windows-sys = { version = "=0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }

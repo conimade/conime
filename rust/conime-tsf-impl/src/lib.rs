@@ -1,0 +1,1859 @@
+#![allow(non_snake_case)]
+#![allow(clippy::missing_safety_doc)]
+
+use std::cell::{Cell, UnsafeCell};
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+
+use conime_com::*;
+use conime_config as config;
+use conime_engine::{local_index_for_badge, Engine, EngineOutcome, KeyInput, WindowState};
+use conime_ui::{Attachment, CandidateWindow, VirtualKeyboard, WindowJoinEdge};
+use windows_sys::core::{GUID, HRESULT};
+use windows_sys::Win32::Foundation::{BOOL, HMODULE, LPARAM, RECT, WPARAM};
+use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
+use windows_sys::Win32::System::LibraryLoader::{
+    DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleExW,
+};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+
+const VK_BACK: u32 = 0x08;
+const VK_TAB: u32 = 0x09;
+const VK_SHIFT: u32 = 0x10;
+const VK_CONTROL: u32 = 0x11;
+const VK_MENU: u32 = 0x12;
+const VK_ESCAPE: u32 = 0x1B;
+const VK_PRIOR: u32 = 0x21;
+const VK_NEXT: u32 = 0x22;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_LSHIFT: u32 = 0xA0;
+const VK_RSHIFT: u32 = 0xA1;
+const VK_OEM_MINUS: u32 = 0xBD;
+
+const LONG_PRESS_START_TIMER_ID: i32 = 2;
+const LONG_PRESS_CYCLE_TIMER_ID: i32 = 3;
+const LONG_PRESS_DELAY_MS: u32 = 450;
+const LONG_PRESS_CYCLE_MS: u32 = 500;
+
+const TF_ES_SYNC: u32 = 0x1;
+const TF_ES_READWRITE: u32 = 0x6;
+const TF_ES_ASYNCDONTCARE: u32 = 0;
+const TF_IAS_QUERYONLY: u32 = 0x2;
+
+const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+static LIVE_OBJECTS: AtomicI32 = AtomicI32::new(0);
+static MODULE_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+fn is_shift_key(vk: u32) -> bool {
+    vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT
+}
+
+unsafe fn module_handle() -> HMODULE {
+    let stored = MODULE_HANDLE.load(Ordering::Relaxed);
+    if !stored.is_null() {
+        return stored;
+    }
+    let mut module: HMODULE = ptr::null_mut();
+    if GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        module_handle as *const u16,
+        &mut module,
+    ) != 0
+    {
+        MODULE_HANDLE.store(module, Ordering::Relaxed);
+    }
+    module
+}
+
+unsafe fn module_directory() -> Vec<u16> {
+    let module = module_handle();
+    let mut buffer = vec![0u16; 1024];
+    let length = GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32);
+    if length == 0 || length as usize >= buffer.len() {
+        return Vec::new();
+    }
+    buffer.truncate(length as usize);
+    let slash = buffer
+        .iter()
+        .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16);
+    match slash {
+        Some(index) => {
+            buffer.truncate(index);
+            buffer
+        }
+        None => buffer,
+    }
+}
+
+unsafe fn path_file_exists(path: &[u16]) -> bool {
+    let mut nul = path.to_vec();
+    nul.push(0);
+    let attrs = GetFileAttributesW(nul.as_ptr());
+    attrs != u32::MAX && (attrs & 0x10) == 0
+}
+
+unsafe fn join_path(directory: &[u16], name: &str) -> Vec<u16> {
+    let mut path = directory.to_vec();
+    if !path.is_empty() {
+        path.push(b'\\' as u16);
+    }
+    path.extend(name.encode_utf16());
+    path
+}
+
+unsafe fn resolve_asset_directory() -> PathBuf {
+    let directory = module_directory();
+    if !directory.is_empty() {
+        let core = join_path(&directory, "conime_core.bin");
+        if path_file_exists(&core) {
+            return PathBuf::from(String::from_utf16_lossy(&directory));
+        }
+        let assets = join_path(&directory, "assets");
+        let asset_core = join_path(&assets, "conime_core.bin");
+        if path_file_exists(&asset_core) {
+            return PathBuf::from(String::from_utf16_lossy(&assets));
+        }
+    }
+    let relative: Vec<u16> = "conime_core.bin".encode_utf16().collect();
+    if path_file_exists(&relative) {
+        return PathBuf::from(".");
+    }
+    PathBuf::from(String::from_utf16_lossy(&directory))
+}
+
+#[repr(C)]
+struct EditSession {
+    vtbl: *const ITfEditSessionVtbl,
+    refs: Cell<u32>,
+    service: *mut ServiceObject,
+    context: RawCom,
+    commit: Vec<u16>,
+    buffer: Vec<u16>,
+    has_buffer: bool,
+}
+
+impl EditSession {
+    unsafe fn create(
+        service: *mut ServiceObject,
+        context: RawCom,
+        commit: Vec<u16>,
+        buffer: Vec<u16>,
+        has_buffer: bool,
+    ) -> *mut EditSession {
+        add_ref_object(service);
+        com_add_ref(context);
+        Box::into_raw(Box::new(EditSession {
+            vtbl: &EDIT_SESSION_VTBL,
+            refs: Cell::new(1),
+            service,
+            context,
+            commit,
+            buffer,
+            has_buffer,
+        }))
+    }
+}
+
+#[repr(C)]
+struct ServiceObject {
+    impl_vtbl: *const IConimeImplVtbl,
+    sink_vtbl: *const ITfCompositionSinkVtbl,
+    refs: Cell<u32>,
+    dropping: Cell<bool>,
+    inner: UnsafeCell<Inner>,
+}
+
+const SINK_OFFSET: usize = std::mem::size_of::<usize>();
+
+fn sink_ptr(object: *mut ServiceObject) -> RawCom {
+    (object as *mut u8).wrapping_add(SINK_OFFSET) as RawCom
+}
+
+unsafe fn object_from_sink(sink: RawCom) -> *mut ServiceObject {
+    (sink as *mut u8).sub(SINK_OFFSET) as *mut ServiceObject
+}
+
+struct Inner {
+    owner: *mut ServiceObject,
+    thread_mgr: RawCom,
+    client_id: TfClientId,
+    context: RawCom,
+    composition: RawCom,
+    engine: Engine,
+    window: CandidateWindow,
+    keyboard: VirtualKeyboard,
+    anchor: RECT,
+    has_anchor: bool,
+    active: bool,
+    eaten_keys: [bool; 256],
+    last_typing_key_ms: u64,
+    average_key_interval_ms: f64,
+    pending_commit_active: bool,
+    pending_commit_text: Vec<u16>,
+    pending_commit_buffer: Vec<u16>,
+    pending_commit_has_buffer: bool,
+    long_press_pending: bool,
+    long_press_vk: u32,
+    long_press_input: KeyInput,
+    badge_held_vk: u32,
+}
+
+impl Inner {
+    fn new() -> Self {
+        Inner {
+            owner: ptr::null_mut(),
+            thread_mgr: ptr::null_mut(),
+            client_id: TF_CLIENTID_NULL,
+            context: ptr::null_mut(),
+            composition: ptr::null_mut(),
+            engine: Engine::new(),
+            window: CandidateWindow::new(),
+            keyboard: VirtualKeyboard::new(),
+            anchor: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            has_anchor: false,
+            active: false,
+            eaten_keys: [false; 256],
+            last_typing_key_ms: 0,
+            average_key_interval_ms: 300.0,
+            pending_commit_active: false,
+            pending_commit_text: Vec::new(),
+            pending_commit_buffer: Vec::new(),
+            pending_commit_has_buffer: false,
+            long_press_pending: false,
+            long_press_vk: 0,
+            long_press_input: KeyInput::default(),
+            badge_held_vk: 0,
+        }
+    }
+
+    fn request_edit(&mut self, commit: &[u16], buffer: &[u16], has_buffer: bool) -> HRESULT {
+        if self.context.is_null() || self.client_id == TF_CLIENTID_NULL || self.owner.is_null() {
+            return E_FAIL;
+        }
+        if unsafe { (*self.owner).dropping.get() } {
+            return E_FAIL;
+        }
+        unsafe { request_edit_impl(self.owner, self.context, self.client_id, commit, buffer, has_buffer) }
+    }
+
+    fn build_key_input(vk: u32) -> KeyInput {
+        unsafe {
+            KeyInput {
+                vk,
+                shift: (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0,
+                ctrl: (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0,
+                alt: (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0,
+            }
+        }
+    }
+
+    fn refresh_context_from_focus(&mut self) {
+        if self.thread_mgr.is_null() {
+            unsafe { release_slot(&mut self.context) };
+            return;
+        }
+        let mut document: RawCom = ptr::null_mut();
+        let hr = unsafe {
+            let vt = &*vtbl_of::<ITfThreadMgrVtbl>(self.thread_mgr);
+            (vt.get_focus)(self.thread_mgr, &mut document)
+        };
+        if !succeeded(hr) || document.is_null() {
+            unsafe { release_slot(&mut self.context) };
+            return;
+        }
+        let mut context: RawCom = ptr::null_mut();
+        let hr2 = unsafe {
+            let vt = &*vtbl_of::<ITfDocumentMgrVtbl>(document);
+            (vt.get_top)(document, &mut context)
+        };
+        unsafe { com_release(document) };
+        if !succeeded(hr2) || context.is_null() {
+            unsafe { release_slot(&mut self.context) };
+            return;
+        }
+        unsafe {
+            release_slot(&mut self.context);
+            self.context = context;
+        }
+    }
+
+    fn set_active_context(&mut self, context: RawCom) {
+        if context.is_null() || context == self.context {
+            return;
+        }
+        self.cancel_pending_long_press();
+        self.badge_held_vk = 0;
+        unsafe {
+            release_slot(&mut self.composition);
+            com_add_ref(context);
+            release_slot(&mut self.context);
+        }
+        self.context = context;
+        self.engine.reset();
+        self.anchor = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        self.has_anchor = false;
+        for key in self.eaten_keys.iter_mut() {
+            *key = false;
+        }
+    }
+
+    fn activate(&mut self, thread_mgr: RawCom, client_id: TfClientId) -> HRESULT {
+        if self.active {
+            self.deactivate();
+        }
+        if thread_mgr.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe { com_add_ref(thread_mgr) };
+        self.thread_mgr = thread_mgr;
+        self.client_id = client_id;
+
+        let assets = unsafe { resolve_asset_directory() };
+        if !self.engine.initialize(&assets) {
+            self.deactivate();
+            return E_FAIL;
+        }
+        let module = unsafe { module_handle() };
+        if !self.window.create(module as *mut c_void) {
+            self.deactivate();
+            return E_FAIL;
+        }
+        self.keyboard.create(module as *mut c_void);
+
+        let owner = self.owner as usize;
+        self.window.set_settings_changed_callback(Box::new(move || unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.engine.reload_script_mode();
+            inner.engine.reload_symbol_width();
+            inner.update_candidate_window();
+        }));
+        self.window.set_commit_delay_callback(Box::new(move || unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.commit_pending_edit();
+        }));
+        self.window.set_timer_callback(Box::new(move |timer_id| unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.on_long_press_timer(timer_id);
+        }));
+        self.window.set_item_clicked_callback(Box::new(move |index| unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.on_item_clicked(index);
+        }));
+
+        config::ensure_tray_running();
+
+        self.active = true;
+        self.refresh_context_from_focus();
+        S_OK
+    }
+
+    fn is_composing(&self) -> BOOL {
+        if self.composition.is_null() {
+            0
+        } else {
+            1
+        }
+    }
+
+    fn deactivate(&mut self) -> HRESULT {
+        if !self.active && self.thread_mgr.is_null() {
+            return S_OK;
+        }
+        self.active = false;
+        self.commit_pending_edit();
+
+        if !self.composition.is_null()
+            && !self.context.is_null()
+            && self.client_id != TF_CLIENTID_NULL
+        {
+            self.request_edit(&[], &[], false);
+        }
+        self.cancel_pending_long_press();
+        self.badge_held_vk = 0;
+        unsafe {
+            release_slot(&mut self.composition);
+        }
+        self.engine.reset();
+
+        unsafe {
+            release_slot(&mut self.context);
+        }
+        self.window.clear_callbacks();
+        self.window.hide();
+        self.keyboard.hide();
+        self.keyboard.reset_highlights();
+        self.window.set_join_edge(WindowJoinEdge::None);
+        self.keyboard.destroy();
+        self.window.destroy();
+        self.engine.shutdown();
+        unsafe {
+            release_slot(&mut self.thread_mgr);
+        }
+        self.client_id = TF_CLIENTID_NULL;
+        self.anchor = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        self.has_anchor = false;
+        for key in self.eaten_keys.iter_mut() {
+            *key = false;
+        }
+        self.last_typing_key_ms = 0;
+        self.average_key_interval_ms = 300.0;
+        S_OK
+    }
+
+    fn on_set_focus(&mut self, foreground: BOOL) -> HRESULT {
+        if foreground == 0 {
+            self.commit_pending_edit();
+            self.cancel_pending_long_press();
+            self.badge_held_vk = 0;
+            self.engine.cancel_pending_badge();
+            self.window.hide();
+            self.keyboard.hide();
+            self.keyboard.reset_highlights();
+        } else {
+            self.engine.reload_script_mode();
+            self.engine.reload_symbol_width();
+            self.update_candidate_window();
+        }
+        S_OK
+    }
+
+    fn on_test_key_down(&mut self, wparam: WPARAM, eaten: *mut BOOL) -> HRESULT {
+        if eaten.is_null() {
+            return E_POINTER;
+        }
+        unsafe { *eaten = 0 };
+        if !self.active || !self.engine.is_initialized() {
+            return S_OK;
+        }
+        let input = Self::build_key_input(wparam as u32);
+        unsafe {
+            *eaten = if self.engine.can_handle(&input) { 1 } else { 0 };
+        }
+        S_OK
+    }
+
+    fn on_test_key_up(&mut self, wparam: WPARAM, eaten: *mut BOOL) -> HRESULT {
+        if eaten.is_null() {
+            return E_POINTER;
+        }
+        let vk = wparam as usize;
+        unsafe {
+            let matched = vk < 256 && self.eaten_keys[vk];
+            *eaten = if matched { 1 } else { 0 };
+        }
+        if self.active
+            && self.engine.is_initialized()
+            && self.engine.has_pending_badge()
+            && is_shift_key(wparam as u32)
+        {
+            self.commit_pending_badge_on_shift_release(wparam as u32);
+        }
+        S_OK
+    }
+
+    fn is_long_press_eligible(&self, input: &KeyInput) -> bool {
+        if input.ctrl || input.alt || input.shift {
+            return false;
+        }
+        if self.engine.is_symbols_open() || self.engine.is_long_press_open() {
+            return false;
+        }
+        if input.vk == VK_OEM_MINUS && self.engine.is_composing() {
+            return false;
+        }
+        if !self.engine.can_handle(input) {
+            return false;
+        }
+        self.engine.can_long_press(input.vk)
+    }
+
+    fn on_long_press_timer(&mut self, timer_id: i32) {
+        if !self.active || !self.engine.is_initialized() {
+            return;
+        }
+        if timer_id == LONG_PRESS_START_TIMER_ID {
+            if !self.long_press_pending {
+                return;
+            }
+            self.window.stop_timer(LONG_PRESS_START_TIMER_ID);
+            if !self.engine.begin_long_press(self.long_press_vk) {
+                self.long_press_pending = false;
+                self.long_press_vk = 0;
+                self.long_press_input = KeyInput::default();
+                return;
+            }
+            self.long_press_pending = false;
+            self.keyboard.highlight(self.long_press_vk);
+            self.window
+                .start_timer(LONG_PRESS_CYCLE_TIMER_ID, LONG_PRESS_CYCLE_MS);
+            self.update_candidate_window();
+            return;
+        }
+        if timer_id == LONG_PRESS_CYCLE_TIMER_ID {
+            if !self.engine.is_long_press_open() {
+                self.window.stop_timer(LONG_PRESS_CYCLE_TIMER_ID);
+                return;
+            }
+            self.engine.cycle_long_press(1);
+            self.update_candidate_window();
+        }
+    }
+
+    fn flush_pending_long_press(&mut self) {
+        if !self.long_press_pending {
+            return;
+        }
+        self.window.stop_timer(LONG_PRESS_START_TIMER_ID);
+        self.long_press_pending = false;
+        let pending = self.long_press_input;
+        self.long_press_vk = 0;
+        self.long_press_input = KeyInput::default();
+        if self.engine.can_handle(&pending) {
+            self.process_key_input(&pending, false, true);
+        }
+    }
+
+    fn cancel_pending_long_press(&mut self) {
+        self.window.stop_timer(LONG_PRESS_START_TIMER_ID);
+        self.window.stop_timer(LONG_PRESS_CYCLE_TIMER_ID);
+        self.long_press_pending = false;
+        self.long_press_vk = 0;
+        self.long_press_input = KeyInput::default();
+        self.engine.cancel_long_press();
+    }
+
+    fn finish_long_press_and_commit(&mut self) {
+        self.window.stop_timer(LONG_PRESS_START_TIMER_ID);
+        self.window.stop_timer(LONG_PRESS_CYCLE_TIMER_ID);
+        if !self.engine.is_long_press_open() {
+            self.long_press_pending = false;
+            self.long_press_vk = 0;
+            self.long_press_input = KeyInput::default();
+            return;
+        }
+        let before_state = self.engine.get_window_state();
+        let previous_buffer = self.engine.buffer().to_vec();
+        let input = self.long_press_input;
+        self.long_press_pending = false;
+        self.long_press_vk = 0;
+        let outcome = self.engine.finish_long_press();
+        self.long_press_input = KeyInput::default();
+        if !outcome.eaten {
+            return;
+        }
+        self.apply_engine_outcome(&input, outcome, &before_state, &previous_buffer, false, false);
+    }
+
+    fn process_key_input(&mut self, input: &KeyInput, repeated: bool, record_typing: bool) -> bool {
+        let before_state = self.engine.get_window_state();
+        let previous_buffer = self.engine.buffer().to_vec();
+        let outcome = self.engine.handle_key(input);
+        if !outcome.eaten {
+            return false;
+        }
+        self.apply_engine_outcome(input, outcome, &before_state, &previous_buffer, repeated, record_typing);
+        true
+    }
+
+    fn apply_engine_outcome(
+        &mut self,
+        input: &KeyInput,
+        outcome: EngineOutcome,
+        before_state: &WindowState,
+        previous_buffer: &[u16],
+        repeated: bool,
+        record_typing: bool,
+    ) {
+        let grid_was_visible = before_state.visible;
+        let previously_selected = before_state.selected;
+
+        let is_typing_key = input.vk != VK_BACK
+            && input.vk != VK_ESCAPE
+            && input.vk != VK_TAB
+            && input.vk != VK_LEFT
+            && input.vk != VK_RIGHT
+            && input.vk != VK_UP
+            && input.vk != VK_DOWN
+            && input.vk != VK_PRIOR
+            && input.vk != VK_NEXT;
+        if record_typing && !repeated && is_typing_key {
+            self.record_typing_key();
+        }
+
+        if !outcome.commit_text.is_empty() {
+            self.keyboard.reset_highlights();
+            if !outcome.new_buffer.is_empty() && !outcome.badge_input {
+                self.keyboard.highlight(input.vk);
+            }
+        } else if input.vk == VK_BACK && outcome.removed_key != 0 {
+            if !outcome.removed_key_still_used {
+                self.keyboard.remove_highlight(outcome.removed_key);
+            }
+        } else {
+            if outcome.replaced_key != 0 && !outcome.replaced_key_still_used {
+                self.keyboard.remove_highlight(outcome.replaced_key);
+            }
+            if !outcome.badge_input {
+                self.keyboard.highlight(input.vk);
+            }
+        }
+
+        if !outcome.badge_input {
+            self.window.cancel_pending_selection();
+        } else {
+            self.badge_held_vk = if self.engine.has_pending_badge() {
+                self.engine.pending_badge_vk()
+            } else {
+                0
+            };
+            if !outcome.badge_commit {
+                if self.engine.has_pending_badge() {
+                    self.window
+                        .start_column_fill(self.engine.pending_badge_column());
+                } else {
+                    self.window.cancel_pending_selection();
+                }
+            }
+        }
+
+        let mut deferred_commit = false;
+        if !outcome.commit_text.is_empty()
+            && grid_was_visible
+            && outcome.new_buffer.is_empty()
+        {
+            let mut animation_index = previously_selected;
+            let mut badge_column = 0;
+            let mut badge_row = 0;
+            if outcome.badge_commit {
+                badge_column = outcome.badge_column;
+                badge_row = outcome.badge_row;
+                animation_index = local_index_for_badge(badge_column, badge_row);
+            }
+            deferred_commit = self.window.start_commit_animation(
+                animation_index,
+                badge_column,
+                badge_row,
+                self.typing_speed_factor(),
+            );
+        }
+
+        let buffer_changed = outcome.new_buffer.as_slice() != previous_buffer;
+        let need_edit = !outcome.commit_text.is_empty()
+            || buffer_changed
+            || (self.composition.is_null() && !outcome.new_buffer.is_empty());
+        if deferred_commit {
+            self.pending_commit_active = true;
+            self.pending_commit_text = outcome.commit_text;
+            self.pending_commit_buffer = outcome.new_buffer;
+            self.pending_commit_has_buffer = !self.pending_commit_buffer.is_empty();
+        } else {
+            if need_edit {
+                let has_buffer = !outcome.new_buffer.is_empty();
+                let commit = outcome.commit_text.clone();
+                let buffer = outcome.new_buffer.clone();
+                self.request_edit(&commit, &buffer, has_buffer);
+            }
+            if self.window.is_commit_animating() {
+                let anchor = if self.has_anchor {
+                    Some(self.anchor)
+                } else {
+                    None
+                };
+                self.window.set_commit_animation_target(anchor.as_ref());
+            }
+        }
+        self.update_candidate_window();
+    }
+
+    fn on_key_down(
+        &mut self,
+        context: RawCom,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        eaten: *mut BOOL,
+    ) -> HRESULT {
+        if eaten.is_null() {
+            return E_POINTER;
+        }
+        unsafe { *eaten = 0 };
+        if !self.active || !self.engine.is_initialized() {
+            return S_OK;
+        }
+        let input = Self::build_key_input(wparam as u32);
+        let repeated = (lparam & (1isize << 30)) != 0;
+
+        if (self.long_press_pending || self.engine.is_long_press_open())
+            && input.vk == self.long_press_vk
+        {
+            if (input.vk as usize) < 256 {
+                self.eaten_keys[input.vk as usize] = true;
+            }
+            unsafe { *eaten = 1 };
+            return S_OK;
+        }
+        if repeated && self.badge_held_vk != 0 && input.vk == self.badge_held_vk {
+            if (input.vk as usize) < 256 {
+                self.eaten_keys[input.vk as usize] = true;
+            }
+            unsafe { *eaten = 1 };
+            return S_OK;
+        }
+
+        self.commit_pending_edit();
+        self.engine.reload_script_mode();
+        self.engine.reload_symbol_width();
+
+        if self.engine.is_long_press_open() && input.vk != self.long_press_vk {
+            self.finish_long_press_and_commit();
+        }
+        if self.long_press_pending && input.vk != self.long_press_vk {
+            self.flush_pending_long_press();
+        }
+        if !self.engine.can_handle(&input) {
+            return S_OK;
+        }
+
+        if repeated
+            && input.shift
+            && input.vk >= b'0' as u32
+            && input.vk <= b'9' as u32
+            && self.engine.has_pending_badge()
+        {
+            if (input.vk as usize) < 256 {
+                self.eaten_keys[input.vk as usize] = true;
+            }
+            unsafe { *eaten = 1 };
+            return S_OK;
+        }
+
+        if !context.is_null() {
+            self.set_active_context(context);
+        }
+
+        if self.is_long_press_eligible(&input) {
+            self.long_press_pending = true;
+            self.long_press_vk = input.vk;
+            self.long_press_input = input;
+            if (input.vk as usize) < 256 {
+                self.eaten_keys[input.vk as usize] = true;
+            }
+            unsafe { *eaten = 1 };
+            self.window
+                .start_timer(LONG_PRESS_START_TIMER_ID, LONG_PRESS_DELAY_MS);
+            return S_OK;
+        }
+
+        if !self.process_key_input(&input, repeated, true) {
+            return S_OK;
+        }
+        if (input.vk as usize) < 256 {
+            self.eaten_keys[input.vk as usize] = true;
+        }
+        unsafe { *eaten = 1 };
+        S_OK
+    }
+
+    fn on_key_up(&mut self, wparam: WPARAM, eaten: *mut BOOL) -> HRESULT {
+        if eaten.is_null() {
+            return E_POINTER;
+        }
+        let vk = wparam as usize;
+        let matched = vk < 256 && self.eaten_keys[vk];
+        if matched {
+            self.eaten_keys[vk] = false;
+        }
+        unsafe { *eaten = if matched { 1 } else { 0 } };
+        if !self.active {
+            return S_OK;
+        }
+
+        if self.long_press_pending && wparam as u32 == self.long_press_vk {
+            self.commit_pending_edit();
+            self.engine.reload_script_mode();
+            self.engine.reload_symbol_width();
+            self.flush_pending_long_press();
+            if vk < 256 && self.badge_held_vk == wparam as u32 {
+                self.badge_held_vk = 0;
+            }
+            return S_OK;
+        }
+        if self.engine.is_long_press_open() && wparam as u32 == self.long_press_vk {
+            self.commit_pending_edit();
+            self.engine.reload_script_mode();
+            self.engine.reload_symbol_width();
+            self.finish_long_press_and_commit();
+            if vk < 256 && self.badge_held_vk == wparam as u32 {
+                self.badge_held_vk = 0;
+            }
+            return S_OK;
+        }
+        if self.engine.has_pending_badge() && is_shift_key(wparam as u32) {
+            self.commit_pending_badge_on_shift_release(wparam as u32);
+        }
+        if vk < 256 && self.badge_held_vk == wparam as u32 {
+            self.badge_held_vk = 0;
+        }
+        S_OK
+    }
+
+    fn commit_pending_badge_on_shift_release(&mut self, shift_vk: u32) {
+        if !self.engine.has_pending_badge() {
+            return;
+        }
+        self.commit_pending_edit();
+        self.engine.reload_script_mode();
+        self.engine.reload_symbol_width();
+        let pending_vk = self.engine.pending_badge_vk();
+        let digit_still_held = pending_vk < 256
+            && unsafe { (GetAsyncKeyState(pending_vk as i32) as u16 & 0x8000) != 0 };
+        let before_state = self.engine.get_window_state();
+        let previous_buffer = self.engine.buffer().to_vec();
+        let outcome = self.engine.commit_pending_badge();
+        if !outcome.eaten {
+            return;
+        }
+        let mut input = KeyInput::default();
+        input.vk = shift_vk;
+        self.apply_engine_outcome(&input, outcome, &before_state, &previous_buffer, false, false);
+        if digit_still_held {
+            self.badge_held_vk = pending_vk;
+        }
+    }
+
+    fn on_thread_set_focus(&mut self, focus: RawCom) -> HRESULT {
+        let mut context: RawCom = ptr::null_mut();
+        if !focus.is_null() {
+            unsafe {
+                let vt = &*vtbl_of::<ITfDocumentMgrVtbl>(focus);
+                let _ = (vt.get_top)(focus, &mut context);
+            }
+        }
+        if context != self.context {
+            self.commit_pending_edit();
+            self.cancel_pending_long_press();
+            self.badge_held_vk = 0;
+            unsafe {
+                release_slot(&mut self.composition);
+                release_slot(&mut self.context);
+            }
+            self.context = context;
+            self.engine.reset();
+            self.anchor = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            self.has_anchor = false;
+            for key in self.eaten_keys.iter_mut() {
+                *key = false;
+            }
+            self.update_candidate_window();
+        } else if !context.is_null() {
+            unsafe { com_release(context) };
+        }
+        S_OK
+    }
+
+    fn on_push_context(&mut self, context: RawCom) -> HRESULT {
+        if !context.is_null() {
+            let changed = context != self.context;
+            if changed {
+                self.commit_pending_edit();
+            }
+            self.set_active_context(context);
+            if changed {
+                self.update_candidate_window();
+            }
+        }
+        S_OK
+    }
+
+    fn on_pop_context(&mut self, context: RawCom) -> HRESULT {
+        if !context.is_null() && context == self.context {
+            self.commit_pending_edit();
+            self.cancel_pending_long_press();
+            self.badge_held_vk = 0;
+            unsafe {
+                release_slot(&mut self.composition);
+                release_slot(&mut self.context);
+            }
+            self.engine.reset();
+            self.refresh_context_from_focus();
+            self.anchor = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            self.has_anchor = false;
+            for key in self.eaten_keys.iter_mut() {
+                *key = false;
+            }
+            self.update_candidate_window();
+        }
+        S_OK
+    }
+
+    fn on_composition_terminated(&mut self, composition: RawCom) -> HRESULT {
+        if !composition.is_null() && composition == self.composition {
+            unsafe {
+                release_slot(&mut self.composition);
+            }
+            self.commit_pending_edit();
+            self.cancel_pending_long_press();
+            self.badge_held_vk = 0;
+            self.engine.reset();
+            for key in self.eaten_keys.iter_mut() {
+                *key = false;
+            }
+            self.update_candidate_window();
+        }
+        S_OK
+    }
+
+    fn caret_after_range(&self, context: RawCom, ec: TfEditCookie, range: RawCom) {
+        if context.is_null() || range.is_null() {
+            return;
+        }
+        unsafe {
+            let mut caret: RawCom = ptr::null_mut();
+            let vt = &*vtbl_of::<ITfRangeVtbl>(range);
+            if !succeeded((vt.clone)(range, &mut caret)) || caret.is_null() {
+                return;
+            }
+            let cvt = &*vtbl_of::<ITfRangeVtbl>(caret);
+            let _ = (cvt.collapse)(caret, ec, TF_ANCHOR_END);
+            let selection = TfSelection {
+                range: caret,
+                style: TfSelectionStyle {
+                    ase: TF_AE_NONE,
+                    f_interim_char: 0,
+                },
+            };
+            let ctx = &*vtbl_of::<ITfContextVtbl>(context);
+            let _ = (ctx.set_selection)(context, ec, 1, &selection);
+            com_release(caret);
+        }
+    }
+
+    fn start_composition(&mut self, context: RawCom, ec: TfEditCookie, text: &[u16]) -> HRESULT {
+        if context.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe {
+            let insert = match com_query_interface(context, &IID_ITF_INSERT_AT_SELECTION) {
+                Ok(p) => p,
+                Err(hr) => return hr,
+            };
+            let mut range: RawCom = ptr::null_mut();
+            let hr = {
+                let vt = &*vtbl_of::<ITfInsertAtSelectionVtbl>(insert);
+                (vt.insert_text_at_selection)(
+                    insert,
+                    ec,
+                    TF_IAS_QUERYONLY,
+                    ptr::null(),
+                    0,
+                    &mut range,
+                )
+            };
+            if !succeeded(hr) || range.is_null() {
+                com_release(insert);
+                return if !succeeded(hr) { hr } else { E_FAIL };
+            }
+
+            let ctx_comp = match com_query_interface(context, &IID_ITF_CONTEXT_COMPOSITION) {
+                Ok(p) => p,
+                Err(hr) => {
+                    com_release(range);
+                    com_release(insert);
+                    return hr;
+                }
+            };
+
+            let mut composition: RawCom = ptr::null_mut();
+            let hr = {
+                let vt = &*vtbl_of::<ITfContextCompositionVtbl>(ctx_comp);
+                (vt.start_composition)(
+                    ctx_comp,
+                    ec,
+                    range,
+                    sink_ptr(self.owner),
+                    &mut composition,
+                )
+            };
+            com_release(ctx_comp);
+            if !succeeded(hr) || composition.is_null() {
+                com_release(range);
+                com_release(insert);
+                return if !succeeded(hr) { hr } else { E_FAIL };
+            }
+            self.composition = composition;
+
+            if !text.is_empty() {
+                let vt = &*vtbl_of::<ITfRangeVtbl>(range);
+                let hr = (vt.set_text)(range, ec, 0, text.as_ptr(), text.len() as i32);
+                if !succeeded(hr) {
+                    self.composition = ptr::null_mut();
+                    let cmp_vt = &*vtbl_of::<ITfCompositionVtbl>(composition);
+                    let _ = (cmp_vt.end_composition)(composition, ec);
+                    com_release(composition);
+                    com_release(range);
+                    com_release(insert);
+                    return hr;
+                }
+            }
+            self.caret_after_range(context, ec, range);
+            com_release(range);
+            com_release(insert);
+            S_OK
+        }
+    }
+
+    fn update_composition(&mut self, context: RawCom, ec: TfEditCookie, text: &[u16]) -> HRESULT {
+        if self.composition.is_null() {
+            return E_FAIL;
+        }
+        unsafe {
+            let mut range: RawCom = ptr::null_mut();
+            let cmp_vt = &*vtbl_of::<ITfCompositionVtbl>(self.composition);
+            let hr = (cmp_vt.get_range)(self.composition, &mut range);
+            if !succeeded(hr) || range.is_null() {
+                return if !succeeded(hr) { hr } else { E_FAIL };
+            }
+            let vt = &*vtbl_of::<ITfRangeVtbl>(range);
+            let hr = (vt.set_text)(range, ec, 0, text.as_ptr(), text.len() as i32);
+            if succeeded(hr) {
+                self.caret_after_range(context, ec, range);
+            }
+            com_release(range);
+            hr
+        }
+    }
+
+    fn finish_composition(&mut self, context: RawCom, ec: TfEditCookie, commit_text: &[u16]) -> HRESULT {
+        if self.composition.is_null() {
+            return S_OK;
+        }
+        unsafe {
+            let composition = self.composition;
+            self.composition = ptr::null_mut();
+
+            let mut range: RawCom = ptr::null_mut();
+            let cmp_vt = &*vtbl_of::<ITfCompositionVtbl>(composition);
+            let mut text_hr = (cmp_vt.get_range)(composition, &mut range);
+            if succeeded(text_hr) && !range.is_null() {
+                let vt = &*vtbl_of::<ITfRangeVtbl>(range);
+                let text_ptr = if commit_text.is_empty() {
+                    ptr::null()
+                } else {
+                    commit_text.as_ptr()
+                };
+                text_hr = (vt.set_text)(range, ec, 0, text_ptr, commit_text.len() as i32);
+                let _ = (vt.collapse)(range, ec, TF_ANCHOR_END);
+            }
+            let end_hr = (cmp_vt.end_composition)(composition, ec);
+            if !range.is_null() {
+                if !context.is_null() {
+                    let selection = TfSelection {
+                        range,
+                        style: TfSelectionStyle {
+                            ase: TF_AE_NONE,
+                            f_interim_char: 0,
+                        },
+                    };
+                    let ctx = &*vtbl_of::<ITfContextVtbl>(context);
+                    let _ = (ctx.set_selection)(context, ec, 1, &selection);
+                }
+                com_release(range);
+            }
+            com_release(composition);
+            if !succeeded(text_hr) {
+                text_hr
+            } else {
+                end_hr
+            }
+        }
+    }
+
+    fn insert_text_at_selection(&self, context: RawCom, ec: TfEditCookie, text: &[u16]) -> HRESULT {
+        if context.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe {
+            let insert = match com_query_interface(context, &IID_ITF_INSERT_AT_SELECTION) {
+                Ok(p) => p,
+                Err(hr) => return hr,
+            };
+            let mut range: RawCom = ptr::null_mut();
+            let hr = {
+                let vt = &*vtbl_of::<ITfInsertAtSelectionVtbl>(insert);
+                (vt.insert_text_at_selection)(
+                    insert,
+                    ec,
+                    0,
+                    text.as_ptr(),
+                    text.len() as i32,
+                    &mut range,
+                )
+            };
+            if succeeded(hr) && !range.is_null() {
+                let vt = &*vtbl_of::<ITfRangeVtbl>(range);
+                let _ = (vt.collapse)(range, ec, TF_ANCHOR_END);
+                let selection = TfSelection {
+                    range,
+                    style: TfSelectionStyle {
+                        ase: TF_AE_NONE,
+                        f_interim_char: 0,
+                    },
+                };
+                let ctx = &*vtbl_of::<ITfContextVtbl>(context);
+                let _ = (ctx.set_selection)(context, ec, 1, &selection);
+            }
+            if !range.is_null() {
+                com_release(range);
+            }
+            com_release(insert);
+            hr
+        }
+    }
+
+    fn apply_edit_session(
+        &mut self,
+        ec: TfEditCookie,
+        context: RawCom,
+        commit_text: &[u16],
+        buffer: &[u16],
+        has_buffer: bool,
+    ) {
+        if context.is_null() {
+            return;
+        }
+        let had_composition = !self.composition.is_null();
+        let has_commit = !commit_text.is_empty();
+
+        if had_composition && has_buffer && !has_commit {
+            self.update_composition(context, ec, buffer);
+        } else {
+            if had_composition {
+                self.finish_composition(context, ec, commit_text);
+            } else if has_commit {
+                self.insert_text_at_selection(context, ec, commit_text);
+            }
+            if has_buffer {
+                self.start_composition(context, ec, buffer);
+            }
+        }
+        self.update_anchor(context, ec);
+    }
+
+    fn update_anchor(&mut self, context: RawCom, ec: TfEditCookie) {
+        self.has_anchor = false;
+        if context.is_null() {
+            return;
+        }
+        let mut range: RawCom = ptr::null_mut();
+        if !self.composition.is_null() {
+            unsafe {
+                let vt = &*vtbl_of::<ITfCompositionVtbl>(self.composition);
+                let _ = (vt.get_range)(self.composition, &mut range);
+            }
+        }
+        let mut owned_selection_range = false;
+        if range.is_null() {
+            let mut selection = TfSelection::default();
+            let mut fetched: u32 = 0;
+            let hr = unsafe {
+                let ctx = &*vtbl_of::<ITfContextVtbl>(context);
+                (ctx.get_selection)(
+                    context,
+                    ec,
+                    TF_DEFAULT_SELECTION,
+                    1,
+                    &mut selection,
+                    &mut fetched,
+                )
+            };
+            if succeeded(hr) && fetched > 0 && !selection.range.is_null() {
+                range = selection.range;
+                owned_selection_range = true;
+            } else if !selection.range.is_null() {
+                unsafe { com_release(selection.range) };
+            }
+        }
+        if range.is_null() {
+            return;
+        }
+        let mut view: RawCom = ptr::null_mut();
+        let view_hr = unsafe {
+            let ctx = &*vtbl_of::<ITfContextVtbl>(context);
+            (ctx.get_active_view)(context, &mut view)
+        };
+        if succeeded(view_hr) && !view.is_null() {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let mut clipped: BOOL = 0;
+            let hr = unsafe {
+                let vt = &*vtbl_of::<ITfContextViewVtbl>(view);
+                (vt.get_text_ext)(view, ec, range, &mut rect, &mut clipped)
+            };
+            if succeeded(hr)
+                && (rect.right > rect.left || rect.bottom > rect.top)
+            {
+                self.anchor = rect;
+                self.has_anchor = true;
+            }
+            unsafe { com_release(view) };
+        }
+        if owned_selection_range {
+            unsafe { com_release(range) };
+        }
+    }
+
+    fn record_typing_key(&mut self) {
+        let now = unsafe { GetTickCount64() };
+        if self.last_typing_key_ms != 0 && now > self.last_typing_key_ms {
+            let interval = (now - self.last_typing_key_ms) as f64;
+            let interval = interval.clamp(20.0, 2000.0);
+            self.average_key_interval_ms =
+                self.average_key_interval_ms * 0.65 + interval * 0.35;
+        }
+        self.last_typing_key_ms = now;
+    }
+
+    fn typing_speed_factor(&self) -> f64 {
+        let factor = (450.0 - self.average_key_interval_ms) / (450.0 - 80.0);
+        factor.clamp(0.0, 1.0)
+    }
+
+    fn commit_pending_edit(&mut self) {
+        if !self.pending_commit_active {
+            return;
+        }
+        self.pending_commit_active = false;
+        let commit_text = std::mem::take(&mut self.pending_commit_text);
+        let buffer = std::mem::take(&mut self.pending_commit_buffer);
+        let has_buffer = self.pending_commit_has_buffer;
+        self.pending_commit_has_buffer = false;
+        self.request_edit(&commit_text, &buffer, has_buffer);
+        if self.window.is_commit_animating() {
+            let anchor = if self.has_anchor {
+                Some(self.anchor)
+            } else {
+                None
+            };
+            self.window.set_commit_animation_target(anchor.as_ref());
+        }
+    }
+
+    fn update_candidate_window(&mut self) {
+        if !self.active || self.window.hwnd().is_null() {
+            self.engine.cancel_pending_badge();
+            self.window.cancel_pending_selection();
+            self.window.hide();
+            self.keyboard.hide();
+            self.keyboard.reset_highlights();
+            self.window.set_join_edge(WindowJoinEdge::None);
+            return;
+        }
+        let state = self.engine.get_window_state();
+        if !state.visible {
+            self.engine.cancel_pending_badge();
+            self.keyboard.hide();
+            self.keyboard.reset_highlights();
+            self.window.set_join_edge(WindowJoinEdge::None);
+            if self.window.is_commit_animating() {
+                return;
+            }
+            self.window.cancel_pending_selection();
+            self.window.hide();
+            return;
+        }
+        let show_keyboard = config::load_show_virtual_keyboard();
+        self.window.set_header_visible(!show_keyboard);
+        let anchor = self.anchor;
+        let anchor_ref = if self.has_anchor { Some(&anchor) } else { None };
+        self.window.update(&state, anchor_ref);
+        if show_keyboard && !self.keyboard.hwnd().is_null() {
+            let mut candidate = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(self.window.hwnd(), &mut candidate) } != 0 {
+                let dpi = unsafe { GetDpiForWindow(self.window.hwnd()) } as i32;
+                let keyboard_height =
+                    self.keyboard
+                        .height_for(candidate.right - candidate.left, dpi);
+                self.window.set_reserved_above(keyboard_height);
+            }
+        } else {
+            self.window.set_reserved_above(0);
+        }
+        self.update_virtual_keyboard(&state);
+    }
+
+    fn update_virtual_keyboard(&mut self, state: &WindowState) {
+        if self.keyboard.hwnd().is_null() {
+            return;
+        }
+        if !config::load_show_virtual_keyboard() {
+            self.keyboard.hide();
+            self.window.set_join_edge(WindowJoinEdge::None);
+            return;
+        }
+        let mut candidate = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if self.window.hwnd().is_null()
+            || unsafe { IsWindowVisible(self.window.hwnd()) } == 0
+            || unsafe { GetWindowRect(self.window.hwnd(), &mut candidate) } == 0
+        {
+            self.keyboard.hide();
+            self.window.set_join_edge(WindowJoinEdge::None);
+            return;
+        }
+        let dpi = unsafe { GetDpiForWindow(self.window.hwnd()) } as i32;
+        self.keyboard.show(
+            &candidate,
+            dpi,
+            &state.title,
+            state.page,
+            state.page_count,
+        );
+        match self.keyboard.attachment() {
+            Attachment::Above => self.window.set_join_edge(WindowJoinEdge::Top),
+            _ => self.window.set_join_edge(WindowJoinEdge::None),
+        }
+    }
+
+    fn on_item_clicked(&mut self, index: i32) {
+        let before = self.engine.get_window_state();
+        let outcome = self.engine.commit_at(index);
+        if !outcome.eaten {
+            return;
+        }
+        if !outcome.commit_text.is_empty() {
+            self.keyboard.reset_highlights();
+        }
+        if !outcome.commit_text.is_empty() && before.visible && outcome.new_buffer.is_empty() {
+            self.window
+                .start_commit_animation(index, 0, 0, self.typing_speed_factor());
+        }
+        let has_buffer = !outcome.new_buffer.is_empty();
+        let commit = outcome.commit_text.clone();
+        let buffer = outcome.new_buffer.clone();
+        self.request_edit(&commit, &buffer, has_buffer);
+        if self.window.is_commit_animating() {
+            let anchor = if self.has_anchor {
+                Some(self.anchor)
+            } else {
+                None
+            };
+            self.window.set_commit_animation_target(anchor.as_ref());
+        }
+        self.update_candidate_window();
+    }
+}
+
+unsafe fn add_ref_object(object: *mut ServiceObject) -> u32 {
+    if object.is_null() {
+        return 0;
+    }
+    let count = (*object).refs.get().wrapping_add(1);
+    (*object).refs.set(count);
+    count
+}
+
+unsafe fn release_object(object: *mut ServiceObject) -> u32 {
+    if object.is_null() {
+        return 0;
+    }
+    let current = (*object).refs.get();
+    if current == 0 {
+        return 0;
+    }
+    let count = current - 1;
+    (*object).refs.set(count);
+    if count == 0 {
+        (*object).dropping.set(true);
+        let inner = &mut *(*object).inner.get();
+        inner.deactivate();
+        LIVE_OBJECTS.fetch_sub(1, Ordering::SeqCst);
+        drop(Box::from_raw(object));
+    }
+    count
+}
+
+unsafe fn request_edit_impl(
+    service: *mut ServiceObject,
+    context: RawCom,
+    client_id: TfClientId,
+    commit: &[u16],
+    buffer: &[u16],
+    has_buffer: bool,
+) -> HRESULT {
+    if context.is_null() || client_id == TF_CLIENTID_NULL {
+        return E_FAIL;
+    }
+    let ctx_vt = &*vtbl_of::<ITfContextVtbl>(context);
+    let session = EditSession::create(
+        service,
+        context,
+        commit.to_vec(),
+        buffer.to_vec(),
+        has_buffer,
+    );
+    let mut session_result: HRESULT = S_OK;
+    let hr = (ctx_vt.request_edit_session)(
+        context,
+        client_id,
+        session as RawCom,
+        TF_ES_SYNC | TF_ES_READWRITE,
+        &mut session_result,
+    );
+    com_release(session as RawCom);
+    let mut result = if succeeded(hr) && !succeeded(session_result) {
+        session_result
+    } else {
+        hr
+    };
+
+    if !succeeded(result) {
+        let async_session = EditSession::create(
+            service,
+            context,
+            commit.to_vec(),
+            buffer.to_vec(),
+            has_buffer,
+        );
+        let mut async_result: HRESULT = S_OK;
+        let async_hr = (ctx_vt.request_edit_session)(
+            context,
+            client_id,
+            async_session as RawCom,
+            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+            &mut async_result,
+        );
+        com_release(async_session as RawCom);
+        if succeeded(async_hr) {
+            result = S_OK;
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------- EditSession vtable
+
+unsafe extern "system" fn edit_session_qi(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = &*riid;
+    if guid_eq(iid, &IID_IUNKNOWN) || guid_eq(iid, &IID_ITF_EDIT_SESSION) {
+        let session = this as *mut EditSession;
+        (*session).refs.set((*session).refs.get() + 1);
+        *ppv = this;
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn edit_session_add_ref(this: RawCom) -> u32 {
+    let session = this as *mut EditSession;
+    let count = (*session).refs.get() + 1;
+    (*session).refs.set(count);
+    count
+}
+
+unsafe extern "system" fn edit_session_release(this: RawCom) -> u32 {
+    let session = this as *mut EditSession;
+    let current = (*session).refs.get();
+    if current == 0 {
+        return 0;
+    }
+    let count = current - 1;
+    (*session).refs.set(count);
+    if count == 0 {
+        let service = (*session).service;
+        let context = (*session).context;
+        drop(Box::from_raw(session));
+        if !context.is_null() {
+            com_release(context);
+        }
+        if !service.is_null() {
+            release_object(service);
+        }
+    }
+    count
+}
+
+unsafe extern "system" fn edit_session_do(this: RawCom, ec: TfEditCookie) -> HRESULT {
+    let session = this as *mut EditSession;
+    let service = (*session).service;
+    if !service.is_null() {
+        let inner = &mut *(*service).inner.get();
+        let context = (*session).context;
+        let commit = &(*session).commit;
+        let buffer = &(*session).buffer;
+        let has_buffer = (*session).has_buffer;
+        inner.apply_edit_session(ec, context, commit, buffer, has_buffer);
+        inner.update_candidate_window();
+    }
+    S_OK
+}
+
+static EDIT_SESSION_VTBL: ITfEditSessionVtbl = ITfEditSessionVtbl {
+    query_interface: edit_session_qi,
+    add_ref: edit_session_add_ref,
+    release: edit_session_release,
+    do_edit_session: edit_session_do,
+};
+
+// ---------------------------------------------------------------- IConimeImpl vtable
+
+unsafe extern "system" fn impl_qi(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = &*riid;
+    let object = this as *mut ServiceObject;
+    if guid_eq(iid, &IID_IUNKNOWN) || guid_eq(iid, &IID_CONIME_IMPL) {
+        add_ref_object(object);
+        *ppv = this;
+        S_OK
+    } else if guid_eq(iid, &IID_ITF_COMPOSITION_SINK) {
+        add_ref_object(object);
+        *ppv = sink_ptr(object);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn impl_add_ref(this: RawCom) -> u32 {
+    add_ref_object(this as *mut ServiceObject)
+}
+
+unsafe extern "system" fn impl_release(this: RawCom) -> u32 {
+    release_object(this as *mut ServiceObject)
+}
+
+unsafe extern "system" fn impl_activate(
+    this: RawCom,
+    thread_mgr: RawCom,
+    client_id: TfClientId,
+) -> HRESULT {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.activate(thread_mgr, client_id)
+}
+
+unsafe extern "system" fn impl_deactivate(this: RawCom) -> HRESULT {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.deactivate()
+}
+
+unsafe extern "system" fn impl_is_composing(this: RawCom) -> BOOL {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.is_composing()
+}
+
+unsafe extern "system" fn impl_on_set_focus(this: RawCom, foreground: BOOL) -> HRESULT {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.on_set_focus(foreground)
+}
+
+unsafe extern "system" fn impl_on_test_key_down(
+    this: RawCom,
+    _context: RawCom,
+    wparam: WPARAM,
+    _lparam: LPARAM,
+    eaten: *mut BOOL,
+) -> HRESULT {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.on_test_key_down(wparam, eaten)
+}
+
+unsafe extern "system" fn impl_on_test_key_up(
+    this: RawCom,
+    _context: RawCom,
+    wparam: WPARAM,
+    _lparam: LPARAM,
+    eaten: *mut BOOL,
+) -> HRESULT {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.on_test_key_up(wparam, eaten)
+}
+
+unsafe extern "system" fn impl_on_key_down(
+    this: RawCom,
+    context: RawCom,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    eaten: *mut BOOL,
+) -> HRESULT {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.on_key_down(context, wparam, lparam, eaten)
+}
+
+unsafe extern "system" fn impl_on_key_up(
+    this: RawCom,
+    _context: RawCom,
+    wparam: WPARAM,
+    _lparam: LPARAM,
+    eaten: *mut BOOL,
+) -> HRESULT {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.on_key_up(wparam, eaten)
+}
+
+unsafe extern "system" fn impl_on_preserved_key(
+    this: RawCom,
+    _context: RawCom,
+    _guid: *const GUID,
+    eaten: *mut BOOL,
+) -> HRESULT {
+    if eaten.is_null() {
+        return E_POINTER;
+    }
+    *eaten = 0;
+    let _ = this;
+    S_OK
+}
+
+unsafe extern "system" fn impl_on_init_document_mgr(
+    _this: RawCom,
+    _document_mgr: RawCom,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn impl_on_uninit_document_mgr(
+    _this: RawCom,
+    _document_mgr: RawCom,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn impl_on_thread_set_focus(
+    this: RawCom,
+    focus: RawCom,
+    _previous: RawCom,
+) -> HRESULT {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.on_thread_set_focus(focus)
+}
+
+unsafe extern "system" fn impl_on_push_context(this: RawCom, context: RawCom) -> HRESULT {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.on_push_context(context)
+}
+
+unsafe extern "system" fn impl_on_pop_context(this: RawCom, context: RawCom) -> HRESULT {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.on_pop_context(context)
+}
+
+unsafe extern "system" fn impl_on_composition_terminated(
+    this: RawCom,
+    _ec: TfEditCookie,
+    composition: RawCom,
+) -> HRESULT {
+    let object = this as *mut ServiceObject;
+    let inner = &mut *(*object).inner.get();
+    inner.on_composition_terminated(composition)
+}
+
+static IMPL_VTBL: IConimeImplVtbl = IConimeImplVtbl {
+    query_interface: impl_qi,
+    add_ref: impl_add_ref,
+    release: impl_release,
+    activate: impl_activate,
+    deactivate: impl_deactivate,
+    is_composing: impl_is_composing,
+    on_set_focus: impl_on_set_focus,
+    on_test_key_down: impl_on_test_key_down,
+    on_test_key_up: impl_on_test_key_up,
+    on_key_down: impl_on_key_down,
+    on_key_up: impl_on_key_up,
+    on_preserved_key: impl_on_preserved_key,
+    on_init_document_mgr: impl_on_init_document_mgr,
+    on_uninit_document_mgr: impl_on_uninit_document_mgr,
+    on_thread_set_focus: impl_on_thread_set_focus,
+    on_push_context: impl_on_push_context,
+    on_pop_context: impl_on_pop_context,
+    on_composition_terminated: impl_on_composition_terminated,
+};
+
+// ---------------------------------------------------------------- ITfCompositionSink vtable
+
+unsafe extern "system" fn sink_qi(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = &*riid;
+    let object = object_from_sink(this);
+    if guid_eq(iid, &IID_IUNKNOWN) || guid_eq(iid, &IID_CONIME_IMPL) {
+        add_ref_object(object);
+        *ppv = object as RawCom;
+        S_OK
+    } else if guid_eq(iid, &IID_ITF_COMPOSITION_SINK) {
+        add_ref_object(object);
+        *ppv = this;
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn sink_add_ref(this: RawCom) -> u32 {
+    add_ref_object(object_from_sink(this))
+}
+
+unsafe extern "system" fn sink_release(this: RawCom) -> u32 {
+    release_object(object_from_sink(this))
+}
+
+unsafe extern "system" fn sink_on_composition_terminated(
+    this: RawCom,
+    _ec: TfEditCookie,
+    composition: RawCom,
+) -> HRESULT {
+    let object = object_from_sink(this);
+    let inner = &mut *(*object).inner.get();
+    inner.on_composition_terminated(composition)
+}
+
+static SINK_VTBL: ITfCompositionSinkVtbl = ITfCompositionSinkVtbl {
+    query_interface: sink_qi,
+    add_ref: sink_add_ref,
+    release: sink_release,
+    on_composition_terminated: sink_on_composition_terminated,
+};
+
+// ---------------------------------------------------------------- exports
+
+#[no_mangle]
+pub extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
+    const DLL_PROCESS_ATTACH: u32 = 1;
+    if reason == DLL_PROCESS_ATTACH {
+        MODULE_HANDLE.store(module, Ordering::Relaxed);
+        unsafe {
+            DisableThreadLibraryCalls(module);
+        }
+    }
+    1
+}
+
+#[no_mangle]
+pub extern "system" fn ConimeImplAbiVersion() -> u32 {
+    CONIME_IMPL_ABI_VERSION
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn ConimeImplCreate(ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    let object = Box::into_raw(Box::new(ServiceObject {
+        impl_vtbl: &IMPL_VTBL,
+        sink_vtbl: &SINK_VTBL,
+        refs: Cell::new(1),
+        dropping: Cell::new(false),
+        inner: UnsafeCell::new(Inner::new()),
+    }));
+    (*object).inner().owner = object;
+    LIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
+    *ppv = object as RawCom;
+    S_OK
+}
+
+#[no_mangle]
+pub extern "system" fn ConimeImplCanUnloadNow() -> HRESULT {
+    if LIVE_OBJECTS.load(Ordering::SeqCst) == 0 {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+impl ServiceObject {
+    unsafe fn inner(&self) -> &mut Inner {
+        &mut *self.inner.get()
+    }
+}

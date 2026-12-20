@@ -1,0 +1,1329 @@
+#![cfg(windows)]
+#![allow(non_snake_case)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use conime_config as config;
+use conime_config::AppSettings;
+use conime_engine::{
+    badge_column_for_index, badge_row_for_index, local_index_for_badge, Engine, EngineOutcome,
+    KeyInput, ScriptMode, WindowState, PAGE_SIZE,
+};
+use conime_ui::{next_virtual_key_color, VirtualKeyboard};
+
+static FAILURES: AtomicI32 = AtomicI32::new(0);
+
+fn check(condition: bool, expression: &str, line: u32) {
+    if !condition {
+        FAILURES.fetch_add(1, Ordering::SeqCst);
+        println!("FAIL {}:{}  {}", file!(), line, expression);
+    }
+}
+
+const VK_BACK: u32 = 0x08;
+const VK_TAB: u32 = 0x09;
+const VK_RETURN: u32 = 0x0D;
+const VK_ESCAPE: u32 = 0x1B;
+const VK_SPACE: u32 = 0x20;
+const VK_PRIOR: u32 = 0x21;
+const VK_NEXT: u32 = 0x22;
+const VK_END: u32 = 0x23;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_F1: u32 = 0x70;
+const VK_OEM_1: u32 = 0xBA;
+const VK_OEM_PLUS: u32 = 0xBB;
+const VK_OEM_COMMA: u32 = 0xBC;
+const VK_OEM_MINUS: u32 = 0xBD;
+const VK_OEM_PERIOD: u32 = 0xBE;
+const VK_OEM_2: u32 = 0xBF;
+const VK_OEM_5: u32 = 0xDC;
+
+fn w(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+fn eq(a: &[u16], b: &str) -> bool {
+    a == w(b).as_slice()
+}
+
+fn cat(a: &[u16], b: &str) -> Vec<u16> {
+    let mut out = a.to_vec();
+    out.extend(w(b));
+    out
+}
+
+fn key(vk: u32, shift: bool, ctrl: bool, alt: bool) -> KeyInput {
+    KeyInput {
+        vk,
+        shift,
+        ctrl,
+        alt,
+    }
+}
+
+fn press(engine: &mut Engine, vk: u32, shift: bool) -> EngineOutcome {
+    engine.handle_key(&key(vk, shift, false, false))
+}
+
+fn type_keys(engine: &mut Engine, keys: &[u32]) {
+    for &vk in keys {
+        press(engine, vk, false);
+    }
+}
+
+fn find_candidate(state: &WindowState, target: &str) -> i32 {
+    for (index, item) in state.items.iter().enumerate() {
+        if eq(item, target) {
+            return index as i32;
+        }
+    }
+    -1
+}
+
+fn select_candidate(engine: &mut Engine, target: &str) -> bool {
+    let state = engine.get_window_state();
+    let index = find_candidate(&state, target);
+    if index < 0 || index >= PAGE_SIZE {
+        return false;
+    }
+    if index > 0 {
+        press(engine, VK_TAB, false);
+        for _ in 1..index {
+            press(engine, VK_RIGHT, false);
+        }
+    }
+    let selected = engine.get_window_state();
+    selected.selected == index
+        && selected
+            .items
+            .get((selected.page_start + index) as usize)
+            .map(|item| eq(item, target))
+            .unwrap_or(false)
+}
+
+fn main() {
+    check(
+        config::clamp_candidate_font_size(0) == config::MIN_CANDIDATE_FONT_SIZE,
+        "clamp size min",
+        line!(),
+    );
+    check(config::clamp_candidate_font_size(21) == 21, "size 21", line!());
+    check(
+        config::clamp_candidate_font_size(999) == config::MAX_CANDIDATE_FONT_SIZE,
+        "size max",
+        line!(),
+    );
+    check(config::normalize_script_mode("SC") == "sc", "mode sc", line!());
+    check(
+        config::normalize_script_mode("tc_sc") == "tc_sc",
+        "mode tc_sc",
+        line!(),
+    );
+    check(config::normalize_script_mode("bogus") == "tc", "mode default", line!());
+    check(
+        config::normalize_candidate_font_family("") == config::DEFAULT_CANDIDATE_FONT_FAMILY,
+        "family empty",
+        line!(),
+    );
+    check(
+        config::normalize_candidate_font_family("   ") == config::DEFAULT_CANDIDATE_FONT_FAMILY,
+        "family spaces",
+        line!(),
+    );
+    check(
+        config::normalize_candidate_font_family("  SimSun  ") == "SimSun",
+        "family trimmed",
+        line!(),
+    );
+    check(
+        config::normalize_candidate_font_family(&"A".repeat(64)).encode_utf16().count()
+            == config::LF_FACESIZE - 1,
+        "family truncated",
+        line!(),
+    );
+    check(next_virtual_key_color(-1) == 0, "color -1", line!());
+    check(next_virtual_key_color(0) == 1, "color 0", line!());
+    check(next_virtual_key_color(5) == 6, "color 5", line!());
+    check(next_virtual_key_color(6) == 0, "color 6", line!());
+    check(next_virtual_key_color(7) == 0, "color 7", line!());
+    check(AppSettings::default().full_width_symbols, "default full width", line!());
+    check(
+        config::normalize_candidate_badge_color(0x00030201) == 0x00030201,
+        "badge color",
+        line!(),
+    );
+    check(
+        (config::normalize_candidate_badge_color(0xAA123456) & 0xFF000000) == 0,
+        "badge color mask",
+        line!(),
+    );
+    check(config::clamp_fill_duration_ms(-5) == 0, "fill min", line!());
+    check(
+        config::clamp_fill_duration_ms(99999) == config::MAX_FILL_DURATION_MS,
+        "fill max",
+        line!(),
+    );
+    check(config::clamp_commit_delay_ms(-1) == 0, "delay min", line!());
+    check(config::clamp_commit_delay_ms(350) == 350, "delay 350", line!());
+    check(
+        config::clamp_commit_delay_ms(99999) == config::MAX_COMMIT_DELAY_MS,
+        "delay max",
+        line!(),
+    );
+    check(config::DEFAULT_COMMIT_DELAY_MS == 350, "default delay", line!());
+    check(config::clamp_scale_duration_ms(100) == 100, "scale dur", line!());
+    check(
+        config::clamp_scale_percent(10) == config::MIN_SCALE_PERCENT,
+        "scale min",
+        line!(),
+    );
+    check(
+        config::clamp_scale_percent(999) == config::MAX_SCALE_PERCENT,
+        "scale max",
+        line!(),
+    );
+    check(config::clamp_parabola_height(-1) == 0, "parabola min", line!());
+    check(
+        config::clamp_parabola_height(9999) == config::MAX_PARABOLA_HEIGHT,
+        "parabola max",
+        line!(),
+    );
+    check(
+        config::clamp_flight_duration_ms(0) == config::MIN_FLIGHT_DURATION_MS,
+        "flight min",
+        line!(),
+    );
+    check(
+        config::clamp_flight_duration_ms(9999) == config::MAX_FLIGHT_DURATION_MS,
+        "flight max",
+        line!(),
+    );
+    check(
+        config::clamp_typing_speed_influence(150) == config::MAX_TYPING_SPEED_INFLUENCE,
+        "influence max",
+        line!(),
+    );
+    {
+        let mut animation = config::AnimationSettings::default();
+        animation.column_fill_duration_ms = -1;
+        animation.row_fill_duration_ms = 5000;
+        animation.column_fill_color = 0xFF112233;
+        animation.row_fill_color = 0xFF445566;
+        animation.selection_color = 0xFF778899;
+        animation.commit_delay_ms = 99999;
+        animation.scale_duration_ms = 9999;
+        animation.scale_percent = 1;
+        animation.parabola_min_height = 600;
+        animation.parabola_max_height = 100;
+        animation.flight_base_duration_ms = 1;
+        animation.typing_speed_influence = 500;
+        config::normalize_animation_settings(&mut animation);
+        check(animation.column_fill_duration_ms == 0, "anim fill min", line!());
+        check(
+            animation.row_fill_duration_ms == config::MAX_FILL_DURATION_MS,
+            "anim fill max",
+            line!(),
+        );
+        check(animation.column_fill_color == 0x00112233, "anim col color", line!());
+        check(animation.row_fill_color == 0x00445566, "anim row color", line!());
+        check(animation.selection_color == 0x00778899, "anim sel color", line!());
+        check(
+            animation.commit_delay_ms == config::MAX_COMMIT_DELAY_MS,
+            "anim delay",
+            line!(),
+        );
+        check(
+            animation.scale_duration_ms == config::MAX_SCALE_DURATION_MS,
+            "anim scale dur",
+            line!(),
+        );
+        check(
+            animation.scale_percent == config::MIN_SCALE_PERCENT,
+            "anim scale pct",
+            line!(),
+        );
+        check(
+            animation.parabola_min_height == 100 && animation.parabola_max_height == 600,
+            "anim parabola swap",
+            line!(),
+        );
+        check(
+            animation.flight_base_duration_ms == config::MIN_FLIGHT_DURATION_MS,
+            "anim flight",
+            line!(),
+        );
+        check(
+            animation.typing_speed_influence == config::MAX_TYPING_SPEED_INFLUENCE,
+            "anim influence",
+            line!(),
+        );
+    }
+    {
+        let mut keyboard = VirtualKeyboard::new();
+        check(keyboard.highlight(b'1' as u32), "vk highlight 1", line!());
+        check(keyboard.highlight(b'U' as u32), "vk highlight U", line!());
+        check(keyboard.highlight(b'Q' as u32), "vk highlight Q", line!());
+        check(keyboard.remove_highlight(b'Q' as u32), "vk remove Q", line!());
+        check(!keyboard.remove_highlight(b'Q' as u32), "vk remove Q again", line!());
+        check(keyboard.remove_highlight(b'U' as u32), "vk remove U", line!());
+        keyboard.reset_highlights();
+        check(!keyboard.remove_highlight(b'1' as u32), "vk reset", line!());
+    }
+
+    let app_data_root = std::env::temp_dir().join(format!(
+        "ConimeTests_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir(&app_data_root);
+    std::env::set_var("APPDATA", &app_data_root);
+
+    let args: Vec<String> = std::env::args().collect();
+    let asset_dir: PathBuf = if args.len() > 1 {
+        PathBuf::from(&args[1])
+    } else {
+        let mut found = None;
+        for candidate in ["windows\\assets", "assets", "."] {
+            if Path::new(candidate).join("conime_core.bin").exists() {
+                found = Some(PathBuf::from(candidate));
+                break;
+            }
+        }
+        match found {
+            Some(p) => p,
+            None => {
+                println!("Unable to locate conime_core.bin");
+                std::process::exit(2);
+            }
+        }
+    };
+    if !asset_dir.join("conime_core.bin").exists() {
+        println!("Unable to locate conime_core.bin");
+        std::process::exit(2);
+    }
+
+    {
+        let mut engine = Engine::new();
+        check(engine.initialize(&asset_dir), "engine init", line!());
+        check(engine.is_initialized(), "engine initialized", line!());
+        engine.set_script_mode(ScriptMode::Traditional);
+        engine.set_full_width_symbols(true);
+        check(engine.full_width_symbols(), "full width true", line!());
+
+        // Idle keys outside the zhuyin/command set pass through.
+        check(!engine.can_handle(&key(VK_F1, false, false, false)), "f1", line!());
+        check(!engine.can_handle(&key(VK_TAB, false, false, false)), "tab idle", line!());
+        check(engine.can_handle(&key(VK_TAB, true, false, false)), "shift tab idle", line!());
+        check(!engine.can_handle(&key(VK_SPACE, false, false, false)), "space idle", line!());
+        check(!engine.can_handle(&key(VK_RETURN, false, false, false)), "enter idle", line!());
+        check(!engine.can_handle(&key(VK_BACK, false, false, false)), "back idle", line!());
+        check(!engine.can_handle(&key(VK_ESCAPE, false, false, false)), "esc idle", line!());
+        check(!engine.can_handle(&key(b'1' as u32, false, true, false)), "ctrl 1", line!());
+        check(!engine.can_handle(&key(b'1' as u32, false, false, true)), "alt 1", line!());
+        check(!engine.can_handle(&key(b'1' as u32, true, true, false)), "ctrl shift 1", line!());
+        check(engine.can_handle(&key(b'Q' as u32, false, false, false)), "Q", line!());
+        check(engine.can_handle(&key(VK_OEM_MINUS, false, false, false)), "minus", line!());
+        check(!engine.can_handle(&key(VK_OEM_MINUS, true, false, false)), "shift minus", line!());
+        check(!engine.can_handle(&key(VK_OEM_PLUS, false, false, false)), "plus", line!());
+        check(engine.can_handle(&key(VK_OEM_5, false, false, false)), "backslash", line!());
+        check(engine.can_handle(&key(VK_OEM_COMMA, true, false, false)), "shift comma", line!());
+        check(engine.can_handle(&key(VK_OEM_PERIOD, true, false, false)), "shift period", line!());
+        check(engine.can_handle(&key(VK_OEM_2, true, false, false)), "shift slash", line!());
+
+        // ---------------------------------------------------------- basic compose
+        {
+            let out = press(&mut engine, b'1' as u32, false);
+            check(out.eaten, "compose eaten", line!());
+            check(eq(engine.buffer(), "ㄅ"), "buffer ㄅ", line!());
+            check(out.new_buffer == engine.buffer(), "new buffer equals", line!());
+            check(engine.is_composing(), "composing", line!());
+            let state = engine.get_window_state();
+            check(state.visible, "state visible", line!());
+            check(!state.symbols, "not symbols", line!());
+            check(state.items.len() > 128, "items > 128", line!());
+            check(state.page == 0, "page 0", line!());
+            check(state.page_start == 0, "page_start 0", line!());
+            check(
+                state.page_count == ((state.items.len() + 63) / 64) as i32,
+                "page count",
+                line!(),
+            );
+            check(state.item_count == 64, "item count 64", line!());
+            check(state.selected == 0, "selected 0", line!());
+            check(state.title.as_slice() == engine.buffer(), "title buffer", line!());
+
+            let first = state.items[0].clone();
+            let out = press(&mut engine, VK_SPACE, false);
+            check(out.eaten, "space eaten", line!());
+            check(out.commit_text == first, "space commit", line!());
+            check(out.new_buffer.is_empty(), "new buffer empty", line!());
+            check(!engine.is_composing(), "not composing", line!());
+            check(!engine.get_window_state().visible, "hidden", line!());
+
+            let out = press(&mut engine, VK_SPACE, false);
+            check(!out.eaten, "space idle pass", line!());
+        }
+
+        // ---------------------------------------------------------- Tab and arrows
+        {
+            press(&mut engine, b'1' as u32, false);
+            let state = engine.get_window_state();
+            check(state.items.len() > 16, "tab items", line!());
+            let chosen = state.items[2].clone();
+
+            press(&mut engine, VK_TAB, false);
+            check(engine.get_window_state().selected == 1, "tab 1", line!());
+            press(&mut engine, VK_TAB, false);
+            check(engine.get_window_state().selected == 2, "tab 2", line!());
+            press(&mut engine, VK_RIGHT, false);
+            check(engine.get_window_state().selected == 3, "right", line!());
+            press(&mut engine, VK_DOWN, false);
+            check(engine.get_window_state().selected == 11, "down", line!());
+            press(&mut engine, VK_LEFT, false);
+            check(engine.get_window_state().selected == 10, "left", line!());
+            press(&mut engine, VK_UP, false);
+            check(engine.get_window_state().selected == 2, "up", line!());
+
+            let out = press(&mut engine, VK_SPACE, false);
+            check(out.eaten, "chosen eaten", line!());
+            check(out.commit_text == chosen, "chosen commit", line!());
+            check(!engine.is_composing(), "chosen not composing", line!());
+        }
+
+        // ---------------------------------------------------------- paging 64/page
+        {
+            press(&mut engine, b'1' as u32, false);
+            let state = engine.get_window_state();
+            check(state.page_count > 1, "pagecount > 1", line!());
+            let second_page_first = state.items[64].clone();
+
+            press(&mut engine, VK_OEM_PLUS, false);
+            let state = engine.get_window_state();
+            check(state.page == 1, "page 1", line!());
+            check(state.page_start == 64, "page start 64", line!());
+            check(state.selected == 0, "sel 0", line!());
+
+            let out = press(&mut engine, VK_OEM_MINUS, false);
+            check(out.eaten, "minus eaten", line!());
+            let state = engine.get_window_state();
+            check(state.page == 0, "back page 0", line!());
+            check(state.selected == 0, "back sel 0", line!());
+
+            press(&mut engine, VK_NEXT, false);
+            check(engine.get_window_state().page == 1, "next", line!());
+            press(&mut engine, VK_PRIOR, false);
+            check(engine.get_window_state().page == 0, "prior", line!());
+            press(&mut engine, VK_OEM_MINUS, false);
+            check(engine.get_window_state().page == 0, "minus first page", line!());
+
+            press(&mut engine, VK_OEM_PLUS, false);
+            let state = engine.get_window_state();
+            check(
+                state.items[(state.page_start + state.selected) as usize] == second_page_first,
+                "page item",
+                line!(),
+            );
+            let out = press(&mut engine, VK_SPACE, false);
+            check(out.commit_text == second_page_first, "page commit", line!());
+        }
+
+        // ---------------------------------------------------------- Tab wraps
+        {
+            press(&mut engine, b'1' as u32, false);
+            let state = engine.get_window_state();
+            check(
+                state.page == 0 && state.item_count == 64 && state.selected == 0,
+                "tab start",
+                line!(),
+            );
+            for _ in 0..63 {
+                press(&mut engine, VK_TAB, false);
+            }
+            check(engine.get_window_state().selected == 63, "tab 63", line!());
+            press(&mut engine, VK_TAB, false);
+            check(engine.get_window_state().selected == 0, "tab wrap", line!());
+            press(&mut engine, VK_TAB, false);
+            check(engine.get_window_state().selected == 1, "tab 1 again", line!());
+            press(&mut engine, VK_ESCAPE, false);
+        }
+
+        // ---------------------------------------------------------- tones and auto-commit
+        {
+            type_keys(&mut engine, &[b'1' as u32, b'U' as u32, b'3' as u32]);
+            check(eq(engine.buffer(), "ㄅㄧˇ"), "tone buffer", line!());
+            let out = press(&mut engine, b'4' as u32, false);
+            check(eq(engine.buffer(), "ㄅㄧˋ"), "tone replace buffer", line!());
+            check(out.replaced_key == b'3' as u32, "replaced key", line!());
+            check(!out.replaced_key_still_used, "replaced unused", line!());
+            let state = engine.get_window_state();
+            check(
+                state.visible && !state.items.is_empty(),
+                "tone state visible",
+                line!(),
+            );
+            let expected = state.items[0].clone();
+
+            let out = press(&mut engine, b'1' as u32, false);
+            check(out.eaten, "auto commit eaten", line!());
+            check(out.commit_text == expected, "auto commit", line!());
+            check(eq(&out.new_buffer, "ㄅ"), "auto new buffer", line!());
+            check(eq(engine.buffer(), "ㄅ"), "auto engine buffer", line!());
+
+            let out = press(&mut engine, b'Q' as u32, false);
+            check(out.eaten, "Q eaten", line!());
+            check(!out.commit_text.is_empty(), "Q commit", line!());
+            check(eq(&out.new_buffer, "ㄆ"), "Q new buffer", line!());
+            check(eq(engine.buffer(), "ㄆ"), "Q engine buffer", line!());
+            press(&mut engine, VK_ESCAPE, false);
+            check(!engine.is_composing(), "esc not composing", line!());
+
+            let out = press(&mut engine, b'6' as u32, false);
+            check(out.eaten, "tone alone eaten", line!());
+            check(!engine.is_composing(), "tone alone not composing", line!());
+        }
+
+        // ---------------------------------------------------------- invalid continuation
+        {
+            press(&mut engine, b'8' as u32, false);
+            check(eq(engine.buffer(), "ㄚ"), "buffer ㄚ", line!());
+            let state = engine.get_window_state();
+            let first = state.items[0].clone();
+            let out = press(&mut engine, b'I' as u32, false);
+            check(out.eaten, "invalid eaten", line!());
+            check(out.commit_text == first, "invalid commit", line!());
+            check(eq(&out.new_buffer, "ㄛ"), "invalid new buffer", line!());
+        }
+        press(&mut engine, VK_ESCAPE, false);
+
+        // ---------------------------------------------------------- backspace and escape
+        {
+            type_keys(&mut engine, &[b'1' as u32, b'U' as u32]);
+            check(eq(engine.buffer(), "ㄅㄧ"), "back buffer", line!());
+            let out = press(&mut engine, VK_BACK, false);
+            check(out.eaten, "back eaten", line!());
+            check(out.removed_key == b'U' as u32, "removed U", line!());
+            check(eq(engine.buffer(), "ㄅ"), "back buffer ㄅ", line!());
+            check(engine.get_window_state().visible, "back visible", line!());
+            let out = press(&mut engine, VK_BACK, false);
+            check(out.eaten, "back2 eaten", line!());
+            check(out.removed_key == b'1' as u32, "removed 1", line!());
+            check(!engine.is_composing(), "back not composing", line!());
+            check(!engine.get_window_state().visible, "back hidden", line!());
+            let out = press(&mut engine, VK_BACK, false);
+            check(!out.eaten, "back idle", line!());
+
+            type_keys(&mut engine, &[b'1' as u32, b'U' as u32, b'3' as u32]);
+            let out = press(&mut engine, b'4' as u32, false);
+            check(
+                out.replaced_key == b'3' as u32 && !out.replaced_key_still_used,
+                "replace tone",
+                line!(),
+            );
+            let out = press(&mut engine, VK_BACK, false);
+            check(
+                out.eaten && out.removed_key == b'4' as u32,
+                "back replaced",
+                line!(),
+            );
+            check(eq(engine.buffer(), "ㄅㄧ"), "back tone buffer", line!());
+            press(&mut engine, VK_ESCAPE, false);
+
+            press(&mut engine, b'1' as u32, false);
+            let out = press(&mut engine, VK_ESCAPE, false);
+            check(out.eaten, "esc eaten", line!());
+            check(out.commit_text.is_empty(), "esc commit", line!());
+            check(!engine.is_composing(), "esc not composing 2", line!());
+            let out = press(&mut engine, VK_ESCAPE, false);
+            check(!out.eaten, "esc idle", line!());
+        }
+
+        // ---------------------------------------------------------- Shift+digit coordinate badge selection
+        {
+            check(
+                badge_column_for_index(0) == 1 && badge_row_for_index(0) == 1,
+                "badge index 0",
+                line!(),
+            );
+            check(
+                badge_column_for_index(local_index_for_badge(1, 6)) == 1,
+                "badge col",
+                line!(),
+            );
+            check(
+                badge_row_for_index(local_index_for_badge(1, 6)) == 6,
+                "badge row",
+                line!(),
+            );
+            check(local_index_for_badge(2, 3) == 17, "badge local 17", line!());
+
+            press(&mut engine, b'1' as u32, false);
+            let state = engine.get_window_state();
+            check(
+                state.visible && !state.symbols && state.item_count == 64,
+                "badge start",
+                line!(),
+            );
+            let item16 = state.items[(state.page_start + local_index_for_badge(1, 6)) as usize].clone();
+            let out = engine.handle_key(&key(b'1' as u32, true, false, false));
+            check(out.eaten, "badge 1 eaten", line!());
+            check(out.badge_input, "badge 1 input", line!());
+            check(out.commit_text.is_empty(), "badge 1 commit", line!());
+            check(engine.has_pending_badge(), "badge pending", line!());
+            let out = engine.handle_key(&key(b'6' as u32, true, false, false));
+            check(out.eaten, "badge 6 eaten", line!());
+            check(out.badge_input, "badge 6 input", line!());
+            check(out.badge_commit, "badge 6 commit", line!());
+            check(out.badge_column == 1 && out.badge_row == 6, "badge 16", line!());
+            check(out.commit_text == item16, "badge item16", line!());
+            check(!engine.is_composing(), "badge not composing", line!());
+            check(!engine.has_pending_badge(), "badge cleared", line!());
+
+            press(&mut engine, b'1' as u32, false);
+            let state = engine.get_window_state();
+            let item23 = state.items[(state.page_start + local_index_for_badge(2, 3)) as usize].clone();
+            let out = press(&mut engine, b'2' as u32, true);
+            check(
+                out.eaten && out.badge_input && out.commit_text.is_empty(),
+                "badge 2",
+                line!(),
+            );
+            check(engine.has_pending_badge(), "badge 2 pending", line!());
+            let out = press(&mut engine, b'3' as u32, true);
+            check(
+                out.eaten && out.badge_input && out.commit_text == item23,
+                "badge 3",
+                line!(),
+            );
+            check(!engine.is_composing(), "badge 23 not composing", line!());
+            check(!engine.has_pending_badge(), "badge 23 cleared", line!());
+
+            press(&mut engine, b'1' as u32, false);
+            let out = press(&mut engine, b'0' as u32, true);
+            check(
+                out.eaten && out.badge_input && out.commit_text.is_empty(),
+                "badge 0",
+                line!(),
+            );
+            check(
+                !engine.has_pending_badge() && engine.is_composing(),
+                "badge 0 state",
+                line!(),
+            );
+            let out = press(&mut engine, b'9' as u32, true);
+            check(
+                out.eaten && out.badge_input && out.commit_text.is_empty(),
+                "badge 9",
+                line!(),
+            );
+            check(
+                !engine.has_pending_badge() && engine.is_composing(),
+                "badge 9 state",
+                line!(),
+            );
+            press(&mut engine, VK_ESCAPE, false);
+
+            press(&mut engine, b'1' as u32, false);
+            let out = press(&mut engine, b'1' as u32, true);
+            check(
+                out.commit_text.is_empty() && engine.has_pending_badge(),
+                "badge pending 1",
+                line!(),
+            );
+            let out = press(&mut engine, b'0' as u32, true);
+            check(
+                out.eaten && out.badge_input && out.commit_text.is_empty(),
+                "badge cancel 0",
+                line!(),
+            );
+            check(
+                !engine.has_pending_badge() && engine.is_composing(),
+                "badge cancel state",
+                line!(),
+            );
+            let out = press(&mut engine, b'9' as u32, true);
+            check(
+                out.eaten && out.badge_input && out.commit_text.is_empty(),
+                "badge cancel 9",
+                line!(),
+            );
+            check(
+                !engine.has_pending_badge() && engine.is_composing(),
+                "badge cancel state 2",
+                line!(),
+            );
+            press(&mut engine, VK_ESCAPE, false);
+
+            press(&mut engine, b'1' as u32, false);
+            let state = engine.get_window_state();
+            let item71 = state.items[(state.page_start + local_index_for_badge(7, 1)) as usize].clone();
+            let out = press(&mut engine, b'7' as u32, true);
+            check(
+                out.eaten && out.badge_input && out.commit_text.is_empty(),
+                "badge 7",
+                line!(),
+            );
+            check(engine.has_pending_badge(), "badge 7 pending", line!());
+            check(engine.pending_badge_column() == 7, "badge 7 col", line!());
+            check(engine.pending_badge_vk() == b'7' as u32, "badge 7 vk", line!());
+            let out = engine.commit_pending_badge();
+            check(
+                out.eaten && out.badge_input && out.badge_commit,
+                "badge commit pending",
+                line!(),
+            );
+            check(
+                out.badge_column == 7 && out.badge_row == 1,
+                "badge 71",
+                line!(),
+            );
+            check(out.commit_text == item71, "badge item71", line!());
+            check(
+                !engine.has_pending_badge() && !engine.is_composing(),
+                "badge 71 state",
+                line!(),
+            );
+
+            press(&mut engine, VK_TAB, true);
+            let state = engine.get_window_state();
+            let symbol21 = state.items[local_index_for_badge(2, 1) as usize].clone();
+            let out = press(&mut engine, b'2' as u32, true);
+            check(
+                out.commit_text.is_empty() && engine.has_pending_badge(),
+                "symbol badge",
+                line!(),
+            );
+            let out = engine.commit_pending_badge();
+            check(
+                out.eaten
+                    && out.badge_commit
+                    && out.badge_column == 2
+                    && out.badge_row == 1,
+                "symbol badge commit",
+                line!(),
+            );
+            check(
+                out.commit_text == symbol21 && !engine.is_symbols_open(),
+                "symbol badge item",
+                line!(),
+            );
+
+            press(&mut engine, b'1' as u32, false);
+            let out = press(&mut engine, b'1' as u32, true);
+            check(
+                out.commit_text.is_empty() && engine.has_pending_badge(),
+                "cancel badge pending",
+                line!(),
+            );
+            engine.cancel_pending_badge();
+            check(
+                !engine.has_pending_badge() && engine.is_composing(),
+                "cancel badge state",
+                line!(),
+            );
+            press(&mut engine, VK_ESCAPE, false);
+
+            press(&mut engine, VK_ESCAPE, false);
+            press(&mut engine, VK_TAB, true);
+            let state = engine.get_window_state();
+            check(engine.is_symbols_open() && state.symbols, "palette badge open", line!());
+            let symbol16 = state.items[local_index_for_badge(1, 6) as usize].clone();
+            let out = press(&mut engine, b'1' as u32, true);
+            check(
+                out.commit_text.is_empty() && engine.has_pending_badge(),
+                "palette badge 1",
+                line!(),
+            );
+            let out = press(&mut engine, b'6' as u32, true);
+            check(out.eaten && out.commit_text == symbol16, "palette badge 16", line!());
+            check(!engine.is_symbols_open(), "palette badge closed", line!());
+
+            press(&mut engine, VK_TAB, true);
+            for _ in 0..7 {
+                press(&mut engine, VK_OEM_PLUS, false);
+            }
+            let state = engine.get_window_state();
+            check(state.page == 7 && state.item_count == 29, "palette last page", line!());
+            let out = press(&mut engine, b'1' as u32, true);
+            check(
+                out.commit_text.is_empty() && engine.has_pending_badge(),
+                "palette empty 1",
+                line!(),
+            );
+            let out = press(&mut engine, b'6' as u32, true);
+            check(
+                out.eaten && out.badge_input && out.commit_text.is_empty(),
+                "palette empty 16",
+                line!(),
+            );
+            check(
+                !engine.has_pending_badge() && engine.is_symbols_open(),
+                "palette empty state",
+                line!(),
+            );
+            press(&mut engine, VK_ESCAPE, false);
+        }
+
+        // ---------------------------------------------------------- long-press symbols
+        {
+            check(engine.can_long_press(VK_OEM_COMMA), "can long comma", line!());
+            check(engine.can_long_press(b'Q' as u32), "can long Q", line!());
+            check(!engine.can_long_press(VK_SPACE), "can long space", line!());
+            check(!engine.can_long_press(VK_BACK), "can long back", line!());
+
+            check(engine.begin_long_press(VK_OEM_COMMA), "begin long comma", line!());
+            check(engine.is_long_press_open(), "long open", line!());
+            let state = engine.get_window_state();
+            check(
+                state.visible && state.symbols && state.item_count == 3,
+                "long state",
+                line!(),
+            );
+            check(state.selected == 0, "long selected 0", line!());
+            check(state.items.len() == 3, "long items 3", line!());
+            check(eq(&state.items[0], "ㄝ"), "long item0", line!());
+            check(eq(&state.items[1], "，"), "long item1", line!());
+            check(eq(&state.items[2], "＜"), "long item2", line!());
+            check(!engine.is_composing(), "long not composing", line!());
+
+            check(engine.cycle_long_press(1), "cycle 1", line!());
+            check(engine.get_window_state().selected == 1, "cycle sel 1", line!());
+            check(engine.cycle_long_press(1), "cycle 2", line!());
+            check(engine.get_window_state().selected == 2, "cycle sel 2", line!());
+            check(engine.cycle_long_press(1), "cycle 3", line!());
+            check(engine.get_window_state().selected == 0, "cycle sel 0", line!());
+
+            let out = engine.finish_long_press();
+            check(out.eaten, "finish long eaten", line!());
+            check(eq(&out.commit_text, "ㄝ"), "finish long commit", line!());
+            check(out.new_buffer.is_empty(), "finish long buffer", line!());
+            check(!engine.is_long_press_open(), "finish long closed", line!());
+            check(!engine.get_window_state().visible, "finish long hidden", line!());
+
+            check(engine.begin_long_press(VK_OEM_COMMA), "begin long2", line!());
+            check(engine.cycle_long_press(1), "cycle long2", line!());
+            let out = engine.finish_long_press();
+            check(out.eaten && eq(&out.commit_text, "，"), "finish long comma", line!());
+
+            check(engine.begin_long_press(VK_OEM_COMMA), "begin long3", line!());
+            check(engine.cycle_long_press(1), "cycle long3a", line!());
+            check(engine.cycle_long_press(1), "cycle long3b", line!());
+            let out = engine.finish_long_press();
+            check(out.eaten && eq(&out.commit_text, "＜"), "finish long lt", line!());
+
+            check(engine.begin_long_press(b'Q' as u32), "begin long Q", line!());
+            let state = engine.get_window_state();
+            check(state.item_count == 3, "long Q count", line!());
+            check(eq(&state.items[0], "ㄆ"), "long Q item0", line!());
+            check(eq(&state.items[1], "q"), "long Q item1", line!());
+            check(eq(&state.items[2], "Q"), "long Q item2", line!());
+            engine.cancel_long_press();
+
+            check(engine.begin_long_press(b'1' as u32), "begin long 1", line!());
+            let state = engine.get_window_state();
+            check(state.item_count == 3, "long 1 count", line!());
+            check(eq(&state.items[0], "ㄅ"), "long 1 item0", line!());
+            check(eq(&state.items[1], "1"), "long 1 item1", line!());
+            check(eq(&state.items[2], "！"), "long 1 item2", line!());
+            engine.cancel_long_press();
+            check(engine.begin_long_press(VK_OEM_2), "begin long slash", line!());
+            let state = engine.get_window_state();
+            check(state.item_count == 3, "long slash count", line!());
+            check(eq(&state.items[1], "／"), "long slash item1", line!());
+            check(eq(&state.items[2], "？"), "long slash item2", line!());
+            engine.cancel_long_press();
+            check(engine.begin_long_press(VK_OEM_1), "begin long semi", line!());
+            let state = engine.get_window_state();
+            check(state.item_count == 3, "long semi count", line!());
+            check(eq(&state.items[1], "；"), "long semi item1", line!());
+            check(eq(&state.items[2], "："), "long semi item2", line!());
+            engine.cancel_long_press();
+            check(engine.begin_long_press(VK_OEM_MINUS), "begin long minus", line!());
+            let state = engine.get_window_state();
+            check(state.item_count == 3, "long minus count", line!());
+            check(eq(&state.items[1], "－"), "long minus item1", line!());
+            check(eq(&state.items[2], "＿"), "long minus item2", line!());
+            engine.cancel_long_press();
+            check(engine.begin_long_press(VK_OEM_5), "begin long backslash", line!());
+            let state = engine.get_window_state();
+            check(state.item_count == 3, "long backslash count", line!());
+            check(eq(&state.items[1], "＼"), "long backslash item1", line!());
+            check(eq(&state.items[2], "｜"), "long backslash item2", line!());
+            engine.cancel_long_press();
+
+            press(&mut engine, b'1' as u32, false);
+            press(&mut engine, b'U' as u32, false);
+            let state = engine.get_window_state();
+            let preferred = state.items[0].clone();
+            check(engine.begin_long_press(VK_OEM_COMMA), "begin long composing", line!());
+            check(engine.cycle_long_press(1), "cycle long composing", line!());
+            let out = engine.finish_long_press();
+            check(out.eaten, "finish long composing eaten", line!());
+            check(out.commit_text == cat(&preferred, "，"), "finish long composing commit", line!());
+            check(out.new_buffer.is_empty(), "finish long composing buffer", line!());
+            check(!engine.is_composing(), "finish long composing state", line!());
+
+            press(&mut engine, b'1' as u32, false);
+            check(engine.begin_long_press(VK_OEM_COMMA), "begin long cancel", line!());
+            engine.cancel_long_press();
+            check(!engine.is_long_press_open(), "long cancel closed", line!());
+            check(engine.is_composing(), "long cancel composing", line!());
+            press(&mut engine, VK_ESCAPE, false);
+        }
+
+        // ---------------------------------------------------------- symbols palette
+        {
+            let out = press(&mut engine, VK_TAB, true);
+            check(out.eaten, "palette open eaten", line!());
+            check(engine.is_symbols_open(), "palette open", line!());
+            let state = engine.get_window_state();
+            check(state.visible, "palette visible", line!());
+            check(state.symbols, "palette symbols", line!());
+            check(eq(&state.title, "符號"), "palette title", line!());
+            check(state.page == 0, "palette page0", line!());
+            check(state.page_count == 8, "palette pages", line!());
+            check(state.page_start == 0, "palette start0", line!());
+            check(state.item_count == 64, "palette count", line!());
+            check(state.selected == 0, "palette selected", line!());
+            check(state.items.len() == 477, "palette total", line!());
+            check(eq(&state.items[0], "1"), "palette first", line!());
+
+            let out = press(&mut engine, b'1' as u32, false);
+            check(out.eaten, "palette swallow", line!());
+            check(out.commit_text.is_empty(), "palette swallow commit", line!());
+            check(!engine.is_composing(), "palette not composing", line!());
+
+            press(&mut engine, VK_TAB, false);
+            check(engine.get_window_state().selected == 1, "palette tab1", line!());
+            press(&mut engine, VK_TAB, false);
+            check(engine.get_window_state().selected == 2, "palette tab2", line!());
+            press(&mut engine, VK_RIGHT, false);
+            check(engine.get_window_state().selected == 3, "palette right", line!());
+            press(&mut engine, VK_DOWN, false);
+            check(engine.get_window_state().selected == 11, "palette down", line!());
+            press(&mut engine, VK_UP, false);
+            check(engine.get_window_state().selected == 3, "palette up", line!());
+            press(&mut engine, VK_LEFT, false);
+            check(engine.get_window_state().selected == 2, "palette left", line!());
+
+            let out = press(&mut engine, VK_OEM_PLUS, false);
+            check(out.eaten, "palette plus eaten", line!());
+            let state = engine.get_window_state();
+            check(state.page == 1, "palette page1", line!());
+            check(state.page_start == 64, "palette start64", line!());
+            check(state.selected == 0, "palette page1 sel0", line!());
+            let symbol = state.items[64].clone();
+
+            let out = press(&mut engine, VK_SPACE, false);
+            check(out.eaten, "palette space eaten", line!());
+            check(out.commit_text == symbol, "palette space commit", line!());
+            check(out.new_buffer.is_empty(), "palette space buffer", line!());
+            check(!engine.is_symbols_open(), "palette space closed", line!());
+            check(!engine.get_window_state().visible, "palette hidden", line!());
+
+            press(&mut engine, VK_TAB, true);
+            for _ in 0..12 {
+                press(&mut engine, VK_OEM_PLUS, false);
+            }
+            let state = engine.get_window_state();
+            check(state.page == 7, "palette last page", line!());
+            check(state.page_count == 8, "palette last pages", line!());
+            check(state.page_start == 448, "palette last start", line!());
+            check(state.item_count == 29, "palette last count", line!());
+            let last = state.items[448 + 28].clone();
+            press(&mut engine, VK_END, false);
+            press(&mut engine, VK_DOWN, false);
+            press(&mut engine, VK_DOWN, false);
+            press(&mut engine, VK_DOWN, false);
+            press(&mut engine, VK_DOWN, false);
+            let out = press(&mut engine, VK_RETURN, false);
+            check(out.eaten, "palette return eaten", line!());
+            check(out.commit_text == last, "palette return commit", line!());
+            check(!engine.is_symbols_open(), "palette return closed", line!());
+
+            press(&mut engine, VK_TAB, true);
+            press(&mut engine, VK_LEFT, false);
+            let out = press(&mut engine, VK_ESCAPE, false);
+            check(out.eaten, "palette esc eaten", line!());
+            check(out.commit_text.is_empty(), "palette esc commit", line!());
+            check(!engine.is_symbols_open(), "palette esc closed", line!());
+            press(&mut engine, VK_TAB, true);
+            let out = press(&mut engine, VK_BACK, false);
+            check(out.eaten, "palette back eaten", line!());
+            check(!engine.is_symbols_open(), "palette back closed", line!());
+
+            press(&mut engine, VK_TAB, true);
+            let out = press(&mut engine, VK_TAB, true);
+            check(out.eaten, "palette shift tab eaten", line!());
+            check(!engine.is_symbols_open(), "palette shift tab closed", line!());
+            check(!engine.is_composing(), "palette shift tab not composing", line!());
+
+            press(&mut engine, b'1' as u32, false);
+            let state = engine.get_window_state();
+            check(
+                state.selected == 0 && state.item_count == 64,
+                "shift tab composing start",
+                line!(),
+            );
+            let out = press(&mut engine, VK_TAB, true);
+            check(out.eaten, "shift tab back eaten", line!());
+            check(out.commit_text.is_empty(), "shift tab back commit", line!());
+            check(engine.is_composing(), "shift tab back composing", line!());
+            check(!engine.is_symbols_open(), "shift tab back not symbols", line!());
+            check(engine.get_window_state().selected == 63, "shift tab 63", line!());
+            let out = press(&mut engine, VK_TAB, true);
+            check(out.eaten, "shift tab back 2 eaten", line!());
+            check(engine.get_window_state().selected == 62, "shift tab 62", line!());
+            press(&mut engine, VK_TAB, false);
+            check(engine.get_window_state().selected == 63, "tab back 63", line!());
+            press(&mut engine, VK_ESCAPE, false);
+            let out = press(&mut engine, VK_TAB, true);
+            check(out.eaten, "shift tab idle eaten", line!());
+            check(engine.is_symbols_open(), "shift tab idle open", line!());
+            let out = press(&mut engine, VK_TAB, true);
+            check(out.eaten, "shift tab idle close eaten", line!());
+            check(!engine.is_symbols_open(), "shift tab idle closed", line!());
+        }
+
+        // ---------------------------------------------------------- direct click commit
+        {
+            press(&mut engine, b'1' as u32, false);
+            let state = engine.get_window_state();
+            check(
+                state.visible && !state.symbols && state.item_count > 2,
+                "click start",
+                line!(),
+            );
+            let chosen = state.items[2].clone();
+            let out = engine.commit_at(2);
+            check(out.eaten, "click eaten", line!());
+            check(out.commit_text == chosen, "click commit", line!());
+            check(out.new_buffer.is_empty(), "click buffer", line!());
+            check(!engine.is_composing(), "click not composing", line!());
+            check(!engine.get_window_state().visible, "click hidden", line!());
+
+            press(&mut engine, b'1' as u32, false);
+            let out = engine.commit_at(64);
+            check(!out.eaten, "click 64 ignored", line!());
+            check(engine.is_composing(), "click 64 composing", line!());
+            let out = engine.commit_at(-1);
+            check(!out.eaten, "click -1 ignored", line!());
+            check(engine.is_composing(), "click -1 composing", line!());
+            press(&mut engine, VK_ESCAPE, false);
+
+            press(&mut engine, b'1' as u32, false);
+            press(&mut engine, VK_OEM_PLUS, false);
+            let state = engine.get_window_state();
+            check(state.page == 1 && state.item_count > 3, "click page 1", line!());
+            let second_page_chosen =
+                state.items[(state.page_start + 3) as usize].clone();
+            let out = engine.commit_at(3);
+            check(out.eaten, "click page 1 eaten", line!());
+            check(out.commit_text == second_page_chosen, "click page 1 commit", line!());
+            check(!engine.is_composing(), "click page 1 composing", line!());
+
+            press(&mut engine, VK_TAB, true);
+            let state = engine.get_window_state();
+            check(engine.is_symbols_open(), "click palette open", line!());
+            let symbol = state.items[(state.page_start + 5) as usize].clone();
+            let out = engine.commit_at(5);
+            check(out.eaten, "click symbol eaten", line!());
+            check(out.commit_text == symbol, "click symbol commit", line!());
+            check(!engine.is_symbols_open(), "click symbol closed", line!());
+            check(!engine.get_window_state().visible, "click symbol hidden", line!());
+        }
+
+        // ---------------------------------------------------------- Shift punctuation
+        {
+            let out = press(&mut engine, VK_OEM_COMMA, true);
+            check(out.eaten, "shift comma eaten", line!());
+            check(eq(&out.commit_text, "，"), "shift comma commit", line!());
+            let out = press(&mut engine, VK_OEM_PERIOD, true);
+            check(out.eaten, "shift period eaten", line!());
+            check(eq(&out.commit_text, "。"), "shift period commit", line!());
+            let out = press(&mut engine, VK_OEM_2, true);
+            check(out.eaten, "shift slash eaten", line!());
+            check(eq(&out.commit_text, "？"), "shift slash commit", line!());
+
+            press(&mut engine, b'1' as u32, false);
+            let state = engine.get_window_state();
+            let expected = state.items[0].clone();
+            let out = press(&mut engine, VK_OEM_COMMA, true);
+            check(out.eaten, "shift comma composing eaten", line!());
+            check(out.commit_text == cat(&expected, "，"), "shift comma composing commit", line!());
+            check(out.new_buffer.is_empty(), "shift comma composing buffer", line!());
+            check(!engine.is_composing(), "shift comma composing state", line!());
+
+            engine.set_full_width_symbols(false);
+            check(!engine.full_width_symbols(), "half width", line!());
+            let out = press(&mut engine, VK_OEM_COMMA, true);
+            check(out.eaten && eq(&out.commit_text, ","), "half comma", line!());
+            let out = press(&mut engine, VK_OEM_PERIOD, true);
+            check(out.eaten && eq(&out.commit_text, "."), "half period", line!());
+            let out = press(&mut engine, VK_OEM_2, true);
+            check(out.eaten && eq(&out.commit_text, "?"), "half slash", line!());
+            check(engine.begin_long_press(VK_OEM_COMMA), "begin long half", line!());
+            let state = engine.get_window_state();
+            check(state.item_count == 3, "long half count", line!());
+            check(eq(&state.items[1], ","), "long half item1", line!());
+            check(eq(&state.items[2], "<"), "long half item2", line!());
+            check(engine.cycle_long_press(1), "cycle long half", line!());
+            let out = engine.finish_long_press();
+            check(out.eaten && eq(&out.commit_text, ","), "finish long half", line!());
+            engine.set_full_width_symbols(true);
+            check(engine.full_width_symbols(), "full width restored", line!());
+        }
+
+        // ---------------------------------------------------------- minus/equals and ㄦ
+        {
+            let out = press(&mut engine, VK_OEM_MINUS, false);
+            check(out.eaten, "minus eaten", line!());
+            check(eq(engine.buffer(), "ㄦ"), "minus buffer ㄦ", line!());
+            let state = engine.get_window_state();
+            check(
+                state.visible && !state.items.is_empty(),
+                "minus state",
+                line!(),
+            );
+            let out = press(&mut engine, VK_SPACE, false);
+            check(!out.commit_text.is_empty(), "minus space commit", line!());
+            check(!engine.is_composing(), "minus space not composing", line!());
+
+            let out = press(&mut engine, VK_OEM_MINUS, true);
+            check(!out.eaten, "shift minus pass", line!());
+            check(!engine.is_composing(), "shift minus not composing", line!());
+            let out = press(&mut engine, VK_OEM_PLUS, false);
+            check(!out.eaten, "plus pass", line!());
+            let out = press(&mut engine, VK_OEM_PLUS, true);
+            check(!out.eaten, "shift plus pass", line!());
+
+            press(&mut engine, b'1' as u32, false);
+            let out = press(&mut engine, VK_OEM_MINUS, false);
+            check(out.eaten, "minus composing eaten", line!());
+            check(eq(engine.buffer(), "ㄅ"), "minus composing buffer", line!());
+
+            let out = press(&mut engine, VK_OEM_5, false);
+            check(out.eaten, "backslash eaten", line!());
+            check(eq(&out.new_buffer, "ㄦ"), "backslash new buffer", line!());
+            check(eq(engine.buffer(), "ㄦ"), "backslash buffer", line!());
+            press(&mut engine, VK_ESCAPE, false);
+        }
+
+        // ---------------------------------------------------------- plain punctuation stays zhuyin
+        {
+            let out = press(&mut engine, VK_OEM_COMMA, false);
+            check(out.eaten, "plain comma eaten", line!());
+            check(eq(engine.buffer(), "ㄝ"), "plain comma buffer", line!());
+            press(&mut engine, VK_ESCAPE, false);
+            let out = press(&mut engine, VK_OEM_PERIOD, false);
+            check(out.eaten, "plain period eaten", line!());
+            check(eq(engine.buffer(), "ㄡ"), "plain period buffer", line!());
+            press(&mut engine, VK_ESCAPE, false);
+            let out = press(&mut engine, VK_OEM_2, false);
+            check(out.eaten, "plain slash eaten", line!());
+            check(eq(engine.buffer(), "ㄥ"), "plain slash buffer", line!());
+            press(&mut engine, VK_ESCAPE, false);
+        }
+
+        // ---------------------------------------------------------- script modes
+        {
+            let mut traditional = Engine::new();
+            check(traditional.initialize(&asset_dir), "trad init", line!());
+            traditional.set_script_mode(ScriptMode::Traditional);
+            type_keys(
+                &mut traditional,
+                &[b'V' as u32, b'M' as u32, VK_OEM_COMMA, b'6' as u32],
+            );
+            let state = traditional.get_window_state();
+            check(!state.items.is_empty(), "trad items", line!());
+            let trad_display = state.items[0].clone();
+            let out = press(&mut traditional, VK_SPACE, false);
+            check(out.commit_text == trad_display, "trad commit", line!());
+
+            let mut simplified = Engine::new();
+            check(simplified.initialize(&asset_dir), "simp init", line!());
+            simplified.set_script_mode(ScriptMode::Simplified);
+            type_keys(
+                &mut simplified,
+                &[b'V' as u32, b'M' as u32, VK_OEM_COMMA, b'6' as u32],
+            );
+            let state = simplified.get_window_state();
+            check(!state.items.is_empty(), "simp items", line!());
+            let simp_display = state.items[0].clone();
+            check(simp_display != trad_display, "simp differs", line!());
+            let out = press(&mut simplified, VK_SPACE, false);
+            check(out.commit_text == simp_display, "simp commit", line!());
+
+            let mut t2s = Engine::new();
+            check(t2s.initialize(&asset_dir), "t2s init", line!());
+            t2s.set_script_mode(ScriptMode::TraditionalToSimplified);
+            type_keys(
+                &mut t2s,
+                &[b'V' as u32, b'M' as u32, VK_OEM_COMMA, b'6' as u32],
+            );
+            let state = t2s.get_window_state();
+            check(
+                state.items.first() == Some(&trad_display),
+                "t2s display",
+                line!(),
+            );
+            let out = press(&mut t2s, VK_SPACE, false);
+            check(out.commit_text == simp_display, "t2s commit", line!());
+
+            let mut s2t = Engine::new();
+            check(s2t.initialize(&asset_dir), "s2t init", line!());
+            s2t.set_script_mode(ScriptMode::SimplifiedToTraditional);
+            type_keys(
+                &mut s2t,
+                &[b'V' as u32, b'M' as u32, VK_OEM_COMMA, b'6' as u32],
+            );
+            let state = s2t.get_window_state();
+            check(
+                state.items.first() == Some(&simp_display),
+                "s2t display",
+                line!(),
+            );
+            let out = press(&mut s2t, VK_SPACE, false);
+            check(out.commit_text == trad_display, "s2t commit", line!());
+        }
+
+        // ---------------------------------------------------------- simplified-only glyph "务"
+        {
+            let mut sc = Engine::new();
+            check(sc.initialize(&asset_dir), "sc init", line!());
+            sc.set_script_mode(ScriptMode::Simplified);
+            type_keys(&mut sc, &[b'J' as u32, b'4' as u32]);
+            let state = sc.get_window_state();
+            check(find_candidate(&state, "务") >= 0, "sc has 务", line!());
+            check(select_candidate(&mut sc, "务"), "sc select 务", line!());
+            let out = press(&mut sc, VK_SPACE, false);
+            check(eq(&out.commit_text, "务"), "sc commits 务", line!());
+
+            let mut tc = Engine::new();
+            check(tc.initialize(&asset_dir), "tc init", line!());
+            tc.set_script_mode(ScriptMode::Traditional);
+            type_keys(&mut tc, &[b'J' as u32, b'4' as u32]);
+            let state = tc.get_window_state();
+            check(find_candidate(&state, "务") < 0, "tc lacks 务", line!());
+            check(find_candidate(&state, "務") >= 0, "tc has 務", line!());
+
+            let mut t2s = Engine::new();
+            check(t2s.initialize(&asset_dir), "t2s 务 init", line!());
+            t2s.set_script_mode(ScriptMode::TraditionalToSimplified);
+            type_keys(&mut t2s, &[b'J' as u32, b'4' as u32]);
+            let state = t2s.get_window_state();
+            check(find_candidate(&state, "务") < 0, "t2s lacks 务", line!());
+            check(find_candidate(&state, "務") >= 0, "t2s has 務", line!());
+            check(select_candidate(&mut t2s, "務"), "t2s select 務", line!());
+            let out = press(&mut t2s, VK_SPACE, false);
+            check(eq(&out.commit_text, "务"), "t2s commits 务", line!());
+        }
+
+        // ---------------------------------------------------------- learning round trip
+        {
+            let learned_file = app_data_root.join("Conime").join("zhuyin_learned.txt");
+            let _ = std::fs::remove_file(&learned_file);
+            let chosen;
+            {
+                let mut learn = Engine::new();
+                check(learn.initialize(&asset_dir), "learn init", line!());
+                learn.set_script_mode(ScriptMode::Traditional);
+                press(&mut learn, b'1' as u32, false);
+                let state = learn.get_window_state();
+                check(state.items.len() > 4, "learn items", line!());
+                chosen = state.items[3].clone();
+                press(&mut learn, VK_TAB, false);
+                press(&mut learn, VK_TAB, false);
+                press(&mut learn, VK_TAB, false);
+                check(learn.get_window_state().selected == 3, "learn selected", line!());
+                let out = press(&mut learn, VK_SPACE, false);
+                check(out.commit_text == chosen, "learn commit", line!());
+            }
+            {
+                let mut reloaded = Engine::new();
+                check(reloaded.initialize(&asset_dir), "reloaded init", line!());
+                reloaded.set_script_mode(ScriptMode::Traditional);
+                press(&mut reloaded, b'1' as u32, false);
+                let state = reloaded.get_window_state();
+                check(!state.items.is_empty(), "reloaded items", line!());
+                check(state.items[0] == chosen, "reloaded first", line!());
+            }
+            check(learned_file.exists(), "learned file exists", line!());
+        }
+
+        // ---------------------------------------------------------- frequent candidates first
+        {
+            let learned_file = app_data_root.join("Conime").join("zhuyin_learned.txt");
+            let _ = std::fs::remove_file(&learned_file);
+            fn select_by_text(target: &mut Engine, text: &str) -> bool {
+                let state = target.get_window_state();
+                let mut index = -1;
+                for (i, item) in state.items.iter().enumerate() {
+                    if eq(item, text) {
+                        index = i as i32;
+                        break;
+                    }
+                }
+                if index < 0 || index >= PAGE_SIZE {
+                    return false;
+                }
+                if index > 0 {
+                    press(target, VK_TAB, false);
+                    for _ in 1..index {
+                        press(target, VK_RIGHT, false);
+                    }
+                }
+                let out = press(target, VK_SPACE, false);
+                eq(&out.commit_text, text)
+            }
+            let candidate_a;
+            let candidate_b;
+            {
+                let mut learn = Engine::new();
+                check(learn.initialize(&asset_dir), "freq learn init", line!());
+                learn.set_script_mode(ScriptMode::Traditional);
+                press(&mut learn, b'2' as u32, false);
+                let state = learn.get_window_state();
+                check(state.items.len() > 2, "freq items", line!());
+                candidate_a = state.items[0].clone();
+                candidate_b = state.items[1].clone();
+
+                press(&mut learn, VK_TAB, false);
+                let out = press(&mut learn, VK_SPACE, false);
+                check(out.commit_text == candidate_b, "freq commit B", line!());
+
+                press(&mut learn, b'2' as u32, false);
+                let text_a = String::from_utf16_lossy(&candidate_a);
+                check(select_by_text(&mut learn, &text_a), "freq select A 1", line!());
+                press(&mut learn, b'2' as u32, false);
+                check(select_by_text(&mut learn, &text_a), "freq select A 2", line!());
+            }
+            {
+                let mut reloaded = Engine::new();
+                check(reloaded.initialize(&asset_dir), "freq reloaded init", line!());
+                reloaded.set_script_mode(ScriptMode::Traditional);
+                press(&mut reloaded, b'2' as u32, false);
+                let state = reloaded.get_window_state();
+                check(state.items.len() > 2, "freq reloaded items", line!());
+                check(state.items[0] == candidate_a, "freq first A", line!());
+                check(state.items[1] == candidate_b, "freq second B", line!());
+            }
+            let _ = std::fs::remove_file(&learned_file);
+        }
+    }
+
+    let learned_file = app_data_root.join("Conime").join("zhuyin_learned.txt");
+    let _ = std::fs::remove_file(&learned_file);
+    let _ = std::fs::remove_dir(app_data_root.join("Conime"));
+    let _ = std::fs::remove_dir(&app_data_root);
+
+    let failures = FAILURES.load(Ordering::SeqCst);
+    if failures == 0 {
+        println!("engine_tests: all checks passed");
+    } else {
+        println!("engine_tests: {} failure(s)", failures);
+        std::process::exit(1);
+    }
+}
