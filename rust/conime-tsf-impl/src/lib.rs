@@ -1312,6 +1312,7 @@ impl Inner {
             return;
         }
         let state = self.engine.get_window_state();
+        self.keyboard.set_animation_enabled(self.window.animations_enabled());
         if !state.visible {
             self.engine.cancel_pending_badge();
             if self.window.is_commit_animating() {
@@ -1332,6 +1333,7 @@ impl Inner {
         let anchor = self.anchor;
         let anchor_ref = if self.has_anchor { Some(&anchor) } else { None };
         self.window.update(&state, anchor_ref);
+        self.keyboard.set_animation_enabled(self.window.animations_enabled());
         if show_keyboard && !self.keyboard.hwnd().is_null() {
             let mut candidate = RECT {
                 left: 0,

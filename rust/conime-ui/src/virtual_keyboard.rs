@@ -1,5 +1,7 @@
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use conime_config as config;
 
@@ -15,18 +17,30 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_VCENTER, FF_DONTCARE, FW_NORMAL, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, OUT_DEFAULT_PRECIS,
     PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
 };
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW,
-    IsWindowVisible, LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    UnregisterClassW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT,
-    HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA,
+    MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const VIRTUAL_KEY_COLOR_COUNT: i32 = 7;
+
+const FADE_TIMER_ID: usize = 1;
+const FADE_TIMER_INTERVAL_MS: u32 = 8;
+const WINDOW_SHOW_DURATION_MS: f64 = 140.0;
+const WINDOW_HIDE_DURATION_MS: f64 = 100.0;
+
+fn now_ms() -> f64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
 
 pub fn next_virtual_key_color(current: i32) -> i32 {
     if current < 0 || current >= VIRTUAL_KEY_COLOR_COUNT - 1 {
@@ -317,6 +331,25 @@ pub struct VirtualKeyboard {
     has_candidate_rect: bool,
     visible: bool,
     attachment: Attachment,
+    animation_enabled: bool,
+    shown: bool,
+    alpha: f64,
+    fade_active: bool,
+    fade_target_visible: bool,
+    fade_start_ms: f64,
+    fade_from_alpha: f64,
+    fade_to_alpha: f64,
+    fade_duration_ms: f64,
+    fade_timer_running: bool,
+    fade_timer_period_active: bool,
+    window_x: i32,
+    window_y: i32,
+    window_width: i32,
+    window_height: i32,
+    region_width: i32,
+    region_height: i32,
+    region_radius: i32,
+    region_attachment: Attachment,
 }
 
 impl VirtualKeyboard {
@@ -360,6 +393,25 @@ impl VirtualKeyboard {
             has_candidate_rect: false,
             visible: false,
             attachment: Attachment::None,
+            animation_enabled: true,
+            shown: false,
+            alpha: 0.0,
+            fade_active: false,
+            fade_target_visible: false,
+            fade_start_ms: 0.0,
+            fade_from_alpha: 0.0,
+            fade_to_alpha: 0.0,
+            fade_duration_ms: 0.0,
+            fade_timer_running: false,
+            fade_timer_period_active: false,
+            window_x: 0,
+            window_y: 0,
+            window_width: 0,
+            window_height: 0,
+            region_width: 0,
+            region_height: 0,
+            region_radius: 0,
+            region_attachment: Attachment::None,
         }
     }
 
@@ -391,7 +443,7 @@ impl VirtualKeyboard {
             self.border_pen = CreatePen(PS_SOLID as i32, 1, BORDER_COLOR_RGB);
             self.key_pen = CreatePen(PS_SOLID as i32, 1, BORDER_COLOR_RGB);
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
                 class_w.as_ptr(),
                 wide_nul("").as_ptr(),
                 WS_POPUP,
@@ -409,6 +461,7 @@ impl VirtualKeyboard {
                 return false;
             }
             self.hwnd = hwnd;
+            SetLayeredWindowAttributes(self.hwnd, 0, 0, LWA_ALPHA);
             self.update_metrics(96, scale(412, 96));
             true
         }
@@ -446,6 +499,7 @@ impl VirtualKeyboard {
     }
 
     pub fn destroy(&mut self) {
+        self.stop_fade_timer();
         unsafe {
             if !self.hwnd.is_null() {
                 DestroyWindow(self.hwnd);
@@ -482,6 +536,13 @@ impl VirtualKeyboard {
             }
         }
         self.attachment = Attachment::None;
+        self.region_attachment = Attachment::None;
+        self.window_width = 0;
+        self.window_height = 0;
+        self.shown = false;
+        self.visible = false;
+        self.fade_active = false;
+        self.alpha = 0.0;
         self.reset_highlights();
         self.mem_width = 0;
         self.mem_height = 0;
@@ -543,6 +604,13 @@ impl VirtualKeyboard {
         if self.hwnd.is_null() || self.width <= 0 || self.height <= 0 {
             return;
         }
+        if self.region_width == self.width
+            && self.region_height == self.height
+            && self.region_radius == self.radius
+            && self.region_attachment == self.attachment
+        {
+            return;
+        }
         unsafe {
             let region = CreateRoundRectRgn(0, 0, self.width + 1, self.height + 1,
                                             self.radius * 2, self.radius * 2);
@@ -559,7 +627,15 @@ impl VirtualKeyboard {
             }
             if SetWindowRgn(self.hwnd, region, 1) == 0 {
                 DeleteObject(region);
+                self.region_width = 0;
+                self.region_height = 0;
+                self.region_attachment = Attachment::None;
+                return;
             }
+            self.region_width = self.width;
+            self.region_height = self.height;
+            self.region_radius = self.radius;
+            self.region_attachment = self.attachment;
         }
     }
 
@@ -569,6 +645,134 @@ impl VirtualKeyboard {
             return 0;
         }
         compute_keyboard_height(candidate_width, resolved_dpi)
+    }
+
+    pub fn set_animation_enabled(&mut self, enabled: bool) {
+        if self.animation_enabled == enabled {
+            return;
+        }
+        self.animation_enabled = enabled;
+        if !enabled {
+            if self.fade_active {
+                let target_visible = self.fade_target_visible;
+                self.fade_active = false;
+                if target_visible {
+                    self.alpha = 255.0;
+                    self.apply_alpha();
+                    self.stop_fade_timer();
+                } else {
+                    self.hide_now();
+                }
+            } else if self.shown && self.alpha < 255.0 {
+                self.alpha = 255.0;
+                self.apply_alpha();
+                self.stop_fade_timer();
+            }
+        }
+    }
+
+    fn apply_alpha(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let alpha = self.alpha.round().clamp(0.0, 255.0) as u8;
+        unsafe { SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA); }
+    }
+
+    fn begin_fade_timer_resolution(&mut self) {
+        if !self.fade_timer_period_active {
+            unsafe { timeBeginPeriod(1); }
+            self.fade_timer_period_active = true;
+        }
+    }
+
+    fn end_fade_timer_resolution(&mut self) {
+        if self.fade_timer_period_active {
+            unsafe { timeEndPeriod(1); }
+            self.fade_timer_period_active = false;
+        }
+    }
+
+    fn ensure_fade_timer(&mut self) {
+        if self.hwnd.is_null() || self.fade_timer_running {
+            return;
+        }
+        self.begin_fade_timer_resolution();
+        unsafe {
+            if SetTimer(self.hwnd, FADE_TIMER_ID, FADE_TIMER_INTERVAL_MS, None) != 0 {
+                self.fade_timer_running = true;
+            } else {
+                self.end_fade_timer_resolution();
+            }
+        }
+    }
+
+    fn stop_fade_timer(&mut self) {
+        if !self.hwnd.is_null() && self.fade_timer_running {
+            unsafe { KillTimer(self.hwnd, FADE_TIMER_ID); }
+            self.fade_timer_running = false;
+        }
+        self.end_fade_timer_resolution();
+    }
+
+    fn start_fade(&mut self, target_visible: bool, duration_ms: f64) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let target_alpha = if target_visible { 255.0 } else { 0.0 };
+        let remaining_fraction = ((target_alpha - self.alpha).abs() / 255.0).clamp(0.0, 1.0);
+        if remaining_fraction <= 0.001 {
+            self.fade_active = false;
+            self.alpha = target_alpha;
+            self.apply_alpha();
+            if target_visible {
+                self.stop_fade_timer();
+            } else {
+                self.hide_now();
+            }
+            return;
+        }
+        self.fade_active = true;
+        self.fade_target_visible = target_visible;
+        self.fade_start_ms = now_ms();
+        self.fade_from_alpha = self.alpha;
+        self.fade_to_alpha = target_alpha;
+        self.fade_duration_ms = (duration_ms * remaining_fraction).max(30.0);
+        self.ensure_fade_timer();
+    }
+
+    fn tick_fade(&mut self) {
+        if !self.fade_active {
+            return;
+        }
+        let now = now_ms();
+        let raw = ((now - self.fade_start_ms) / self.fade_duration_ms.max(1.0)).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - raw) * (1.0 - raw) * (1.0 - raw);
+        self.alpha = self.fade_from_alpha + (self.fade_to_alpha - self.fade_from_alpha) * eased;
+        self.apply_alpha();
+        if raw >= 1.0 {
+            let target_visible = self.fade_target_visible;
+            self.fade_active = false;
+            self.alpha = self.fade_to_alpha;
+            self.apply_alpha();
+            if target_visible {
+                self.stop_fade_timer();
+            } else {
+                self.hide_now();
+            }
+        }
+    }
+
+    fn hide_now(&mut self) {
+        self.fade_active = false;
+        self.shown = false;
+        self.alpha = 0.0;
+        unsafe {
+            if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        self.stop_fade_timer();
     }
 
     pub fn show(&mut self, candidate_rect: &RECT, dpi: i32, title: &[u16], page: i32, page_count: i32) {
@@ -618,8 +822,48 @@ impl VirtualKeyboard {
                 y = work.top;
             }
             self.update_region();
-            SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, self.width, self.height,
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let was_shown = self.shown;
+            if !self.shown {
+                if self.animation_enabled {
+                    self.alpha = 0.0;
+                    self.apply_alpha();
+                    self.fade_active = false;
+                    self.start_fade(true, WINDOW_SHOW_DURATION_MS);
+                } else {
+                    self.fade_active = false;
+                    self.alpha = 255.0;
+                    self.apply_alpha();
+                    self.stop_fade_timer();
+                }
+                self.shown = true;
+            } else if self.fade_active && !self.fade_target_visible {
+                if self.animation_enabled {
+                    self.start_fade(true, WINDOW_SHOW_DURATION_MS);
+                } else {
+                    self.fade_active = false;
+                    self.alpha = 255.0;
+                    self.apply_alpha();
+                    self.stop_fade_timer();
+                }
+            } else if !self.animation_enabled && self.alpha < 255.0 {
+                self.fade_active = false;
+                self.alpha = 255.0;
+                self.apply_alpha();
+                self.stop_fade_timer();
+            }
+            if !was_shown
+                || self.window_x != x
+                || self.window_y != y
+                || self.window_width != self.width
+                || self.window_height != self.height
+            {
+                SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, self.width, self.height,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                self.window_x = x;
+                self.window_y = y;
+                self.window_width = self.width;
+                self.window_height = self.height;
+            }
             self.visible = true;
             InvalidateRect(self.hwnd, ptr::null(), 0);
         }
@@ -628,11 +872,16 @@ impl VirtualKeyboard {
     pub fn hide(&mut self) {
         self.visible = false;
         self.attachment = Attachment::None;
-        unsafe {
-            if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
-                ShowWindow(self.hwnd, SW_HIDE);
-            }
+        if self.hwnd.is_null() {
+            return;
         }
+        if self.animation_enabled && self.shown && self.alpha > 0.5 {
+            if !(self.fade_active && !self.fade_target_visible) {
+                self.start_fade(false, WINDOW_HIDE_DURATION_MS);
+            }
+            return;
+        }
+        self.hide_now();
     }
 
     pub fn highlight(&mut self, vk: u32) -> bool {
@@ -833,6 +1082,12 @@ impl VirtualKeyboard {
     unsafe fn wnd_proc(&mut self, hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match message {
             WM_ERASEBKGND => 1,
+            WM_TIMER => {
+                if wparam == FADE_TIMER_ID {
+                    self.tick_fade();
+                }
+                0
+            }
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let dc = BeginPaint(hwnd, &mut ps);
@@ -856,7 +1111,9 @@ impl VirtualKeyboard {
                 0
             }
             WM_RBUTTONUP => {
-                config::open_settings_app();
+                if self.visible {
+                    config::open_settings_app();
+                }
                 0
             }
             WM_NCHITTEST => HTCLIENT as LRESULT,

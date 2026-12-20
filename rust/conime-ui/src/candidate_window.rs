@@ -24,18 +24,21 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW, UpdateLayeredWindow,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-    IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    ULW_COLORKEY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    UnregisterClassW, UpdateLayeredWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, ULW_COLORKEY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const ANIMATION_TIMER_ID: usize = 1;
 const ANIMATION_TIMER_INTERVAL_MS: u32 = 8;
+const WINDOW_SHOW_DURATION_MS: f64 = 140.0;
+const WINDOW_HIDE_DURATION_MS: f64 = 100.0;
+const COMMIT_GRID_HIDE_DURATION_MS: f64 = 110.0;
 const OVERLAY_KEY_COLOR: u32 = rgb(255, 0, 255);
 
 const BACKGROUND_COLOR: u32 = rgb(238, 242, 247);
@@ -300,6 +303,18 @@ pub struct CandidateWindow {
     border_pen: HPEN,
 
     visible: bool,
+    window_shown: bool,
+    window_alpha: f64,
+    window_fade_active: bool,
+    window_fade_target_visible: bool,
+    window_fade_start_ms: f64,
+    window_fade_from_alpha: f64,
+    window_fade_to_alpha: f64,
+    window_fade_duration_ms: f64,
+    placed_x: i32,
+    placed_y: i32,
+    placed_width: i32,
+    placed_height: i32,
     header_visible: bool,
     reserved_above: i32,
     join_edge: WindowJoinEdge,
@@ -369,6 +384,18 @@ impl CandidateWindow {
             border_brush: ptr::null_mut(),
             border_pen: ptr::null_mut(),
             visible: false,
+            window_shown: false,
+            window_alpha: 0.0,
+            window_fade_active: false,
+            window_fade_target_visible: false,
+            window_fade_start_ms: 0.0,
+            window_fade_from_alpha: 0.0,
+            window_fade_to_alpha: 0.0,
+            window_fade_duration_ms: 0.0,
+            placed_x: 0,
+            placed_y: 0,
+            placed_width: 0,
+            placed_height: 0,
             header_visible: true,
             reserved_above: 0,
             join_edge: WindowJoinEdge::None,
@@ -426,7 +453,7 @@ impl CandidateWindow {
             }
             let empty = wide_nul("");
             self.hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
                 class_w.as_ptr(),
                 empty.as_ptr(),
                 WS_POPUP,
@@ -443,6 +470,9 @@ impl CandidateWindow {
                 self.destroy();
                 return false;
             }
+            // Layered alpha lets the popup fade in and out smoothly via
+            // SetLayeredWindowAttributes without repainting the whole grid.
+            SetLayeredWindowAttributes(self.hwnd, 0, 0, LWA_ALPHA);
 
             let mut owc: WNDCLASSEXW = std::mem::zeroed();
             owc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
@@ -501,6 +531,9 @@ impl CandidateWindow {
             self.commit_grid_hidden_callback = None;
             self.timer_callback = None;
             self.commit_static_painted = false;
+            self.window_fade_active = false;
+            self.window_shown = false;
+            self.window_alpha = 0.0;
             self.pending_column = 0;
             if !self.overlay_hwnd.is_null() {
                 DestroyWindow(self.overlay_hwnd);
@@ -721,20 +754,34 @@ impl CandidateWindow {
         unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
     }
 
+    pub fn animations_enabled(&self) -> bool {
+        self.animation.enabled
+    }
+
     pub fn hide(&mut self) {
         self.pending_column = 0;
         self.finish_commit_animation();
         self.visible = false;
-        if !self.hwnd.is_null() {
-            unsafe {
-                KillTimer(self.hwnd, ANIMATION_TIMER_ID);
-                self.timer_running = false;
-                if IsWindowVisible(self.hwnd) != 0 {
-                    ShowWindow(self.hwnd, SW_HIDE);
-                }
-            }
-            self.end_timer_resolution();
+        if self.hwnd.is_null() {
+            return;
         }
+        if !self.window_shown {
+            self.window_fade_active = false;
+            unsafe { KillTimer(self.hwnd, ANIMATION_TIMER_ID); }
+            self.timer_running = false;
+            self.end_timer_resolution();
+            return;
+        }
+        if self.animation.enabled && self.window_alpha > 0.5 {
+            if !(self.window_fade_active && !self.window_fade_target_visible) {
+                self.start_window_fade(false, WINDOW_HIDE_DURATION_MS);
+            }
+            return;
+        }
+        self.hide_window_now();
+        unsafe { KillTimer(self.hwnd, ANIMATION_TIMER_ID); }
+        self.timer_running = false;
+        self.end_timer_resolution();
     }
 
     pub fn reload_settings(&mut self) {
@@ -757,6 +804,16 @@ impl CandidateWindow {
         self.animation = animation;
         if !self.animation.enabled {
             self.pending_column = 0;
+            if self.window_fade_active {
+                let target_visible = self.window_fade_target_visible;
+                self.window_fade_active = false;
+                if target_visible {
+                    self.window_alpha = 255.0;
+                    self.apply_window_alpha();
+                } else {
+                    self.hide_window_now();
+                }
+            }
         }
         if self.hwnd.is_null() {
             return;
@@ -770,6 +827,7 @@ impl CandidateWindow {
             }
             unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
         }
+        self.stop_timer_if_idle();
     }
 
     pub fn set_settings_changed_callback(&mut self, callback: Box<dyn FnMut()>) {
@@ -833,10 +891,74 @@ impl CandidateWindow {
         let pending_animating = self.pending_column > 0
             && self.column_fill_duration_ms > 0
             && self.pending_column_progress(now_ms()) < 1.0;
-        if !self.commit.active && !pending_animating {
+        if !self.commit.active && !pending_animating && !self.window_fade_active {
             unsafe { KillTimer(self.hwnd, ANIMATION_TIMER_ID); }
             self.timer_running = false;
             self.end_timer_resolution();
+        }
+    }
+
+    fn apply_window_alpha(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let alpha = self.window_alpha.round().clamp(0.0, 255.0) as u8;
+        unsafe { SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA); }
+    }
+
+    fn start_window_fade(&mut self, target_visible: bool, duration_ms: f64) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let target_alpha = if target_visible { 255.0 } else { 0.0 };
+        let remaining_fraction =
+            ((target_alpha - self.window_alpha).abs() / 255.0).clamp(0.0, 1.0);
+        if remaining_fraction <= 0.001 {
+            self.window_fade_active = false;
+            self.window_alpha = target_alpha;
+            self.apply_window_alpha();
+            if !target_visible {
+                self.hide_window_now();
+            }
+            return;
+        }
+        self.window_fade_active = true;
+        self.window_fade_target_visible = target_visible;
+        self.window_fade_start_ms = now_ms();
+        self.window_fade_from_alpha = self.window_alpha;
+        self.window_fade_to_alpha = target_alpha;
+        self.window_fade_duration_ms = (duration_ms * remaining_fraction).max(30.0);
+        self.ensure_timer();
+    }
+
+    fn hide_window_now(&mut self) {
+        self.window_fade_active = false;
+        self.window_shown = false;
+        self.window_alpha = 0.0;
+        if !self.hwnd.is_null() && unsafe { IsWindowVisible(self.hwnd) } != 0 {
+            unsafe { ShowWindow(self.hwnd, SW_HIDE); }
+        }
+        self.set_join_edge(WindowJoinEdge::None);
+    }
+
+    fn tick_window_fade(&mut self, now: f64) {
+        if !self.window_fade_active {
+            return;
+        }
+        let raw = ((now - self.window_fade_start_ms) / self.window_fade_duration_ms.max(1.0))
+            .clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - raw) * (1.0 - raw) * (1.0 - raw);
+        self.window_alpha = self.window_fade_from_alpha
+            + (self.window_fade_to_alpha - self.window_fade_from_alpha) * eased;
+        self.apply_window_alpha();
+        if raw >= 1.0 {
+            let target_visible = self.window_fade_target_visible;
+            self.window_fade_active = false;
+            self.window_alpha = self.window_fade_to_alpha;
+            self.apply_window_alpha();
+            if !target_visible {
+                self.hide_window_now();
+            }
         }
     }
 
@@ -1230,6 +1352,7 @@ impl CandidateWindow {
 
     fn tick_animation(&mut self) {
         let now = now_ms();
+        self.tick_window_fade(now);
         if self.commit.active {
             let row_end = self.commit.start_ms + self.commit.row_duration_ms as f64;
             let launch_start = row_end + self.commit.commit_delay_ms as f64;
@@ -1244,11 +1367,7 @@ impl CandidateWindow {
             if now >= flight_end {
                 self.finish_commit_animation();
                 self.hide_overlay_window();
-                unsafe {
-                    if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
-                        ShowWindow(self.hwnd, SW_HIDE);
-                    }
-                }
+                self.hide_window_now();
                 self.visible = false;
                 self.stop_timer_if_idle();
                 return;
@@ -1284,12 +1403,11 @@ impl CandidateWindow {
                 if !self.commit.grid_hidden {
                     self.commit.grid_hidden = true;
                     self.visible = false;
-                    unsafe {
-                        if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
-                            ShowWindow(self.hwnd, SW_HIDE);
-                        }
+                    if self.animation.enabled && self.window_shown && self.window_alpha > 0.5 {
+                        self.start_window_fade(false, COMMIT_GRID_HIDE_DURATION_MS);
+                    } else {
+                        self.hide_window_now();
                     }
-                    self.set_join_edge(WindowJoinEdge::None);
                     if let Some(callback) = self.commit_grid_hidden_callback.as_mut() {
                         callback();
                     }
@@ -1352,15 +1470,52 @@ impl CandidateWindow {
             if y < work.top {
                 y = work.top;
             }
-            SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                self.width,
-                self.height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            let was_shown = self.window_shown;
+            if !self.window_shown {
+                if self.animation.enabled {
+                    self.window_alpha = 0.0;
+                    self.apply_window_alpha();
+                    self.window_fade_active = false;
+                    self.start_window_fade(true, WINDOW_SHOW_DURATION_MS);
+                } else {
+                    self.window_fade_active = false;
+                    self.window_alpha = 255.0;
+                    self.apply_window_alpha();
+                }
+                self.window_shown = true;
+            } else if self.window_fade_active && !self.window_fade_target_visible {
+                if self.animation.enabled {
+                    self.start_window_fade(true, WINDOW_SHOW_DURATION_MS);
+                } else {
+                    self.window_fade_active = false;
+                    self.window_alpha = 255.0;
+                    self.apply_window_alpha();
+                }
+            } else if !self.animation.enabled && self.window_alpha < 255.0 {
+                self.window_fade_active = false;
+                self.window_alpha = 255.0;
+                self.apply_window_alpha();
+            }
+            if !was_shown
+                || self.placed_x != x
+                || self.placed_y != y
+                || self.placed_width != self.width
+                || self.placed_height != self.height
+            {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    self.width,
+                    self.height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                self.placed_x = x;
+                self.placed_y = y;
+                self.placed_width = self.width;
+                self.placed_height = self.height;
+            }
         }
     }
 
@@ -1779,6 +1934,9 @@ impl CandidateWindow {
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_LBUTTONDOWN => return 0,
             WM_LBUTTONUP => {
+                if !self.visible {
+                    return 0;
+                }
                 let x = (lparam & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
                 let grid_top = self.grid_top();
@@ -1804,7 +1962,9 @@ impl CandidateWindow {
             }
             WM_RBUTTONDOWN => return 0,
             WM_RBUTTONUP => {
-                config::open_settings_app();
+                if self.visible {
+                    config::open_settings_app();
+                }
                 return 0;
             }
             WM_DPICHANGED => {
