@@ -681,9 +681,6 @@ impl Engine {
 
     fn long_press_symbols(&self, vk: u32) -> Vec<Vec<u16>> {
         let mut items = Vec::new();
-        if let Some(zhuyin) = self.map_bopomofo(vk) {
-            items.push(vec![zhuyin]);
-        }
         if let Some((plain, shifted)) = ascii_key_characters(vk) {
             if plain != 0 {
                 items.push(vec![plain]);
@@ -691,6 +688,9 @@ impl Engine {
             if shifted != 0 && shifted != plain {
                 items.push(vec![shifted]);
             }
+        }
+        if let Some(zhuyin) = self.map_bopomofo(vk) {
+            items.push(vec![zhuyin]);
         }
         for item in items.iter_mut() {
             *item = self.apply_symbol_width(item);

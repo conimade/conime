@@ -783,9 +783,9 @@ fn main() {
             );
             check(state.selected == 0, "long selected 0", line!());
             check(state.items.len() == 3, "long items 3", line!());
-            check(eq(&state.items[0], "ㄝ"), "long item0", line!());
-            check(eq(&state.items[1], "，"), "long item1", line!());
-            check(eq(&state.items[2], "＜"), "long item2", line!());
+            check(eq(&state.items[0], "，"), "long item0", line!());
+            check(eq(&state.items[1], "＜"), "long item1", line!());
+            check(eq(&state.items[2], "ㄝ"), "long item2", line!());
             check(!engine.is_composing(), "long not composing", line!());
 
             check(engine.cycle_long_press(1), "cycle 1", line!());
@@ -797,7 +797,7 @@ fn main() {
 
             let out = engine.finish_long_press();
             check(out.eaten, "finish long eaten", line!());
-            check(eq(&out.commit_text, "ㄝ"), "finish long commit", line!());
+            check(eq(&out.commit_text, "，"), "finish long commit", line!());
             check(out.new_buffer.is_empty(), "finish long buffer", line!());
             check(!engine.is_long_press_open(), "finish long closed", line!());
             check(!engine.get_window_state().visible, "finish long hidden", line!());
@@ -805,52 +805,56 @@ fn main() {
             check(engine.begin_long_press(VK_OEM_COMMA), "begin long2", line!());
             check(engine.cycle_long_press(1), "cycle long2", line!());
             let out = engine.finish_long_press();
-            check(out.eaten && eq(&out.commit_text, "，"), "finish long comma", line!());
+            check(out.eaten && eq(&out.commit_text, "＜"), "finish long lt", line!());
 
             check(engine.begin_long_press(VK_OEM_COMMA), "begin long3", line!());
             check(engine.cycle_long_press(1), "cycle long3a", line!());
             check(engine.cycle_long_press(1), "cycle long3b", line!());
             let out = engine.finish_long_press();
-            check(out.eaten && eq(&out.commit_text, "＜"), "finish long lt", line!());
+            check(out.eaten && eq(&out.commit_text, "ㄝ"), "finish long zhuyin", line!());
 
             check(engine.begin_long_press(b'Q' as u32), "begin long Q", line!());
             let state = engine.get_window_state();
             check(state.item_count == 3, "long Q count", line!());
-            check(eq(&state.items[0], "ㄆ"), "long Q item0", line!());
-            check(eq(&state.items[1], "q"), "long Q item1", line!());
-            check(eq(&state.items[2], "Q"), "long Q item2", line!());
+            check(eq(&state.items[0], "q"), "long Q item0", line!());
+            check(eq(&state.items[1], "Q"), "long Q item1", line!());
+            check(eq(&state.items[2], "ㄆ"), "long Q item2", line!());
             engine.cancel_long_press();
 
             check(engine.begin_long_press(b'1' as u32), "begin long 1", line!());
             let state = engine.get_window_state();
             check(state.item_count == 3, "long 1 count", line!());
-            check(eq(&state.items[0], "ㄅ"), "long 1 item0", line!());
-            check(eq(&state.items[1], "1"), "long 1 item1", line!());
-            check(eq(&state.items[2], "！"), "long 1 item2", line!());
+            check(eq(&state.items[0], "1"), "long 1 item0", line!());
+            check(eq(&state.items[1], "！"), "long 1 item1", line!());
+            check(eq(&state.items[2], "ㄅ"), "long 1 item2", line!());
             engine.cancel_long_press();
             check(engine.begin_long_press(VK_OEM_2), "begin long slash", line!());
             let state = engine.get_window_state();
             check(state.item_count == 3, "long slash count", line!());
-            check(eq(&state.items[1], "／"), "long slash item1", line!());
-            check(eq(&state.items[2], "？"), "long slash item2", line!());
+            check(eq(&state.items[0], "／"), "long slash item0", line!());
+            check(eq(&state.items[1], "？"), "long slash item1", line!());
+            check(eq(&state.items[2], "ㄥ"), "long slash item2", line!());
             engine.cancel_long_press();
             check(engine.begin_long_press(VK_OEM_1), "begin long semi", line!());
             let state = engine.get_window_state();
             check(state.item_count == 3, "long semi count", line!());
-            check(eq(&state.items[1], "；"), "long semi item1", line!());
-            check(eq(&state.items[2], "："), "long semi item2", line!());
+            check(eq(&state.items[0], "；"), "long semi item0", line!());
+            check(eq(&state.items[1], "："), "long semi item1", line!());
+            check(eq(&state.items[2], "ㄤ"), "long semi item2", line!());
             engine.cancel_long_press();
             check(engine.begin_long_press(VK_OEM_MINUS), "begin long minus", line!());
             let state = engine.get_window_state();
             check(state.item_count == 3, "long minus count", line!());
-            check(eq(&state.items[1], "－"), "long minus item1", line!());
-            check(eq(&state.items[2], "＿"), "long minus item2", line!());
+            check(eq(&state.items[0], "－"), "long minus item0", line!());
+            check(eq(&state.items[1], "＿"), "long minus item1", line!());
+            check(eq(&state.items[2], "ㄦ"), "long minus item2", line!());
             engine.cancel_long_press();
             check(engine.begin_long_press(VK_OEM_5), "begin long backslash", line!());
             let state = engine.get_window_state();
             check(state.item_count == 3, "long backslash count", line!());
-            check(eq(&state.items[1], "＼"), "long backslash item1", line!());
-            check(eq(&state.items[2], "｜"), "long backslash item2", line!());
+            check(eq(&state.items[0], "＼"), "long backslash item0", line!());
+            check(eq(&state.items[1], "｜"), "long backslash item1", line!());
+            check(eq(&state.items[2], "ㄦ"), "long backslash item2", line!());
             engine.cancel_long_press();
 
             press(&mut engine, b'1' as u32, false);
@@ -861,7 +865,7 @@ fn main() {
             check(engine.cycle_long_press(1), "cycle long composing", line!());
             let out = engine.finish_long_press();
             check(out.eaten, "finish long composing eaten", line!());
-            check(out.commit_text == cat(&preferred, "，"), "finish long composing commit", line!());
+            check(out.commit_text == cat(&preferred, "＜"), "finish long composing commit", line!());
             check(out.new_buffer.is_empty(), "finish long composing buffer", line!());
             check(!engine.is_composing(), "finish long composing state", line!());
 
@@ -1067,11 +1071,12 @@ fn main() {
             check(engine.begin_long_press(VK_OEM_COMMA), "begin long half", line!());
             let state = engine.get_window_state();
             check(state.item_count == 3, "long half count", line!());
-            check(eq(&state.items[1], ","), "long half item1", line!());
-            check(eq(&state.items[2], "<"), "long half item2", line!());
+            check(eq(&state.items[0], ","), "long half item0", line!());
+            check(eq(&state.items[1], "<"), "long half item1", line!());
+            check(eq(&state.items[2], "ㄝ"), "long half item2", line!());
             check(engine.cycle_long_press(1), "cycle long half", line!());
             let out = engine.finish_long_press();
-            check(out.eaten && eq(&out.commit_text, ","), "finish long half", line!());
+            check(out.eaten && eq(&out.commit_text, "<"), "finish long half", line!());
             engine.set_full_width_symbols(true);
             check(engine.full_width_symbols(), "full width restored", line!());
         }

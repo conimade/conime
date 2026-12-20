@@ -1,5 +1,18 @@
 # 更新日志
 
+## v1.2.2 — 未发布
+
+### 改进
+
+- Windows 长按按键输入模式调整候选顺序：把注音/声调放到最后一个候选，优先列出未按 Shift 与按 Shift 的字符。例如长按 `,` 键的候选依次为 `，`、`＜`、`ㄝ`（半角符号模式为 `,`、`<`、`ㄝ`），长按 `Q` 键为 `q`、`Q`、`ㄆ`。
+- 版本升级为 `1.2.2`（Android `versionCode 13`）。
+
+### 验证
+
+- Windows：`windows\build.ps1 -Test` 通过（`engine_tests` 已覆盖长按 `,`/`Q`/`1`/`/`/`;`/`-`/`\` 键的全角与半角候选顺序及循环选择，`com_smoke` 通过），无编译警告。
+- Windows：`windows\package_msi.ps1 -NoBuild -Version 1.2.2` 生成 `Conime-1.2.2-x64.msi`，`ProductVersion=1.2.2`，`msiexec /a` 解包文件完整。
+- Android：`cargo test -p conime-core` 与 `gradlew :app:cargoBuild` 通过。
+
 ## v1.2.1 — 未发布
 
 ### 重构
