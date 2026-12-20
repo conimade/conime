@@ -19,6 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_TOP, DT_VCENTER, FF_DONTCARE, FW_NORMAL, MONITOR_DEFAULTTONEAREST, NULL_BRUSH,
     OUT_DEFAULT_PRECIS, PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
 };
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -34,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const ANIMATION_TIMER_ID: usize = 1;
-const ANIMATION_TIMER_INTERVAL_MS: u32 = 15;
+const ANIMATION_TIMER_INTERVAL_MS: u32 = 8;
 const OVERLAY_KEY_COLOR: u32 = rgb(255, 0, 255);
 
 const BACKGROUND_COLOR: u32 = rgb(238, 242, 247);
@@ -324,6 +325,7 @@ pub struct CandidateWindow {
     commit: CommitAnimation,
     commit_static_painted: bool,
     timer_running: bool,
+    timer_period_active: bool,
 }
 
 impl CandidateWindow {
@@ -391,6 +393,7 @@ impl CandidateWindow {
             commit: CommitAnimation::default(),
             commit_static_painted: false,
             timer_running: false,
+            timer_period_active: false,
         }
     }
 
@@ -492,6 +495,7 @@ impl CandidateWindow {
                 KillTimer(self.hwnd, ANIMATION_TIMER_ID);
                 self.timer_running = false;
             }
+            self.end_timer_resolution();
             self.commit = CommitAnimation::default();
             self.commit_delay_callback = None;
             self.commit_grid_hidden_callback = None;
@@ -729,6 +733,7 @@ impl CandidateWindow {
                     ShowWindow(self.hwnd, SW_HIDE);
                 }
             }
+            self.end_timer_resolution();
         }
     }
 
@@ -793,13 +798,30 @@ impl CandidateWindow {
         unsafe { KillTimer(self.hwnd, timer_id as usize); }
     }
 
+    fn begin_timer_resolution(&mut self) {
+        if !self.timer_period_active {
+            unsafe { timeBeginPeriod(1); }
+            self.timer_period_active = true;
+        }
+    }
+
+    fn end_timer_resolution(&mut self) {
+        if self.timer_period_active {
+            unsafe { timeEndPeriod(1); }
+            self.timer_period_active = false;
+        }
+    }
+
     fn ensure_timer(&mut self) {
         if self.hwnd.is_null() || self.timer_running {
             return;
         }
+        self.begin_timer_resolution();
         unsafe {
             if SetTimer(self.hwnd, ANIMATION_TIMER_ID, ANIMATION_TIMER_INTERVAL_MS, None) != 0 {
                 self.timer_running = true;
+            } else {
+                self.end_timer_resolution();
             }
         }
     }
@@ -814,6 +836,7 @@ impl CandidateWindow {
         if !self.commit.active && !pending_animating {
             unsafe { KillTimer(self.hwnd, ANIMATION_TIMER_ID); }
             self.timer_running = false;
+            self.end_timer_resolution();
         }
     }
 
