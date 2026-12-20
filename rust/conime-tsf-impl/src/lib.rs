@@ -359,6 +359,15 @@ impl Inner {
             let inner = &mut *(*object).inner.get();
             inner.commit_pending_edit();
         }));
+        self.window.set_commit_grid_hidden_callback(Box::new(move || unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.keyboard.hide();
+            inner.keyboard.reset_highlights();
+        }));
         self.window.set_timer_callback(Box::new(move |timer_id| unsafe {
             let object = owner as *mut ServiceObject;
             if object.is_null() {
@@ -1305,12 +1314,15 @@ impl Inner {
         let state = self.engine.get_window_state();
         if !state.visible {
             self.engine.cancel_pending_badge();
+            if self.window.is_commit_animating() {
+                // The commit animation still drives the candidate grid and the
+                // virtual keyboard; the window hides them together when the
+                // sprite launches so the UI does not flash away mid-animation.
+                return;
+            }
             self.keyboard.hide();
             self.keyboard.reset_highlights();
             self.window.set_join_edge(WindowJoinEdge::None);
-            if self.window.is_commit_animating() {
-                return;
-            }
             self.window.cancel_pending_selection();
             self.window.hide();
             return;

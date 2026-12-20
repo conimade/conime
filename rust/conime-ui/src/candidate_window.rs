@@ -7,29 +7,29 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use conime_config as config;
 use conime_engine::{badge_column_for_index, badge_row_for_index, WindowState, GRID_COLS, GRID_ROWS, PAGE_SIZE};
 
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, InvalidateRect,
-    MonitorFromRect, Rectangle, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    UpdateWindow, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, MONITORINFO, PAINTSTRUCT,
-    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER,
-    FF_DONTCARE, FW_NORMAL, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_SOLID,
-    RGN_OR, SRCCOPY, TRANSPARENT,
+    DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetStockObject,
+    InvalidateRect, MonitorFromRect, Rectangle, ReleaseDC, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, SetWindowRgn, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, MONITORINFO,
+    PAINTSTRUCT, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_TOP, DT_VCENTER, FF_DONTCARE, FW_NORMAL, MONITOR_DEFAULTTONEAREST, NULL_BRUSH,
+    OUT_DEFAULT_PRECIS, PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    UnregisterClassW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_COLORKEY, MA_NOACTIVATE, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW, UpdateLayeredWindow,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+    IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    ULW_COLORKEY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -207,10 +207,6 @@ struct CommitAnimation {
     column_color: u32,
     row_color: u32,
     selection_color: u32,
-    overlay_x: i32,
-    overlay_y: i32,
-    overlay_w: i32,
-    overlay_h: i32,
     current_scale: f64,
     current_center_screen: POINT,
     overlay_shown: bool,
@@ -255,10 +251,6 @@ impl Default for CommitAnimation {
             column_color: config::DEFAULT_COLUMN_FILL_COLOR,
             row_color: config::DEFAULT_ROW_FILL_COLOR,
             selection_color: config::DEFAULT_SELECTION_COLOR,
-            overlay_x: 0,
-            overlay_y: 0,
-            overlay_w: 1,
-            overlay_h: 1,
             current_scale: 1.0,
             current_center_screen: point(0, 0),
             overlay_shown: false,
@@ -324,11 +316,13 @@ pub struct CandidateWindow {
     item_clicked_callback: Option<Box<dyn FnMut(i32)>>,
     timer_callback: Option<Box<dyn FnMut(i32)>>,
     commit_delay_callback: Option<Box<dyn FnMut()>>,
+    commit_grid_hidden_callback: Option<Box<dyn FnMut()>>,
 
     pending_column: i32,
     column_start_ms: f64,
     column_fill_duration_ms: i32,
     commit: CommitAnimation,
+    commit_static_painted: bool,
     timer_running: bool,
 }
 
@@ -390,10 +384,12 @@ impl CandidateWindow {
             item_clicked_callback: None,
             timer_callback: None,
             commit_delay_callback: None,
+            commit_grid_hidden_callback: None,
             pending_column: 0,
             column_start_ms: 0.0,
             column_fill_duration_ms: 0,
             commit: CommitAnimation::default(),
+            commit_static_painted: false,
             timer_running: false,
         }
     }
@@ -471,7 +467,9 @@ impl CandidateWindow {
                     self as *mut Self as *mut c_void,
                 );
                 if !self.overlay_hwnd.is_null() {
-                    SetLayeredWindowAttributes(self.overlay_hwnd, OVERLAY_KEY_COLOR, 0, LWA_COLORKEY);
+                    // The overlay is driven exclusively by UpdateLayeredWindow; keep it
+                    // hidden until the first fully rendered frame is ready.
+                    ShowWindow(self.overlay_hwnd, SW_HIDE);
                 }
             }
 
@@ -496,7 +494,9 @@ impl CandidateWindow {
             }
             self.commit = CommitAnimation::default();
             self.commit_delay_callback = None;
+            self.commit_grid_hidden_callback = None;
             self.timer_callback = None;
+            self.commit_static_painted = false;
             self.pending_column = 0;
             if !self.overlay_hwnd.is_null() {
                 DestroyWindow(self.overlay_hwnd);
@@ -970,7 +970,8 @@ impl CandidateWindow {
         );
         commit.overlay_shown = false;
         self.commit = commit;
-        self.position_overlay_window(false);
+        self.commit_static_painted = false;
+        self.hide_overlay_window();
         self.ensure_timer();
         if unsafe { IsWindowVisible(self.hwnd) } != 0 {
             unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
@@ -1002,12 +1003,14 @@ impl CandidateWindow {
             scale(self.commit.parabola_min_height, self.dpi),
             scale(self.commit.parabola_max_height, self.dpi),
         );
-        let shown = self.commit.overlay_shown;
-        self.position_overlay_window(shown);
     }
 
     pub fn set_commit_delay_callback(&mut self, callback: Box<dyn FnMut()>) {
         self.commit_delay_callback = Some(callback);
+    }
+
+    pub fn set_commit_grid_hidden_callback(&mut self, callback: Box<dyn FnMut()>) {
+        self.commit_grid_hidden_callback = Some(callback);
     }
 
     pub fn is_commit_animating(&self) -> bool {
@@ -1019,44 +1022,141 @@ impl CandidateWindow {
         self.item_clicked_callback = None;
         self.timer_callback = None;
         self.commit_delay_callback = None;
+        self.commit_grid_hidden_callback = None;
     }
 
-    fn position_overlay_window(&mut self, show: bool) {
+    fn hide_overlay_window(&mut self) {
+        if !self.overlay_hwnd.is_null() && unsafe { IsWindowVisible(self.overlay_hwnd) } != 0 {
+            unsafe { ShowWindow(self.overlay_hwnd, SW_HIDE); }
+        }
+    }
+
+    fn overlay_buffer_size(&self) -> (i32, i32) {
+        let max_scale = 1.0f64.max(self.commit.scale_percent as f64 / 100.0);
+        let margin = scale(4, self.dpi) + 2;
+        let width = (self.cell_width as f64 * max_scale).ceil() as i32 + margin * 2;
+        let height = (self.cell_height as f64 * max_scale).ceil() as i32 + margin * 2;
+        (width.max(1), height.max(1))
+    }
+
+    // Renders the flying sprite into a small offscreen buffer and presents it with a
+    // single UpdateLayeredWindow call. Position, size and pixels are committed
+    // atomically, so the sprite never flashes a stale frame or an unpainted surface.
+    fn render_overlay_frame(&mut self) {
         if self.overlay_hwnd.is_null() || !self.commit.active {
             return;
         }
-        let max_scale = 1.0f64.max(self.commit.scale_percent as f64 / 100.0);
-        let margin = scale(10, self.dpi);
-        let half_w = (self.cell_width as f64 * max_scale / 2.0).round() as i32 + margin;
-        let half_h = (self.cell_height as f64 * max_scale / 2.0).round() as i32 + margin;
-        let start = self.commit.start_center_screen;
-        let target = self.commit.target_screen;
-        let apex = POINT {
-            x: (start.x + target.x) / 2,
-            y: (start.y + target.y) / 2 - self.commit.flight_height,
-        };
-        let left = start.x.min(target.x).min(apex.x) - half_w;
-        let right = start.x.max(target.x).max(apex.x) + half_w;
-        let top = start.y.min(target.y).min(apex.y) - half_h;
-        let bottom = start.y.max(target.y).max(apex.y) + half_h;
-        self.commit.overlay_x = left;
-        self.commit.overlay_y = top;
-        self.commit.overlay_w = (right - left).max(1);
-        self.commit.overlay_h = (bottom - top).max(1);
-        self.commit.overlay_shown = show;
-        let flags = SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+        let (buffer_w, buffer_h) = self.overlay_buffer_size();
+        let center = self.commit.current_center_screen;
+        let scale_factor = self.commit.current_scale;
+        let selection_color = self.commit.selection_color;
+        let text = self.commit.text.clone();
+        let was_shown = self.commit.overlay_shown;
         unsafe {
-            SetWindowPos(
+            let screen_dc = GetDC(ptr::null_mut());
+            if screen_dc.is_null() {
+                return;
+            }
+            self.recreate_overlay_back_buffer(screen_dc, buffer_w, buffer_h);
+            if self.overlay_mem_dc.is_null() || self.overlay_bitmap.is_null() {
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return;
+            }
+            let full = RECT { left: 0, top: 0, right: buffer_w, bottom: buffer_h };
+            FillRect(self.overlay_mem_dc, &full, self.overlay_key_brush);
+            if !text.is_empty() && scale_factor > 0.001 {
+                let sprite_w = ((self.cell_width as f64 * scale_factor).round() as i32).max(1);
+                let sprite_h = ((self.cell_height as f64 * scale_factor).round() as i32).max(1);
+                let left = (buffer_w - sprite_w) / 2;
+                let top = (buffer_h - sprite_h) / 2;
+                let mut box_rect = RECT {
+                    left,
+                    top,
+                    right: left + sprite_w,
+                    bottom: top + sprite_h,
+                };
+                let fill_brush = CreateSolidBrush(selection_color);
+                let fill_pen = CreatePen(PS_SOLID as i32, 1, selection_color);
+                let old_brush = SelectObject(self.overlay_mem_dc, fill_brush);
+                let old_pen = SelectObject(self.overlay_mem_dc, fill_pen);
+                let corner = 2.max(sprite_w.min(sprite_h) / 6);
+                RoundRect(
+                    self.overlay_mem_dc,
+                    box_rect.left,
+                    box_rect.top,
+                    box_rect.right,
+                    box_rect.bottom,
+                    corner * 2,
+                    corner * 2,
+                );
+                let base_font_px = scale(self.candidate_font_size, self.dpi);
+                let scaled_font_px =
+                    ((base_font_px as f64 * scale_factor).round() as i32).max(1);
+                let family = if self.candidate_font_family.is_empty() {
+                    config::DEFAULT_CANDIDATE_FONT_FAMILY
+                } else {
+                    &self.candidate_font_family
+                };
+                let family_w = wide_nul(family);
+                let font = CreateFontW(
+                    -scaled_font_px, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
+                    DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+                    ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, family_w.as_ptr(),
+                );
+                let old_font = if !font.is_null() {
+                    SelectObject(self.overlay_mem_dc, font)
+                } else {
+                    ptr::null_mut()
+                };
+                SetBkMode(self.overlay_mem_dc, TRANSPARENT as i32);
+                SetTextColor(self.overlay_mem_dc, SELECTED_TEXT_COLOR);
+                DrawTextW(
+                    self.overlay_mem_dc,
+                    text.as_ptr(),
+                    text.len() as i32,
+                    &mut box_rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                if !font.is_null() {
+                    SelectObject(self.overlay_mem_dc, old_font);
+                    DeleteObject(font);
+                }
+                SelectObject(self.overlay_mem_dc, old_pen);
+                SelectObject(self.overlay_mem_dc, old_brush);
+                DeleteObject(fill_pen);
+                DeleteObject(fill_brush);
+            }
+            let destination = POINT {
+                x: center.x - buffer_w / 2,
+                y: center.y - buffer_h / 2,
+            };
+            let size = SIZE { cx: buffer_w, cy: buffer_h };
+            let source = POINT { x: 0, y: 0 };
+            let updated = UpdateLayeredWindow(
                 self.overlay_hwnd,
-                HWND_TOPMOST,
-                self.commit.overlay_x,
-                self.commit.overlay_y,
-                self.commit.overlay_w,
-                self.commit.overlay_h,
-                flags,
+                screen_dc,
+                &destination,
+                &size,
+                self.overlay_mem_dc,
+                &source,
+                OVERLAY_KEY_COLOR,
+                ptr::null(),
+                ULW_COLORKEY,
             );
-            if show {
-                UpdateWindow(self.overlay_hwnd);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            if updated != 0 {
+                self.commit.overlay_shown = true;
+                if !was_shown {
+                    SetWindowPos(
+                        self.overlay_hwnd,
+                        HWND_TOPMOST,
+                        destination.x,
+                        destination.y,
+                        buffer_w,
+                        buffer_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
             }
         }
     }
@@ -1099,14 +1199,9 @@ impl CandidateWindow {
     }
 
     fn finish_commit_animation(&mut self) {
-        if !self.overlay_hwnd.is_null() {
-            unsafe {
-                if IsWindowVisible(self.overlay_hwnd) != 0 {
-                    ShowWindow(self.overlay_hwnd, SW_HIDE);
-                }
-            }
-        }
+        self.hide_overlay_window();
         self.commit = CommitAnimation::default();
+        self.commit_static_painted = false;
         self.stop_timer_if_idle();
     }
 
@@ -1125,6 +1220,7 @@ impl CandidateWindow {
             }
             if now >= flight_end {
                 self.finish_commit_animation();
+                self.hide_overlay_window();
                 unsafe {
                     if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
                         ShowWindow(self.hwnd, SW_HIDE);
@@ -1135,36 +1231,31 @@ impl CandidateWindow {
                 return;
             }
             if now < row_end {
-                if self.commit.overlay_shown {
-                    self.position_overlay_window(false);
-                }
                 unsafe {
                     if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
                         InvalidateRect(self.hwnd, ptr::null(), 0);
                     }
                 }
             } else if now < launch_start {
-                if self.commit.overlay_shown {
-                    self.position_overlay_window(false);
-                }
-                unsafe {
-                    if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
-                        InvalidateRect(self.hwnd, ptr::null(), 0);
+                if !self.commit_static_painted {
+                    self.commit_static_painted = true;
+                    unsafe {
+                        if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
+                            InvalidateRect(self.hwnd, ptr::null(), 0);
+                        }
                     }
                 }
             } else if now < scale_end {
                 self.update_commit_visual(now);
-                if !self.commit.overlay_shown {
-                    self.position_overlay_window(true);
-                }
-                unsafe {
-                    if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
-                        InvalidateRect(self.hwnd, ptr::null(), 0);
-                    }
-                    if !self.overlay_hwnd.is_null() {
-                        InvalidateRect(self.overlay_hwnd, ptr::null(), 0);
+                if !self.commit_static_painted {
+                    self.commit_static_painted = true;
+                    unsafe {
+                        if !self.hwnd.is_null() && IsWindowVisible(self.hwnd) != 0 {
+                            InvalidateRect(self.hwnd, ptr::null(), 0);
+                        }
                     }
                 }
+                self.render_overlay_frame();
             } else {
                 self.update_commit_visual(now);
                 if !self.commit.grid_hidden {
@@ -1175,15 +1266,12 @@ impl CandidateWindow {
                             ShowWindow(self.hwnd, SW_HIDE);
                         }
                     }
-                }
-                if !self.commit.overlay_shown {
-                    self.position_overlay_window(true);
-                }
-                unsafe {
-                    if !self.overlay_hwnd.is_null() {
-                        InvalidateRect(self.overlay_hwnd, ptr::null(), 0);
+                    self.set_join_edge(WindowJoinEdge::None);
+                    if let Some(callback) = self.commit_grid_hidden_callback.as_mut() {
+                        callback();
                     }
                 }
+                self.render_overlay_frame();
             }
         } else if self.pending_column > 0 {
             unsafe {
@@ -1279,7 +1367,7 @@ impl CandidateWindow {
         }
     }
 
-    unsafe fn recreate_overlay_back_buffer(&mut self, reference: HDC) {
+    unsafe fn recreate_overlay_back_buffer(&mut self, reference: HDC, width: i32, height: i32) {
         if self.overlay_mem_dc.is_null() {
             self.overlay_mem_dc = CreateCompatibleDC(reference);
             if self.overlay_mem_dc.is_null() {
@@ -1287,8 +1375,8 @@ impl CandidateWindow {
             }
         }
         if self.overlay_bitmap.is_null()
-            || self.overlay_mem_width != self.commit.overlay_w
-            || self.overlay_mem_height != self.commit.overlay_h
+            || self.overlay_mem_width != width
+            || self.overlay_mem_height != height
         {
             if !self.overlay_old_bitmap.is_null() {
                 SelectObject(self.overlay_mem_dc, self.overlay_old_bitmap);
@@ -1298,17 +1386,13 @@ impl CandidateWindow {
                 DeleteObject(self.overlay_bitmap);
                 self.overlay_bitmap = ptr::null_mut();
             }
-            self.overlay_bitmap = CreateCompatibleBitmap(
-                reference,
-                self.commit.overlay_w,
-                self.commit.overlay_h,
-            );
+            self.overlay_bitmap = CreateCompatibleBitmap(reference, width, height);
             if self.overlay_bitmap.is_null() {
                 return;
             }
             self.overlay_old_bitmap = SelectObject(self.overlay_mem_dc, self.overlay_bitmap);
-            self.overlay_mem_width = self.commit.overlay_w;
-            self.overlay_mem_height = self.commit.overlay_h;
+            self.overlay_mem_width = width;
+            self.overlay_mem_height = height;
         }
     }
 
@@ -1589,94 +1673,6 @@ impl CandidateWindow {
         SelectObject(dc, old_pen);
     }
 
-    unsafe fn paint_overlay(&mut self, target: HDC) {
-        if target.is_null() || self.overlay_hwnd.is_null() || !self.commit.active {
-            return;
-        }
-        if self.commit.overlay_w <= 0 || self.commit.overlay_h <= 0 {
-            return;
-        }
-        self.recreate_overlay_back_buffer(target);
-        if self.overlay_mem_dc.is_null() || self.overlay_bitmap.is_null() {
-            return;
-        }
-        let full = RECT { left: 0, top: 0, right: self.commit.overlay_w, bottom: self.commit.overlay_h };
-        FillRect(self.overlay_mem_dc, &full, self.overlay_key_brush);
-        if !self.commit.text.is_empty() && self.commit.current_scale > 0.001 {
-            let sprite_w = ((self.cell_width as f64 * self.commit.current_scale).round() as i32).max(1);
-            let sprite_h = ((self.cell_height as f64 * self.commit.current_scale).round() as i32).max(1);
-            let cx = self.commit.current_center_screen.x - self.commit.overlay_x;
-            let cy = self.commit.current_center_screen.y - self.commit.overlay_y;
-            let mut box_rect = RECT {
-                left: cx - sprite_w / 2,
-                top: cy - sprite_h / 2,
-                right: cx - sprite_w / 2 + sprite_w,
-                bottom: cy - sprite_h / 2 + sprite_h,
-            };
-            let fill_brush = CreateSolidBrush(self.commit.selection_color);
-            let fill_pen = CreatePen(PS_SOLID as i32, 1, self.commit.selection_color);
-            let old_brush = SelectObject(self.overlay_mem_dc, fill_brush);
-            let old_pen = SelectObject(self.overlay_mem_dc, fill_pen);
-            let corner = 2.max(sprite_w.min(sprite_h) / 6);
-            RoundRect(
-                self.overlay_mem_dc,
-                box_rect.left,
-                box_rect.top,
-                box_rect.right,
-                box_rect.bottom,
-                corner * 2,
-                corner * 2,
-            );
-            let base_font_px = scale(self.candidate_font_size, self.dpi);
-            let scaled_font_px =
-                ((base_font_px as f64 * self.commit.current_scale).round() as i32).max(1);
-            let family = if self.candidate_font_family.is_empty() {
-                config::DEFAULT_CANDIDATE_FONT_FAMILY
-            } else {
-                &self.candidate_font_family
-            };
-            let family_w = wide_nul(family);
-            let font = CreateFontW(
-                -scaled_font_px, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
-                DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, family_w.as_ptr(),
-            );
-            let old_font = if !font.is_null() {
-                SelectObject(self.overlay_mem_dc, font)
-            } else {
-                ptr::null_mut()
-            };
-            SetBkMode(self.overlay_mem_dc, TRANSPARENT as i32);
-            SetTextColor(self.overlay_mem_dc, SELECTED_TEXT_COLOR);
-            DrawTextW(
-                self.overlay_mem_dc,
-                self.commit.text.as_ptr(),
-                self.commit.text.len() as i32,
-                &mut box_rect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            if !font.is_null() {
-                SelectObject(self.overlay_mem_dc, old_font);
-                DeleteObject(font);
-            }
-            SelectObject(self.overlay_mem_dc, old_pen);
-            SelectObject(self.overlay_mem_dc, old_brush);
-            DeleteObject(fill_pen);
-            DeleteObject(fill_brush);
-        }
-        BitBlt(
-            target,
-            0,
-            0,
-            self.commit.overlay_w,
-            self.commit.overlay_h,
-            self.overlay_mem_dc,
-            0,
-            0,
-            SRCCOPY,
-        );
-    }
-
     unsafe extern "system" fn static_wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if message == WM_NCCREATE {
             let create = &*(lparam as *const CREATESTRUCTW);
@@ -1719,8 +1715,7 @@ impl CandidateWindow {
             WM_ERASEBKGND => 1,
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                let dc = BeginPaint(self.overlay_hwnd, &mut ps);
-                self.paint_overlay(dc);
+                let _dc = BeginPaint(self.overlay_hwnd, &mut ps);
                 EndPaint(self.overlay_hwnd, &mut ps);
                 0
             }
