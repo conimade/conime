@@ -43,6 +43,10 @@ constexpr int kLongPressCycleTimerId = 3;
 constexpr UINT kLongPressDelayMs = 450;
 constexpr UINT kLongPressCycleMs = 500;
 
+bool IsShiftKey(uint32_t vk) {
+    return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------ EditSession
@@ -293,6 +297,16 @@ STDMETHODIMP TextService::OnTestKeyUp(ITfContext* /*context*/, WPARAM wParam,
                                       LPARAM /*lParam*/, BOOL* eaten) {
     if (eaten == nullptr) return E_POINTER;
     *eaten = (wParam < 256 && eatenKeys_[wParam]) ? TRUE : FALSE;
+    // Some hosts (Chromium/Electron/WebView2) only call OnKeyUp when
+    // OnTestKeyUp reports the key as eaten, so a bare Shift release never
+    // reaches OnKeyUp there. Handle the pending one-digit badge directly
+    // during the test callback while still returning FALSE so the host keeps
+    // its Shift key-up. Hosts like Notepad that call OnKeyUp without
+    // OnTestKeyUp are covered by the same helper in OnKeyUp.
+    if (active_ && engine_.IsInitialized() && engine_.HasPendingBadge() &&
+        IsShiftKey(static_cast<uint32_t>(wParam))) {
+        CommitPendingBadgeOnShiftRelease(static_cast<uint32_t>(wParam));
+    }
     return S_OK;
 }
 
@@ -558,24 +572,32 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext* /*context*/, WPARAM wParam, LPARAM
     }
     // Releasing Shift with only the longitude digit entered selects row 1 of
     // that column (for example Shift+7 release commits column 7, row 1).
-    if (engine_.HasPendingBadge() &&
-        (wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT)) {
-        CommitPendingEdit();
-        engine_.ReloadScriptMode();
-        engine_.ReloadSymbolWidth();
-        const uint32_t pendingVk = engine_.PendingBadgeVk();
-        const WindowState beforeState = engine_.GetWindowState();
-        const std::wstring previousBuffer = engine_.Buffer();
-        const EngineOutcome outcome = engine_.CommitPendingBadge();
-        if (outcome.eaten) {
-            KeyInput input;
-            input.vk = static_cast<uint32_t>(wParam);
-            ApplyEngineOutcome(input, outcome, beforeState, previousBuffer, false, false);
-            badgeHeldVk_ = pendingVk;
-        }
+    if (engine_.HasPendingBadge() && IsShiftKey(static_cast<uint32_t>(wParam))) {
+        CommitPendingBadgeOnShiftRelease(static_cast<uint32_t>(wParam));
     }
     if (wParam < 256 && badgeHeldVk_ == wParam) badgeHeldVk_ = 0;
     return S_OK;
+}
+
+void TextService::CommitPendingBadgeOnShiftRelease(uint32_t shiftVk) {
+    if (!engine_.HasPendingBadge()) return;
+    CommitPendingEdit();
+    engine_.ReloadScriptMode();
+    engine_.ReloadSymbolWidth();
+    const uint32_t pendingVk = engine_.PendingBadgeVk();
+    // Only swallow auto-repeat of the coordinate digit if it is still held;
+    // if the digit was released first, its key-up already cleared the guard.
+    const bool digitStillHeld =
+        pendingVk < 256 &&
+        (GetAsyncKeyState(static_cast<int>(pendingVk)) & 0x8000) != 0;
+    const WindowState beforeState = engine_.GetWindowState();
+    const std::wstring previousBuffer = engine_.Buffer();
+    const EngineOutcome outcome = engine_.CommitPendingBadge();
+    if (!outcome.eaten) return;
+    KeyInput input;
+    input.vk = shiftVk;
+    ApplyEngineOutcome(input, outcome, beforeState, previousBuffer, false, false);
+    if (digitStillHeld) badgeHeldVk_ = pendingVk;
 }
 
 STDMETHODIMP TextService::OnPreservedKey(ITfContext* /*context*/, REFGUID /*guid*/,

@@ -104,6 +104,7 @@ private:
     void FlushPendingLongPress();
     void CancelPendingLongPress();
     void FinishLongPressAndCommit();
+    void CommitPendingBadgeOnShiftRelease(uint32_t shiftVk);
     void ApplyEditSession(TfEditCookie ec, ITfContext* context,
                           const std::wstring& commitText, const std::wstring& buffer,
                           bool hasBuffer);
