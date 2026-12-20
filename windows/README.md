@@ -71,7 +71,7 @@
 - 所有窗口动画共用 `rust/conime-ui/src/animation.rs` 中的归一化关键帧轨道（`Keyframe { time, value, easing }`）与缓动曲线：淡入/淡出、列/行扫过、选中揭示与旧填充淡出、选中项移动、放大、抛射路径与抛射缩放、虚拟键高亮弹跳与箭头绘制均由多段关键帧插值驱动；相邻阶段（例如放大结束到抛射开始、行扫过结束到选中揭示）使用端点速度为 0 的缓动衔接，避免生硬突变。
 - 动效由原生 Win32/GDI 实现，不引入额外运行时：列/行填充和放大阶段绘制在候选窗网格上并复用双缓冲；抛射阶段由小型透明鼠标穿透置顶分层窗口承载蓝底白字精灵，每帧用 `UpdateLayeredWindow` 原子提交位置与像素（避免整屏透明窗或逐帧失效重绘造成的闪烁），因此可以飞出候选窗范围并到达应用中的输入光标位置，最终缩小消失。新的组合、取消、失焦或窗口隐藏会立即结束并清理未完成的动效。
 - 动效期间候选窗与虚拟键盘保持显示，直到精灵开始抛射才淡出隐藏；选字后停留延迟阶段不再重复失效重绘静态网格。动效计时器仅在高精度 1 ms 计时分辨率下以约 8 ms 间隔推进（动画结束后恢复系统计时精度），可充分利用 DWM 的 GPU 合成与高刷新率显示器。
-- 候选窗与虚拟键盘均使用 `WS_EX_LAYERED` 分层窗口，通过 DWM 合成的窗口透明度实现平滑显示/消失：显示时约 140 ms 关键帧淡入（快速揭示后缓出落定）、隐藏时约 100 ms 关键帧淡出（柔和起步后干脆收尾，抛射开始时候选网格与键盘约 110 ms 淡出），快速重新输入会从当前透明度平滑反向过渡到目标透明度；位置与尺寸未变化时跳过重复 `SetWindowPos` / `SetWindowRgn`，减少连续按键时的窗口抖动。关闭动效开关时窗口直接显示/隐藏。
+- 候选窗与虚拟键盘均使用 `WS_EX_LAYERED` 分层窗口，每帧先绘制到 32 位 DIB 双缓冲，再通过 `UpdateLayeredWindow(ULW_ALPHA)` 原子提交像素、位置、尺寸与整窗透明度（圆角由像素 Alpha 通道定义，不再使用 `SetWindowRgn` 或逐帧失效重绘），首次显示与移动前先同步合成首帧，避免空白、旧帧或半绘制表面被 DWM 合成造成闪烁：显示时约 140 ms 关键帧淡入（快速揭示后缓出落定）、隐藏时约 100 ms 关键帧淡出（柔和起步后干脆收尾，抛射开始时候选网格与键盘约 110 ms 淡出），快速重新输入会从当前透明度平滑反向过渡到目标透明度；位置与尺寸未变化时跳过重复 `SetWindowPos` 与冗余重绘，减少连续按键时的窗口抖动。关闭动效开关时窗口直接显示/隐藏。
 
 ### 符号面板与标点
 
@@ -287,7 +287,7 @@ windows/
 - 壳与实现 DLL 之间的私有版本化 ABI（`IConimeImpl`、`ConimeImplAbiVersion`/`ConimeImplCreate`/`ConimeImplCanUnloadNow`，ABI 版本 1）与 C++ 版本保持兼容；COM/TSF 接口通过 `windows-sys` + 手写原始 vtable 实现。
 - `conime_tsf.dll` 壳保持 TSF 注册与 COM 身份不变；实现 DLL 以版本化文件名加载，因此升级时不会覆盖已加载文件。壳通过隐藏顶层窗口接收设置广播并检查 `HKLM\Software\Conime\IME\ImplementationDll`；切换前先创建并激活新实现，失败则保留旧实现并在 5 秒内不重复尝试同一失败文件。候选窗/虚拟键盘窗口类名带模块路径哈希后缀，避免新旧实现 DLL 在同一进程内同时注册同名窗口类冲突。
 - 组合文本使用原生 TSF composition（`ITfContextComposition::StartComposition` + `ITfInsertAtSelection` 的 `TF_IAS_QUERYONLY` 定位），按键后通过同步 `ITfEditSession` 替换组合文本或结束组合并上屏；宿主拒绝同步会话时退回异步会话。
-- 候选窗为 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED` 弹出窗口，不抢焦点；使用缓存的内存 DC/位图、字体、画刷与画笔，仅在状态变化时重绘并定位到组合文本/光标矩形附近；显示与隐藏通过分层窗口透明度缓动，淡出期间忽略鼠标操作。
+- 候选窗为 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED` 弹出窗口，不抢焦点；使用缓存的 32 位 DIB 内存 DC 双缓冲、字体、画刷与画笔，仅在状态变化或动画帧时重绘，并通过 `UpdateLayeredWindow(ULW_ALPHA)` 原子提交位置、尺寸、像素与透明度，定位到组合文本/光标矩形附近；显示与隐藏通过整窗透明度关键帧缓动，淡出期间忽略鼠标操作。
 - 通过 `GetDpiForWindow` 与 `WM_DPICHANGED` 适配高 DPI，窗口尺寸和字体随 DPI 缩放。
 - 候选窗不抢占宿主焦点；鼠标右键可打开设置（`WM_NCHITTEST` 返回 `HTCLIENT`，左键不会穿透到下方窗口）。
 - 学习记录按读音统计候选使用次数，写入 `zhuyin_learned.txt`（`key<TAB>chars<TAB>counts`），加载时按原有计数/顺序调用 `conime-core` 的 `set_learned` 将常用字排到候选前面。

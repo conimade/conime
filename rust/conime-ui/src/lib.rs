@@ -2,6 +2,7 @@
 
 pub mod animation;
 mod candidate_window;
+mod layered;
 mod virtual_keyboard;
 
 pub use candidate_window::{CandidateWindow, WindowJoinEdge};

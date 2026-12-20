@@ -8,26 +8,26 @@ use conime_config as config;
 use crate::animation::{
     arrow_draw_progress, blend_color, key_color_mix, key_pop_scale, popup_fade_factor,
 };
+use crate::layered::{apply_rounded_alpha, create_dib, present_layered};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, InvalidateRect, LineTo,
-    MonitorFromRect, MoveToEx, Polygon, Rectangle, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, MONITORINFO,
-    PAINTSTRUCT, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_BOTTOM, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_NORMAL, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, OUT_DEFAULT_PRECIS,
-    PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
+    BeginPaint, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetStockObject,
+    InvalidateRect, LineTo, MonitorFromRect, MoveToEx, Polygon, Rectangle, ReleaseDC, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
+    MONITORINFO, PAINTSTRUCT, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_BOTTOM, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, MONITOR_DEFAULTTONEAREST, NULL_BRUSH,
+    OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW,
-    IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA,
+    IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
     MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
     WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
     WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -401,6 +401,7 @@ pub struct VirtualKeyboard {
     instance: *mut c_void,
     mem_dc: HDC,
     mem_bitmap: HBITMAP,
+    mem_bits: *mut c_void,
     old_bitmap: HGDIOBJ,
     mem_width: i32,
     mem_height: i32,
@@ -451,10 +452,6 @@ pub struct VirtualKeyboard {
     window_y: i32,
     window_width: i32,
     window_height: i32,
-    region_width: i32,
-    region_height: i32,
-    region_radius: i32,
-    region_attachment: Attachment,
 }
 
 impl VirtualKeyboard {
@@ -465,6 +462,7 @@ impl VirtualKeyboard {
             instance: ptr::null_mut(),
             mem_dc: ptr::null_mut(),
             mem_bitmap: ptr::null_mut(),
+            mem_bits: ptr::null_mut(),
             old_bitmap: ptr::null_mut(),
             mem_width: 0,
             mem_height: 0,
@@ -515,10 +513,6 @@ impl VirtualKeyboard {
             window_y: 0,
             window_width: 0,
             window_height: 0,
-            region_width: 0,
-            region_height: 0,
-            region_radius: 0,
-            region_attachment: Attachment::None,
         }
     }
 
@@ -568,7 +562,6 @@ impl VirtualKeyboard {
                 return false;
             }
             self.hwnd = hwnd;
-            SetLayeredWindowAttributes(self.hwnd, 0, 0, LWA_ALPHA);
             self.update_metrics(96, scale(412, 96));
             true
         }
@@ -644,7 +637,7 @@ impl VirtualKeyboard {
         self.key_colors = [-1; 256];
         self.highlight_steps.clear();
         if !self.hwnd.is_null() && self.visible {
-            unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
+            unsafe { self.render_surface_now(); }
         }
         self.stop_timer_if_idle();
     }
@@ -668,7 +661,7 @@ impl VirtualKeyboard {
             self.start_key_anim(vk, old_index, -1, now);
         }
         if !self.hwnd.is_null() && self.visible {
-            unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
+            unsafe { self.render_surface_now(); }
         }
         true
     }
@@ -691,6 +684,7 @@ impl VirtualKeyboard {
             if !self.mem_bitmap.is_null() {
                 DeleteObject(self.mem_bitmap);
                 self.mem_bitmap = ptr::null_mut();
+                self.mem_bits = ptr::null_mut();
                 self.old_bitmap = ptr::null_mut();
             }
             if !self.key_font.is_null() { DeleteObject(self.key_font); self.key_font = ptr::null_mut(); }
@@ -712,7 +706,6 @@ impl VirtualKeyboard {
             }
         }
         self.attachment = Attachment::None;
-        self.region_attachment = Attachment::None;
         self.window_width = 0;
         self.window_height = 0;
         self.shown = false;
@@ -761,7 +754,6 @@ impl VirtualKeyboard {
                 CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, face.as_ptr(),
             );
         }
-        self.update_region();
         unsafe {
             if !self.mem_bitmap.is_null() {
                 if !self.mem_dc.is_null() && !self.old_bitmap.is_null() {
@@ -770,48 +762,10 @@ impl VirtualKeyboard {
                 }
                 DeleteObject(self.mem_bitmap);
                 self.mem_bitmap = ptr::null_mut();
+                self.mem_bits = ptr::null_mut();
                 self.mem_width = 0;
                 self.mem_height = 0;
             }
-        }
-    }
-
-    fn update_region(&mut self) {
-        if self.hwnd.is_null() || self.width <= 0 || self.height <= 0 {
-            return;
-        }
-        if self.region_width == self.width
-            && self.region_height == self.height
-            && self.region_radius == self.radius
-            && self.region_attachment == self.attachment
-        {
-            return;
-        }
-        unsafe {
-            let region = CreateRoundRectRgn(0, 0, self.width + 1, self.height + 1,
-                                            self.radius * 2, self.radius * 2);
-            if region.is_null() {
-                return;
-            }
-            if self.attachment != Attachment::None && self.radius > 0 {
-                let radius = self.radius.min(self.width).min(self.height);
-                let strip = CreateRectRgn(0, self.height - radius, self.width + 1, self.height + 1);
-                if !strip.is_null() {
-                    CombineRgn(region, region, strip, RGN_OR);
-                    DeleteObject(strip);
-                }
-            }
-            if SetWindowRgn(self.hwnd, region, 1) == 0 {
-                DeleteObject(region);
-                self.region_width = 0;
-                self.region_height = 0;
-                self.region_attachment = Attachment::None;
-                return;
-            }
-            self.region_width = self.width;
-            self.region_height = self.height;
-            self.region_radius = self.radius;
-            self.region_attachment = self.attachment;
         }
     }
 
@@ -852,11 +806,29 @@ impl VirtualKeyboard {
     }
 
     fn apply_alpha(&mut self) {
-        if self.hwnd.is_null() {
+        if self.hwnd.is_null() || self.mem_dc.is_null() || self.mem_bitmap.is_null() {
             return;
         }
-        let alpha = self.alpha.round().clamp(0.0, 255.0) as u8;
-        unsafe { SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA); }
+        unsafe {
+            present_layered(
+                self.hwnd,
+                self.mem_dc,
+                self.width,
+                self.height,
+                self.window_x,
+                self.window_y,
+                self.alpha,
+            );
+        }
+    }
+
+    unsafe fn render_surface_now(&mut self) {
+        let dc = GetDC(ptr::null_mut());
+        if dc.is_null() {
+            return;
+        }
+        self.paint(dc);
+        ReleaseDC(ptr::null_mut(), dc);
     }
 
     fn begin_fade_timer_resolution(&mut self) {
@@ -1038,51 +1010,62 @@ impl VirtualKeyboard {
             if y < work.top {
                 y = work.top;
             }
-            self.update_region();
-            let was_shown = self.shown;
-            if !self.shown {
+            let starting_show = !self.shown;
+            let placement_changed = starting_show
+                || self.window_x != x
+                || self.window_y != y
+                || self.window_width != self.width
+                || self.window_height != self.height;
+            let reversing_fade =
+                !starting_show && self.fade_active && !self.fade_target_visible;
+            if starting_show {
+                self.alpha = if self.animation_enabled { 0.0 } else { 255.0 };
+                self.fade_active = false;
+                self.shown = true;
+            } else if reversing_fade && !self.animation_enabled {
+                self.fade_active = false;
+                self.alpha = 255.0;
+            } else if !reversing_fade && !self.animation_enabled && self.alpha < 255.0 {
+                self.fade_active = false;
+                self.alpha = 255.0;
+            }
+            self.window_x = x;
+            self.window_y = y;
+            self.window_width = self.width;
+            self.window_height = self.height;
+            let mut painted = false;
+            if placement_changed {
+                // Compose and commit the frame into the layered surface before
+                // moving or showing the window, so no blank/resized surface is
+                // presented.
+                self.render_surface_now();
+                painted = true;
+                SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, self.width, self.height,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            if starting_show {
                 if self.animation_enabled {
-                    self.alpha = 0.0;
-                    self.apply_alpha();
-                    self.fade_active = false;
                     self.start_fade(true, WINDOW_SHOW_DURATION_MS);
                 } else {
-                    self.fade_active = false;
                     self.alpha = 255.0;
                     self.apply_alpha();
                     self.stop_timer_if_idle();
                 }
-                self.shown = true;
-            } else if self.fade_active && !self.fade_target_visible {
+            } else if reversing_fade {
                 if self.animation_enabled {
                     self.start_fade(true, WINDOW_SHOW_DURATION_MS);
                 } else {
-                    self.fade_active = false;
-                    self.alpha = 255.0;
                     self.apply_alpha();
                     self.stop_timer_if_idle();
                 }
             } else if !self.animation_enabled && self.alpha < 255.0 {
-                self.fade_active = false;
-                self.alpha = 255.0;
                 self.apply_alpha();
                 self.stop_timer_if_idle();
             }
-            if !was_shown
-                || self.window_x != x
-                || self.window_y != y
-                || self.window_width != self.width
-                || self.window_height != self.height
-            {
-                SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, self.width, self.height,
-                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                self.window_x = x;
-                self.window_y = y;
-                self.window_width = self.width;
-                self.window_height = self.height;
-            }
             self.visible = true;
-            InvalidateRect(self.hwnd, ptr::null(), 0);
+            if !painted {
+                self.render_surface_now();
+            }
         }
     }
 
@@ -1124,7 +1107,7 @@ impl VirtualKeyboard {
             self.ensure_fade_timer();
         }
         if !self.hwnd.is_null() && self.visible {
-            unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
+            unsafe { self.render_surface_now(); }
         }
         true
     }
@@ -1148,9 +1131,12 @@ impl VirtualKeyboard {
             if !self.mem_bitmap.is_null() {
                 DeleteObject(self.mem_bitmap);
                 self.mem_bitmap = ptr::null_mut();
+                self.mem_bits = ptr::null_mut();
             }
-            self.mem_bitmap = CreateCompatibleBitmap(reference, self.width, self.height);
-            if self.mem_bitmap.is_null() {
+            let (bitmap, bits) = create_dib(reference, self.width, self.height);
+            self.mem_bitmap = bitmap;
+            self.mem_bits = bits;
+            if self.mem_bitmap.is_null() || self.mem_bits.is_null() {
                 return;
             }
             self.old_bitmap = SelectObject(self.mem_dc, self.mem_bitmap);
@@ -1352,7 +1338,15 @@ impl VirtualKeyboard {
         Rectangle(self.mem_dc, 0, 0, self.width, self.height);
         SelectObject(self.mem_dc, old_brush);
         SelectObject(self.mem_dc, old_pen);
-        BitBlt(target, 0, 0, self.width, self.height, self.mem_dc, 0, 0, SRCCOPY);
+        apply_rounded_alpha(
+            self.mem_bits,
+            self.width,
+            self.height,
+            self.radius,
+            true,
+            self.attachment == Attachment::None,
+        );
+        self.apply_alpha();
     }
 
     unsafe extern "system" fn static_wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

@@ -11,18 +11,18 @@ use crate::animation::{
     blend_color, fill_settle, flight_path_progress, flight_scale_factor, highlight_move,
     popup_fade_factor, scale_phase_factor, selection_reveal, sweep_progress,
 };
+use crate::layered::{apply_rounded_alpha, create_dib, present_layered};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, ClientToScreen, CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetStockObject,
-    InvalidateRect, MonitorFromRect, Rectangle, ReleaseDC, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, MONITORINFO,
-    PAINTSTRUCT, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_TOP, DT_VCENTER, FF_DONTCARE, FW_NORMAL, MONITOR_DEFAULTTONEAREST, NULL_BRUSH,
-    OUT_DEFAULT_PRECIS, PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
+    BeginPaint, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
+    GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromRect, Rectangle, ReleaseDC,
+    RoundRect, SelectObject, SetBkMode, SetTextColor, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    HPEN, MONITORINFO, PAINTSTRUCT, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_TOP, DT_VCENTER, FF_DONTCARE, FW_NORMAL, MONITOR_DEFAULTTONEAREST,
+    NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
@@ -30,9 +30,9 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    UnregisterClassW, UpdateLayeredWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, SM_CXSCREEN,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW,
+    UpdateLayeredWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN,
     SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, ULW_COLORKEY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST,
     WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
@@ -149,31 +149,6 @@ fn wide_nul(text: &str) -> Vec<u16> {
     out
 }
 
-fn create_window_region(width: i32, height: i32, radius: i32, join_edge: WindowJoinEdge) -> *mut c_void {
-    if width <= 0 || height <= 0 {
-        return ptr::null_mut();
-    }
-    unsafe {
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
-        if region.is_null() {
-            return ptr::null_mut();
-        }
-        if join_edge != WindowJoinEdge::None && radius > 0 {
-            let r = radius.min(width).min(height);
-            let (left, top, right, bottom) = match join_edge {
-                WindowJoinEdge::Top => (0, 0, width + 1, r + 1),
-                _ => (0, height - r, width + 1, height + 1),
-            };
-            let strip = CreateRectRgn(left, top, right, bottom);
-            if !strip.is_null() {
-                CombineRgn(region, region, strip, RGN_OR);
-                DeleteObject(strip);
-            }
-        }
-        region
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowJoinEdge {
     None,
@@ -278,6 +253,7 @@ pub struct CandidateWindow {
     instance: *mut c_void,
     mem_dc: HDC,
     mem_bitmap: HBITMAP,
+    mem_bits: *mut c_void,
     old_bitmap: HGDIOBJ,
     mem_width: i32,
     mem_height: i32,
@@ -364,6 +340,7 @@ impl CandidateWindow {
             instance: ptr::null_mut(),
             mem_dc: ptr::null_mut(),
             mem_bitmap: ptr::null_mut(),
+            mem_bits: ptr::null_mut(),
             old_bitmap: ptr::null_mut(),
             mem_width: 0,
             mem_height: 0,
@@ -484,10 +461,6 @@ impl CandidateWindow {
                 self.destroy();
                 return false;
             }
-            // Layered alpha lets the popup fade in and out smoothly via
-            // SetLayeredWindowAttributes without repainting the whole grid.
-            SetLayeredWindowAttributes(self.hwnd, 0, 0, LWA_ALPHA);
-
             let mut owc: WNDCLASSEXW = std::mem::zeroed();
             owc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
             owc.style = CS_HREDRAW | CS_VREDRAW;
@@ -583,6 +556,7 @@ impl CandidateWindow {
             if !self.mem_bitmap.is_null() {
                 DeleteObject(self.mem_bitmap);
                 self.mem_bitmap = ptr::null_mut();
+                self.mem_bits = ptr::null_mut();
                 self.old_bitmap = ptr::null_mut();
             }
             if !self.candidate_font.is_null() { DeleteObject(self.candidate_font); self.candidate_font = ptr::null_mut(); }
@@ -650,12 +624,6 @@ impl CandidateWindow {
                 DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
                 CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, header_face.as_ptr(),
             );
-            if !self.hwnd.is_null() {
-                let region = create_window_region(self.width, self.height, self.radius, self.join_edge);
-                if !region.is_null() && SetWindowRgn(self.hwnd, region, 1) == 0 {
-                    DeleteObject(region);
-                }
-            }
             if !self.mem_bitmap.is_null() {
                 if !self.mem_dc.is_null() && !self.old_bitmap.is_null() {
                     SelectObject(self.mem_dc, self.old_bitmap);
@@ -663,6 +631,7 @@ impl CandidateWindow {
                 }
                 DeleteObject(self.mem_bitmap);
                 self.mem_bitmap = ptr::null_mut();
+                self.mem_bits = ptr::null_mut();
                 self.mem_width = 0;
                 self.mem_height = 0;
             }
@@ -695,9 +664,8 @@ impl CandidateWindow {
             return;
         }
         self.update_metrics(self.dpi);
-        if self.visible {
-            self.position_and_show();
-            unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
+        if self.visible && !self.position_and_show() {
+            unsafe { self.render_surface_now(); }
         }
     }
 
@@ -708,7 +676,7 @@ impl CandidateWindow {
         }
         self.reserved_above = pixels;
         if self.visible {
-            self.position_and_show();
+            let _ = self.position_and_show();
         }
     }
 
@@ -720,11 +688,8 @@ impl CandidateWindow {
         if self.hwnd.is_null() || self.width <= 0 || self.height <= 0 {
             return;
         }
-        unsafe {
-            let region = create_window_region(self.width, self.height, self.radius, self.join_edge);
-            if !region.is_null() && SetWindowRgn(self.hwnd, region, 1) == 0 {
-                DeleteObject(region);
-            }
+        if self.visible && unsafe { IsWindowVisible(self.hwnd) } != 0 {
+            unsafe { self.render_surface_now(); }
         }
     }
 
@@ -787,8 +752,9 @@ impl CandidateWindow {
         if dpi > 0 && dpi != self.dpi {
             self.update_metrics(dpi);
         }
-        self.position_and_show();
-        unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
+        if !self.position_and_show() {
+            unsafe { self.render_surface_now(); }
+        }
     }
 
     pub fn animations_enabled(&self) -> bool {
@@ -863,10 +829,10 @@ impl CandidateWindow {
             self.update_metrics(self.dpi);
         }
         if self.visible {
-            if metrics_changed {
-                self.position_and_show();
+            let repainted = metrics_changed && self.position_and_show();
+            if !repainted {
+                unsafe { self.render_surface_now(); }
             }
-            unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
         }
         self.stop_timer_if_idle();
     }
@@ -947,11 +913,29 @@ impl CandidateWindow {
     }
 
     fn apply_window_alpha(&self) {
-        if self.hwnd.is_null() {
+        if self.hwnd.is_null() || self.mem_dc.is_null() || self.mem_bitmap.is_null() {
             return;
         }
-        let alpha = self.window_alpha.round().clamp(0.0, 255.0) as u8;
-        unsafe { SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA); }
+        unsafe {
+            present_layered(
+                self.hwnd,
+                self.mem_dc,
+                self.width,
+                self.height,
+                self.placed_x,
+                self.placed_y,
+                self.window_alpha,
+            );
+        }
+    }
+
+    unsafe fn render_surface_now(&mut self) {
+        let dc = GetDC(ptr::null_mut());
+        if dc.is_null() {
+            return;
+        }
+        self.paint(dc);
+        ReleaseDC(ptr::null_mut(), dc);
     }
 
     fn start_window_fade(&mut self, target_visible: bool, duration_ms: f64) {
@@ -1507,9 +1491,9 @@ impl CandidateWindow {
         self.stop_timer_if_idle();
     }
 
-    fn position_and_show(&mut self) {
+    fn position_and_show(&mut self) -> bool {
         if self.hwnd.is_null() || !self.visible {
-            return;
+            return false;
         }
         let anchor = if self.has_anchor {
             self.anchor
@@ -1553,38 +1537,38 @@ impl CandidateWindow {
             if y < work.top {
                 y = work.top;
             }
-            let was_shown = self.window_shown;
-            if !self.window_shown {
-                if self.animation.enabled {
-                    self.window_alpha = 0.0;
-                    self.apply_window_alpha();
-                    self.window_fade_active = false;
-                    self.start_window_fade(true, WINDOW_SHOW_DURATION_MS);
-                } else {
-                    self.window_fade_active = false;
-                    self.window_alpha = 255.0;
-                    self.apply_window_alpha();
-                }
-                self.window_shown = true;
-            } else if self.window_fade_active && !self.window_fade_target_visible {
-                if self.animation.enabled {
-                    self.start_window_fade(true, WINDOW_SHOW_DURATION_MS);
-                } else {
-                    self.window_fade_active = false;
-                    self.window_alpha = 255.0;
-                    self.apply_window_alpha();
-                }
-            } else if !self.animation.enabled && self.window_alpha < 255.0 {
-                self.window_fade_active = false;
-                self.window_alpha = 255.0;
-                self.apply_window_alpha();
-            }
-            if !was_shown
+            let starting_show = !self.window_shown;
+            let placement_changed = starting_show
                 || self.placed_x != x
                 || self.placed_y != y
                 || self.placed_width != self.width
-                || self.placed_height != self.height
-            {
+                || self.placed_height != self.height;
+            let reversing_fade =
+                !starting_show && self.window_fade_active && !self.window_fade_target_visible;
+            if starting_show {
+                self.window_alpha = if self.animation.enabled { 0.0 } else { 255.0 };
+                self.window_fade_active = false;
+                self.window_shown = true;
+            } else if reversing_fade && !self.animation.enabled {
+                self.window_fade_active = false;
+                self.window_alpha = 255.0;
+            } else if !reversing_fade && !self.animation.enabled && self.window_alpha < 255.0 {
+                self.window_fade_active = false;
+                self.window_alpha = 255.0;
+            }
+            self.placed_x = x;
+            self.placed_y = y;
+            self.placed_width = self.width;
+            self.placed_height = self.height;
+            let mut painted = false;
+            if placement_changed {
+                if !self.hwnd.is_null() {
+                    // Compose and commit the frame into the layered surface
+                    // before moving/showing the window, so no blank, resized or
+                    // stale surface is ever presented.
+                    self.render_surface_now();
+                    painted = true;
+                }
                 SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
@@ -1594,11 +1578,24 @@ impl CandidateWindow {
                     self.height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
-                self.placed_x = x;
-                self.placed_y = y;
-                self.placed_width = self.width;
-                self.placed_height = self.height;
             }
+            if starting_show {
+                if self.animation.enabled {
+                    self.start_window_fade(true, WINDOW_SHOW_DURATION_MS);
+                } else {
+                    self.window_alpha = 255.0;
+                    self.apply_window_alpha();
+                }
+            } else if reversing_fade {
+                if self.animation.enabled {
+                    self.start_window_fade(true, WINDOW_SHOW_DURATION_MS);
+                } else {
+                    self.apply_window_alpha();
+                }
+            } else if !self.animation.enabled && self.window_alpha < 255.0 {
+                self.apply_window_alpha();
+            }
+            painted
         }
     }
 
@@ -1617,9 +1614,12 @@ impl CandidateWindow {
             if !self.mem_bitmap.is_null() {
                 DeleteObject(self.mem_bitmap);
                 self.mem_bitmap = ptr::null_mut();
+                self.mem_bits = ptr::null_mut();
             }
-            self.mem_bitmap = CreateCompatibleBitmap(reference, self.width, self.height);
-            if self.mem_bitmap.is_null() {
+            let (bitmap, bits) = create_dib(reference, self.width, self.height);
+            self.mem_bitmap = bitmap;
+            self.mem_bits = bits;
+            if self.mem_bitmap.is_null() || self.mem_bits.is_null() {
                 return;
             }
             self.old_bitmap = SelectObject(self.mem_dc, self.mem_bitmap);
@@ -1780,7 +1780,15 @@ impl CandidateWindow {
                 previous_fade,
             );
         }
-        BitBlt(target, 0, 0, self.width, self.height, self.mem_dc, 0, 0, SRCCOPY);
+        apply_rounded_alpha(
+            self.mem_bits,
+            self.width,
+            self.height,
+            self.radius,
+            self.join_edge != WindowJoinEdge::Top,
+            self.join_edge != WindowJoinEdge::Bottom,
+        );
+        self.apply_window_alpha();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2172,8 +2180,9 @@ impl CandidateWindow {
             WM_DPICHANGED => {
                 let dpi = (wparam & 0xFFFF) as i32;
                 self.update_metrics(dpi);
-                self.position_and_show();
-                InvalidateRect(self.hwnd, ptr::null(), 0);
+                if self.visible && !self.position_and_show() {
+                    self.render_surface_now();
+                }
                 return 0;
             }
             WM_NCHITTEST => return HTCLIENT as LRESULT,
