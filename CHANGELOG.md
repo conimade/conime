@@ -1,5 +1,18 @@
 # 更新日志
 
+## v1.2.1 — 未发布
+
+### 重构
+
+- Android 注音核心改用 Rust：新增 `rust/conime-core`（安全解析 mmap 紧凑字典、候选排序、简繁过滤/转换、英文联想、学习调频与 `conime_core.bin` 校验）与 `rust/conime-jni`（cdylib `libconime_core.so`，直接使用 JNI UTF-16 接口保留扩展区汉字与未配对代理项语义）。
+- Gradle 通过 `cargoBuild` 自动交叉编译 `aarch64-linux-android`（API 26），移除 `app/src/main/cpp`、CMake/NDK C++ 构建与 C++ JNI 桥；构建不再需要 CMake。
+- Android 版本升级为 `1.2.1`（`versionCode 12`）。
+
+### 验证
+
+- `cargo test -p conime-core` 通过；debug APK 在 OnePlus 7 Pro 上 `SelfTestActivity` 差分测试 74,372 项（注音前缀 11,647、简繁转换 73,571、英文 801）全部通过，0 差异。
+- 同一设备基准：引擎冷启动约 51 ms，四种模式候选平均 1.5 / 1.0 / 0.85 / 0.59 ms，`toOutput` 20,000 次约 56 ms，关闭语音时进程 PSS 约 48 MB。
+
 ## v1.2.0 — 2026-12-17
 
 ### 重构

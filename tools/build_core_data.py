@@ -2,7 +2,7 @@
 """Build the compact binary dictionary used by the native Conime core.
 
 The text assets remain the source of truth and stay readable in the repository.
-This script packs them into one mmap-friendly file so the C++ engine can start
+This script packs them into one mmap-friendly file so the native engine can start
 without parsing UTF-8, building Kotlin HashMaps or copying candidate strings.
 
 Output:
@@ -43,7 +43,7 @@ VERSION = 1
 HEADER_SIZE = 16
 SECTION_ENTRY_SIZE = 16
 
-# Keep this order in sync with app/src/main/cpp/core_data.h.
+# Keep this order in sync with rust/conime-core/src/lib.rs and the Windows core.
 SECTION_NAMES = [
     "char_order",
     "syllables",

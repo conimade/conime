@@ -1,0 +1,294 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use conime_core::Core;
+use jni::objects::{GlobalRef, JByteBuffer, JObject, JString};
+use jni::sys::{jboolean, jint, jintArray, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::JNIEnv;
+
+struct NativeHandle {
+    core: Core<'static>,
+    _buffer: GlobalRef,
+}
+
+fn handle_ref<'a>(handle: jlong) -> Option<&'a mut NativeHandle> {
+    if handle == 0 {
+        None
+    } else {
+        Some(unsafe { &mut *(handle as *mut NativeHandle) })
+    }
+}
+
+fn jstring_to_utf16(env: &JNIEnv, value: &JString) -> Vec<u16> {
+    if value.is_null() {
+        return Vec::new();
+    }
+    unsafe {
+        let raw = env.get_raw();
+        let table = *raw;
+        let length = match (*table).GetStringLength {
+            Some(method) => method(raw, value.as_raw()),
+            None => return Vec::new(),
+        };
+        if length <= 0 {
+            return Vec::new();
+        }
+        let mut is_copy: jboolean = JNI_FALSE;
+        let chars = match (*table).GetStringChars {
+            Some(method) => method(raw, value.as_raw(), &mut is_copy),
+            None => return Vec::new(),
+        };
+        if chars.is_null() {
+            return Vec::new();
+        }
+        let units = std::slice::from_raw_parts(chars, length as usize).to_vec();
+        if let Some(method) = (*table).ReleaseStringChars {
+            method(raw, value.as_raw(), chars);
+        }
+        units
+    }
+}
+
+fn new_jstring(env: &JNIEnv, units: &[u16]) -> jstring {
+    unsafe {
+        let raw = env.get_raw();
+        let table = *raw;
+        match (*table).NewString {
+            Some(method) => {
+                method(raw, units.as_ptr(), units.len() as i32) as jstring
+            }
+            None => std::ptr::null_mut(),
+        }
+    }
+}
+
+fn new_int_array(env: &mut JNIEnv, values: &[u32]) -> jintArray {
+    let array = match env.new_int_array(values.len() as i32) {
+        Ok(value) => value,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    if !values.is_empty() {
+        let as_i32: Vec<jint> = values.iter().map(|&value| value as jint).collect();
+        if env.set_int_array_region(&array, 0, &as_i32).is_err() {
+            return std::ptr::null_mut();
+        }
+    }
+    array.into_raw() as jintArray
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeCreate<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    buffer: JByteBuffer<'local>,
+) -> jlong {
+    catch_unwind(AssertUnwindSafe(|| {
+        if buffer.is_null() {
+            return 0;
+        }
+        let address = match env.get_direct_buffer_address(&buffer) {
+            Ok(value) if !value.is_null() => value,
+            _ => return 0,
+        };
+        let capacity = match env.get_direct_buffer_capacity(&buffer) {
+            Ok(value) if value > 0 => value,
+            _ => return 0,
+        };
+        let data: &'static [u8] = unsafe { std::slice::from_raw_parts(address, capacity) };
+        let core = match Core::new(data) {
+            Some(value) => value,
+            None => return 0,
+        };
+        let global = match env.new_global_ref(&buffer) {
+            Ok(value) => value,
+            Err(_) => return 0,
+        };
+        let handle = Box::new(NativeHandle {
+            core,
+            _buffer: global,
+        });
+        Box::into_raw(handle) as jlong
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeDestroy<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle != 0 {
+            unsafe {
+                drop(Box::from_raw(handle as *mut NativeHandle));
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeCandidates<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    prefix: JString<'local>,
+    traditional: jboolean,
+) -> jintArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        let native = match handle_ref(handle) {
+            Some(value) => value,
+            None => return std::ptr::null_mut(),
+        };
+        let text = jstring_to_utf16(&env, &prefix);
+        let candidates = native.core.candidates(&text, traditional != JNI_FALSE);
+        new_int_array(&mut env, &candidates)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeAllCandidates<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jintArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        let native = match handle_ref(handle) {
+            Some(value) => value,
+            None => return std::ptr::null_mut(),
+        };
+        let points = native.core.all_candidates();
+        new_int_array(&mut env, &points)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeIsPrefix<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    prefix: JString<'local>,
+) -> jboolean {
+    catch_unwind(AssertUnwindSafe(|| {
+        let native = match handle_ref(handle) {
+            Some(value) => value,
+            None => return JNI_FALSE,
+        };
+        let text = jstring_to_utf16(&env, &prefix);
+        if native.core.is_prefix(&text) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }))
+    .unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeToOutput<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    text: JString<'local>,
+    direction: jint,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let native = match handle_ref(handle) {
+            Some(value) => value,
+            None => return text.into_raw() as jstring,
+        };
+        let input = jstring_to_utf16(&env, &text);
+        match native.core.to_output(&input, direction) {
+            Some(output) => new_jstring(&env, &output),
+            None => text.into_raw() as jstring,
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeSetLearned<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    key: JString<'local>,
+    chars: JString<'local>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let native = match handle_ref(handle) {
+            Some(value) => value,
+            None => return,
+        };
+        let key = jstring_to_utf16(&env, &key);
+        let chars = jstring_to_utf16(&env, &chars);
+        native.core.set_learned(&key, &chars);
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeClearLearned<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(native) = handle_ref(handle) {
+            native.core.clear_learned();
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeLearn<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    buffer: JString<'local>,
+    code_point: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let native = match handle_ref(handle) {
+            Some(value) => value,
+            None => return,
+        };
+        let buffer = jstring_to_utf16(&env, &buffer);
+        native.core.learn(&buffer, code_point as u32);
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeSetLearningEnabled<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(native) = handle_ref(handle) {
+            native.core.set_learning_enabled(enabled != JNI_FALSE);
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeEnglish<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    prefix: JString<'local>,
+    limit: jint,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let native = match handle_ref(handle) {
+            Some(value) => value,
+            None => return new_jstring(&env, &[]),
+        };
+        let prefix_units = jstring_to_utf16(&env, &prefix);
+        let prefix_text = String::from_utf16_lossy(&prefix_units);
+        let result = native.core.english(&prefix_text, limit);
+        let units: Vec<u16> = result.encode_utf16().collect();
+        new_jstring(&env, &units)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}

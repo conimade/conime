@@ -5,7 +5,7 @@ import com.conime.ime.ScriptMode
 import com.conime.ime.keyboard.KeyLayouts
 
 /**
- * Zhuyin candidate engine backed by the native C++ core.
+ * Zhuyin candidate engine backed by the Rust native core.
  *
  * The packed dictionary in [conime_core.bin] is mmapped straight from the APK.
  * Native code performs prefix matching, script filtering, ranking, learning

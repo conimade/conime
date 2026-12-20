@@ -9,27 +9,21 @@ android {
         applicationId 'com.conime.ime'
         minSdk 26
         targetSdk 36
-        versionCode 11
-        versionName '1.2.0'
+        versionCode 12
+        versionName '1.2.1'
 
         ndk {
             // The embedded offline speech engine is shipped for 64-bit ARM phones.
             abiFilters 'arm64-v8a'
         }
 
-        externalNativeBuild {
-            cmake {
-                arguments '-DANDROID_STL=c++_static'
-            }
-        }
     }
 
     ndkVersion '27.1.12297006'
 
-    externalNativeBuild {
-        cmake {
-            path 'src/main/cpp/CMakeLists.txt'
-            version '3.22.1'
+    sourceSets {
+        main {
+            jniLibs.srcDirs += ["$buildDir/rustJniLibs"]
         }
     }
 
@@ -66,4 +60,52 @@ android {
 dependencies {
     // Fully offline speech recognition (Apache-2.0), bundled as a local AAR.
     implementation files('libs/sherpa-onnx.aar')
+}
+
+def rustTarget = 'aarch64-linux-android'
+def rustApiLevel = 26
+def rustJniDir = file("$buildDir/rustJniLibs/arm64-v8a")
+
+tasks.register('cargoBuild') {
+    def rustRoot = rootProject.file('rust')
+    def ndkDir = android.ndkDirectory
+    def hostTag = System.getProperty('os.name').toLowerCase().contains('windows')
+        ? 'windows-x86_64'
+        : (System.getProperty('os.name').toLowerCase().contains('mac')
+            ? 'darwin-x86_64'
+            : 'linux-x86_64')
+    def isWindows = hostTag.startsWith('windows')
+    def clang = new File(ndkDir, "toolchains/llvm/prebuilt/$hostTag/bin/clang" + (isWindows ? '.exe' : ''))
+    def cargoOnPath = isWindows
+        ? new File(System.getProperty('user.home'), '.cargo/bin/cargo.exe')
+        : new File(System.getProperty('user.home'), '.cargo/bin/cargo')
+    def cargoCommand = cargoOnPath.exists() ? cargoOnPath.absolutePath : 'cargo'
+    def builtLibrary = new File(rustRoot, "target/$rustTarget/release/libconime_core.so")
+
+    inputs.files(fileTree(rustRoot) {
+        include 'Cargo.toml', 'Cargo.lock', 'conime-core/**', 'conime-jni/**'
+        exclude 'target/**'
+    })
+    outputs.file(new File(rustJniDir, 'libconime_core.so'))
+    doLast {
+        exec {
+            workingDir rustRoot
+            commandLine cargoCommand, 'build', '-p', 'conime-jni', '--release', '--target', rustTarget
+            environment 'CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER', clang.absolutePath
+            environment 'CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS',
+                '-C link-arg=--target=' + rustTarget + rustApiLevel
+        }
+        rustJniDir.mkdirs()
+        copy {
+            from builtLibrary
+            into rustJniDir
+        }
+    }
+}
+
+preBuild.dependsOn(cargoBuild)
+tasks.configureEach {
+    if (name.startsWith('merge') && name.contains('JniLibFolders')) {
+        dependsOn(cargoBuild)
+    }
 }

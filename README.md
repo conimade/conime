@@ -10,7 +10,7 @@
 <p align="center"><sub>注音输入 · 全部候选分页 · 本地离线语音</sub></p>
 
 - 包名：`com.conime.ime`
-- 当前版本：`1.2.0`（`versionCode 11`）
+- 当前版本：`1.2.1`（`versionCode 12`）
 - 最低系统：Android 8.0（API 26），目标 API 36
 - 仅打包 `arm64-v8a`；除内嵌的 sherpa-onnx 本地语音识别外，不依赖第三方输入法或云服务
 
@@ -109,9 +109,9 @@
 
 启用状态、切换输入法、麦克风权限、中文简繁模式四选一、键盘高度调节（70%–140%）、常用字自动提前、语音输入开关（默认关闭）、试用输入框。
 
-## 架构与性能（v1.2.0）
+## 架构与性能（v1.2.1）
 
-- 注音候选、英文联想、简繁过滤与转换都在 C++17 native 核心中完成；前缀匹配使用 ARM NEON，字典从 APK 内的 `conime_core.bin` 直接 mmap，冷启动不再解析文本或构建 Kotlin HashMap。
+- 注音候选、英文联想、简繁过滤与转换都在 Rust native 核心（`rust/conime-core` + JNI 桥 `rust/conime-jni`）中完成；字典从 APK 内的 `conime_core.bin` 直接 mmap，冷启动不再解析文本或构建 Kotlin HashMap。
 - 系统字形检查结果保存在本机 `files/glyph_cache_v2.bin`，首次使用后由低优先级后台线程预热；之后按键到候选不再受 `Paint.hasGlyph` 影响，同时仍会隐藏设备字体缺少字形的候选。
 - 键盘、候选条与展开候选面板都由单个自定义 View 直接 Canvas 绘制，移除了每键 `KeyView` 子 View 以及每次输入重建的候选 `TextView`。
 
@@ -128,6 +128,8 @@
 | 候选栏更新 200 次 | 856.3 ms | 1.2 ms |
 | 键盘重排 + 绘制 200 次 | 254.3 ms | 160 ms |
 | 展开候选面板 100 次 | 2,486.3 ms | 384 ms |
+
+v1.2.1 将 Android native 核心从 C++17 迁移到 Rust，行为保持不变：差分测试 74,372 项全部通过（0 差异）；OnePlus 7 Pro 实测冷启动约 51 ms，四种模式候选平均约 1.5 / 1.0 / 0.85 / 0.59 ms，`toOutput` 20,000 次约 56 ms，关闭语音时进程 PSS 约 48 MB，与 v1.2.0 持平或略优。
 
 调试构建内置差分测试与基准（不进入 release）：
 
@@ -165,7 +167,7 @@ adb shell am start -n com.conime.ime/.SettingsActivity
 
 ## 构建
 
-需要 JDK 17、Android SDK（compileSdk 36）、NDK 27.1.12297006 与 CMake 3.22.1。项目自带 Gradle Wrapper 8.14.3：
+需要 JDK 17、Android SDK（compileSdk 36）、NDK 27.1.12297006、Rust 稳定版与 `aarch64-linux-android` target（`rustup target add aarch64-linux-android`）。Gradle 会自动调用 Cargo 编译 JNI 库；项目自带 Gradle Wrapper 8.14.3：
 
 ```powershell
 .\gradlew.bat assembleDebug
@@ -281,7 +283,8 @@ app/src/main/assets/script_chars.txt 简体 / 繁体候选字符集
 app/src/main/assets/script_s2t.txt   简→繁输出映射
 app/src/main/assets/script_t2s.txt   繁→简输出映射
 app/src/main/assets/conime_core.bin  mmap 紧凑二进制字典（由 build_core_data.py 生成）
-app/src/main/cpp/                    C++17 native 核心、JNI 与 NEON 前缀匹配
+rust/conime-core/                    Rust 字典核心（mmap、候选匹配、简繁转换、学习）
+rust/conime-jni/                     Android JNI 动态库（libconime_core.so）
 app/src/debug/java/                  debug-only 差分测试与基准（不进入 release）
 app/src/main/assets/sherpa/          流式 zipformer int8 模型
 app/src/main/assets/sherpa/sensevoice/ SenseVoice int8 定稿模型

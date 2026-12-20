@@ -1,0 +1,711 @@
+use std::collections::HashMap;
+
+pub const FORMAT_VERSION: u32 = 1;
+pub const HEADER_SIZE: usize = 16;
+pub const SECTION_ENTRY_SIZE: usize = 16;
+pub const SECTION_COUNT: usize = 12;
+
+const MAGIC: u32 = 0x4D49_4E43; // "CNIM" little endian
+const UNKNOWN_RANK: i32 = 100_000;
+const NO_RANK: u16 = 0xFFFF;
+const SCRIPT_BITSET_BYTES: usize = 8192;
+const SYLLABLE_ENTRY_SIZE: usize = 16;
+const PAIR_SIZE: usize = 8;
+const ENGLISH_ENTRY_SIZE: usize = 8;
+
+const CHAR_ORDER: usize = 0;
+const SYLLABLES: usize = 1;
+const KEY_DATA: usize = 2;
+const CANDIDATE_DATA: usize = 3;
+const SCRIPT_SC_BMP: usize = 4;
+const SCRIPT_SC_NONBMP: usize = 5;
+const SCRIPT_TC_BMP: usize = 6;
+const SCRIPT_TC_NONBMP: usize = 7;
+const S2T_PAIRS: usize = 8;
+const T2S_PAIRS: usize = 9;
+const ENGLISH_META: usize = 10;
+const ENGLISH_DATA: usize = 11;
+
+const TONE_CHARS: [u16; 4] = [0x02CA, 0x02C7, 0x02CB, 0x02D9];
+
+#[derive(Clone, Copy, Default)]
+struct Section<'a> {
+    data: &'a [u8],
+    count: u32,
+}
+
+#[inline]
+fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
+    let bytes = data.get(offset..offset + 2)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+#[inline]
+fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+#[inline]
+fn read_u16_unchecked(data: &[u8], index: usize) -> u16 {
+    let offset = index * 2;
+    match data.get(offset..offset + 2) {
+        Some(bytes) => u16::from_le_bytes([bytes[0], bytes[1]]),
+        None => 0,
+    }
+}
+
+#[inline]
+fn read_u32_unchecked(data: &[u8], index: usize) -> u32 {
+    let offset = index * 4;
+    match data.get(offset..offset + 4) {
+        Some(bytes) => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        None => 0,
+    }
+}
+
+#[inline]
+pub fn is_tone(value: u16) -> bool {
+    TONE_CHARS.contains(&value)
+}
+
+fn prefix_match(text: &[u8], key_offset: usize, prefix: &[u16], length: usize) -> bool {
+    for index in 0..length {
+        let word_index = key_offset + index;
+        let unit = read_u16_unchecked(text, word_index);
+        if unit != prefix[index] {
+            return false;
+        }
+    }
+    true
+}
+
+fn ascii_prefix_match(word: &[u8], prefix: &[u8]) -> bool {
+    if word.len() < prefix.len() {
+        return false;
+    }
+    word[..prefix.len()] == *prefix
+}
+
+fn append_utf16(code_point: u32, out: &mut Vec<u16>) {
+    if code_point <= 0xFFFF {
+        out.push(code_point as u16);
+    } else {
+        let value = code_point - 0x10000;
+        out.push((0xD800 + (value >> 10)) as u16);
+        out.push((0xDC00 + (value & 0x3FF)) as u16);
+    }
+}
+
+fn decode_code_points(text: &[u16]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let mut code_point = u32::from(text[index]);
+        let mut units = 1;
+        if (0xD800..=0xDBFF).contains(&code_point) && index + 1 < text.len() {
+            let low = u32::from(text[index + 1]);
+            if (0xDC00..=0xDFFF).contains(&low) {
+                code_point = 0x10000 + ((code_point - 0xD800) << 10) + (low - 0xDC00);
+                units = 2;
+            }
+        }
+        out.push(code_point);
+        index += units;
+    }
+    out
+}
+
+pub fn trim_tones(text: &[u16]) -> &[u16] {
+    let mut end = text.len();
+    while end > 0 && is_tone(text[end - 1]) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Read-only dictionary engine backed by one mmapped binary asset.
+///
+/// The caller keeps the backing buffer alive and immutable for the lifetime of
+/// the engine. The engine itself owns only the derived rank tables and learning
+/// state.
+pub struct Core<'a> {
+    sections: [Section<'a>; SECTION_COUNT],
+    rank_bmp: Vec<u16>,
+    rank_non_bmp: Vec<(u32, u16)>,
+    learned: HashMap<Vec<u16>, Vec<u32>>,
+    learning_enabled: bool,
+    valid: bool,
+}
+
+impl<'a> Core<'a> {
+    pub fn new(data: &'a [u8]) -> Option<Self> {
+        let mut core = Core {
+            sections: [Section::default(); SECTION_COUNT],
+            rank_bmp: Vec::new(),
+            rank_non_bmp: Vec::new(),
+            learned: HashMap::new(),
+            learning_enabled: true,
+            valid: false,
+        };
+        if core.load(data) {
+            Some(core)
+        } else {
+            None
+        }
+    }
+
+    fn load(&mut self, data: &'a [u8]) -> bool {
+        if data.len() < HEADER_SIZE {
+            return false;
+        }
+        let magic = match read_u32(data, 0) {
+            Some(value) => value,
+            None => return false,
+        };
+        let version = match read_u32(data, 4) {
+            Some(value) => value,
+            None => return false,
+        };
+        let count = match read_u32(data, 8) {
+            Some(value) => value,
+            None => return false,
+        };
+        if magic != MAGIC || version != FORMAT_VERSION || count as usize != SECTION_COUNT {
+            return false;
+        }
+        let table_end = match HEADER_SIZE.checked_add(SECTION_COUNT * SECTION_ENTRY_SIZE) {
+            Some(value) => value,
+            None => return false,
+        };
+        if table_end > data.len() {
+            return false;
+        }
+
+        for index in 0..SECTION_COUNT {
+            let base = HEADER_SIZE + index * SECTION_ENTRY_SIZE;
+            let offset = match read_u32(data, base) {
+                Some(value) => value as usize,
+                None => return false,
+            };
+            let size = match read_u32(data, base + 4) {
+                Some(value) => value as usize,
+                None => return false,
+            };
+            let section_count = match read_u32(data, base + 8) {
+                Some(value) => value,
+                None => return false,
+            };
+            let end = match offset.checked_add(size) {
+                Some(value) => value,
+                None => return false,
+            };
+            if offset > data.len() || end > data.len() {
+                return false;
+            }
+            self.sections[index] = Section {
+                data: &data[offset..end],
+                count: section_count,
+            };
+        }
+
+        let char_order = self.sections[CHAR_ORDER];
+        let syllables = self.sections[SYLLABLES];
+        let key_data = self.sections[KEY_DATA];
+        let candidate_data = self.sections[CANDIDATE_DATA];
+        let sc_bmp = self.sections[SCRIPT_SC_BMP];
+        let sc_non_bmp = self.sections[SCRIPT_SC_NONBMP];
+        let tc_bmp = self.sections[SCRIPT_TC_BMP];
+        let tc_non_bmp = self.sections[SCRIPT_TC_NONBMP];
+        let s2t = self.sections[S2T_PAIRS];
+        let t2s = self.sections[T2S_PAIRS];
+        let english_meta = self.sections[ENGLISH_META];
+        let english_data = self.sections[ENGLISH_DATA];
+
+        if !section_matches(char_order, 4)
+            || !section_matches(syllables, SYLLABLE_ENTRY_SIZE)
+            || !section_matches(key_data, 2)
+            || !section_matches(candidate_data, 4)
+            || sc_bmp.data.len() < SCRIPT_BITSET_BYTES
+            || tc_bmp.data.len() < SCRIPT_BITSET_BYTES
+            || !section_matches(sc_non_bmp, 4)
+            || !section_matches(tc_non_bmp, 4)
+            || !section_matches(s2t, PAIR_SIZE)
+            || !section_matches(t2s, PAIR_SIZE)
+            || !section_matches(english_meta, ENGLISH_ENTRY_SIZE)
+        {
+            return false;
+        }
+        let _ = english_data;
+
+        for index in 0..syllables.count as usize {
+            let base = index * SYLLABLE_ENTRY_SIZE;
+            let key_off = match read_u32(syllables.data, base) {
+                Some(value) => u64::from(value),
+                None => return false,
+            };
+            let key_len = match read_u16(syllables.data, base + 4) {
+                Some(value) => u64::from(value),
+                None => return false,
+            };
+            let cand_off = match read_u32(syllables.data, base + 8) {
+                Some(value) => u64::from(value),
+                None => return false,
+            };
+            let cand_len = match read_u32(syllables.data, base + 12) {
+                Some(value) => u64::from(value),
+                None => return false,
+            };
+            if key_off + key_len > u64::from(key_data.count)
+                || cand_off + cand_len > u64::from(candidate_data.count)
+            {
+                return false;
+            }
+        }
+        for index in 0..english_meta.count as usize {
+            let base = index * ENGLISH_ENTRY_SIZE;
+            let offset = match read_u32(english_meta.data, base) {
+                Some(value) => u64::from(value),
+                None => return false,
+            };
+            let length = match read_u16(english_meta.data, base + 4) {
+                Some(value) => u64::from(value),
+                None => return false,
+            };
+            if offset + length > english_data.data.len() as u64 {
+                return false;
+            }
+        }
+
+        self.rank_bmp = vec![NO_RANK; 65536];
+        self.rank_non_bmp.clear();
+        for index in 0..char_order.count as usize {
+            let code_point = read_u32_unchecked(char_order.data, index);
+            let rank = if index < NO_RANK as usize {
+                index as u16
+            } else {
+                NO_RANK
+            };
+            if code_point <= 0xFFFF {
+                self.rank_bmp[code_point as usize] = rank;
+            } else {
+                self.rank_non_bmp.push((code_point, rank));
+            }
+        }
+        self.rank_non_bmp.sort_unstable_by_key(|&(code_point, _)| code_point);
+
+        self.valid = true;
+        true
+    }
+
+    #[inline]
+    fn key_data(&self) -> &'a [u8] {
+        self.sections[KEY_DATA].data
+    }
+
+    #[inline]
+    fn candidate_data(&self) -> &'a [u8] {
+        self.sections[CANDIDATE_DATA].data
+    }
+
+    #[inline]
+    fn rank_of(&self, code_point: u32) -> i32 {
+        if code_point <= 0xFFFF {
+            let rank = self.rank_bmp[code_point as usize];
+            if rank == NO_RANK {
+                UNKNOWN_RANK
+            } else {
+                rank as i32
+            }
+        } else {
+            match self
+                .rank_non_bmp
+                .binary_search_by_key(&code_point, |&(key, _)| key)
+            {
+                Ok(index) => {
+                    let rank = self.rank_non_bmp[index].1;
+                    if rank == NO_RANK {
+                        UNKNOWN_RANK
+                    } else {
+                        rank as i32
+                    }
+                }
+                Err(_) => UNKNOWN_RANK,
+            }
+        }
+    }
+
+    fn is_display(&self, code_point: u32, traditional: bool) -> bool {
+        if code_point <= 0xFFFF {
+            let section = if traditional {
+                self.sections[SCRIPT_TC_BMP]
+            } else {
+                self.sections[SCRIPT_SC_BMP]
+            };
+            let byte_index = (code_point >> 3) as usize;
+            let byte = match section.data.get(byte_index) {
+                Some(value) => *value,
+                None => return false,
+            };
+            ((byte >> (code_point & 7)) & 1) != 0
+        } else {
+            let section = if traditional {
+                self.sections[SCRIPT_TC_NONBMP]
+            } else {
+                self.sections[SCRIPT_SC_NONBMP]
+            };
+            let mut low = 0usize;
+            let mut high = section.count as usize;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let value = read_u32_unchecked(section.data, mid);
+                if value < code_point {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            low < section.count as usize
+                && read_u32_unchecked(section.data, low) == code_point
+        }
+    }
+
+    fn add_score(
+        map: &mut HashMap<u32, (i32, u32)>,
+        sequence: &mut u32,
+        code_point: u32,
+        score: i32,
+    ) {
+        match map.get_mut(&code_point) {
+            Some(existing) => {
+                if score < existing.0 {
+                    existing.0 = score;
+                }
+            }
+            None => {
+                map.insert(code_point, (score, *sequence));
+                *sequence = sequence.wrapping_add(1);
+            }
+        }
+    }
+
+    pub fn candidates(&self, prefix: &[u16], traditional: bool) -> Vec<u32> {
+        if !self.valid || prefix.is_empty() {
+            return Vec::new();
+        }
+        let typed_length = prefix.len();
+        let symbols = trim_tones(prefix);
+        let learned = if self.learning_enabled {
+            self.learned.get(symbols).filter(|chars| !chars.is_empty())
+        } else {
+            None
+        };
+
+        let mut exact: HashMap<u32, (i32, u32)> = HashMap::with_capacity(2048);
+        let mut extended: HashMap<u32, (i32, u32)> = HashMap::with_capacity(2048);
+        let mut sequence = 0u32;
+
+        let syllables = self.sections[SYLLABLES];
+        let key_data = self.key_data();
+        let candidate_data = self.candidate_data();
+        for index in 0..syllables.count as usize {
+            let base = index * SYLLABLE_ENTRY_SIZE;
+            let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
+            let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
+            let cand_off = read_u32(syllables.data, base + 8).unwrap_or(0) as usize;
+            let cand_len = read_u32(syllables.data, base + 12).unwrap_or(0) as usize;
+
+            if key_len < typed_length {
+                continue;
+            }
+            if !prefix_match(key_data, key_off, prefix, typed_length) {
+                continue;
+            }
+
+            let mut only_tones = true;
+            for unit in typed_length..key_len {
+                let value = read_u16_unchecked(key_data, key_off + unit);
+                if !is_tone(value) {
+                    only_tones = false;
+                    break;
+                }
+            }
+            let target = if only_tones { &mut exact } else { &mut extended };
+
+            for unit in 0..cand_len {
+                let code_point = read_u32_unchecked(candidate_data, cand_off + unit);
+                if !self.is_display(code_point, traditional) {
+                    continue;
+                }
+                let score = if let Some(learned_chars) = learned {
+                    let mut value = UNKNOWN_RANK;
+                    for (learned_index, &learned_cp) in learned_chars.iter().enumerate() {
+                        if learned_cp == code_point {
+                            value = -1000 + learned_index as i32;
+                            break;
+                        }
+                    }
+                    if value == UNKNOWN_RANK {
+                        value = self.rank_of(code_point);
+                    }
+                    value
+                } else {
+                    self.rank_of(code_point)
+                };
+                Self::add_score(target, &mut sequence, code_point, score);
+            }
+        }
+
+        let chosen = if exact.is_empty() { extended } else { exact };
+        let mut items: Vec<(u32, (i32, u32))> = chosen.into_iter().collect();
+        items.sort_unstable_by(|left, right| {
+            left.1 .0.cmp(&right.1 .0).then(left.1 .1.cmp(&right.1 .1))
+        });
+        items.into_iter().map(|(code_point, _)| code_point).collect()
+    }
+
+    pub fn all_candidates(&self) -> Vec<u32> {
+        if !self.valid {
+            return Vec::new();
+        }
+        let data = self.candidate_data();
+        let count = self.sections[CANDIDATE_DATA].count as usize;
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            out.push(read_u32_unchecked(data, index));
+        }
+        out
+    }
+
+    pub fn is_prefix(&self, prefix: &[u16]) -> bool {
+        if !self.valid || prefix.is_empty() {
+            return false;
+        }
+        let syllables = self.sections[SYLLABLES];
+        let key_data = self.key_data();
+        for index in 0..syllables.count as usize {
+            let base = index * SYLLABLE_ENTRY_SIZE;
+            let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
+            let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
+            if key_len < prefix.len() {
+                continue;
+            }
+            if prefix_match(key_data, key_off, prefix, prefix.len()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn find_pair(&self, pairs: Section<'a>, code_point: u32) -> Option<u32> {
+        let mut low = 0usize;
+        let mut high = pairs.count as usize;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let base = mid * PAIR_SIZE;
+            let key = read_u32(pairs.data, base).unwrap_or(0);
+            if key < code_point {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        if low >= pairs.count as usize {
+            return None;
+        }
+        let base = low * PAIR_SIZE;
+        let key = read_u32(pairs.data, base).unwrap_or(0);
+        if key != code_point {
+            return None;
+        }
+        let value = match read_u32(pairs.data, base + 4) {
+            Some(value) => value,
+            None => return None,
+        };
+        Some(value)
+    }
+
+    /// Returns Some(converted) only when at least one code point changed.
+    pub fn to_output(&self, text: &[u16], direction: i32) -> Option<Vec<u16>> {
+        if !self.valid || text.is_empty() || (direction != 1 && direction != 2) {
+            return None;
+        }
+        let pairs = self.sections[if direction == 1 { S2T_PAIRS } else { T2S_PAIRS }];
+        let mut out = Vec::with_capacity(text.len());
+        let mut changed = false;
+        let mut index = 0usize;
+        while index < text.len() {
+            let mut code_point = u32::from(text[index]);
+            let mut units = 1usize;
+            if (0xD800..=0xDBFF).contains(&code_point) && index + 1 < text.len() {
+                let low = u32::from(text[index + 1]);
+                if (0xDC00..=0xDFFF).contains(&low) {
+                    code_point = 0x10000 + ((code_point - 0xD800) << 10) + (low - 0xDC00);
+                    units = 2;
+                }
+            }
+            if let Some(mapped) = self.find_pair(pairs, code_point) {
+                append_utf16(mapped, &mut out);
+                changed = true;
+            } else {
+                out.extend_from_slice(&text[index..index + units]);
+            }
+            index += units;
+        }
+        if changed {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_learned(&mut self, key: &[u16], chars: &[u16]) {
+        let code_points = decode_code_points(chars);
+        if code_points.is_empty() {
+            self.learned.remove(key);
+        } else {
+            self.learned.insert(key.to_vec(), code_points);
+        }
+    }
+
+    pub fn clear_learned(&mut self) {
+        self.learned.clear();
+    }
+
+    pub fn learn(&mut self, buffer: &[u16], code_point: u32) {
+        if code_point > 0x10FFFF {
+            return;
+        }
+        let key = trim_tones(buffer);
+        if key.is_empty() {
+            return;
+        }
+        let chars = self.learned.entry(key.to_vec()).or_default();
+        chars.retain(|&value| value != code_point);
+        chars.insert(0, code_point);
+        if chars.len() > 6 {
+            chars.truncate(6);
+        }
+    }
+
+    pub fn set_learning_enabled(&mut self, enabled: bool) {
+        self.learning_enabled = enabled;
+    }
+
+    pub fn english(&self, prefix: &str, limit: i32) -> String {
+        let mut out = String::new();
+        if !self.valid || prefix.is_empty() || limit <= 0 {
+            return out;
+        }
+        let prefix_bytes = prefix.as_bytes();
+        let meta = self.sections[ENGLISH_META];
+        let data = self.sections[ENGLISH_DATA].data;
+        let mut remaining = limit;
+        for index in 0..meta.count as usize {
+            if remaining <= 0 {
+                break;
+            }
+            let base = index * ENGLISH_ENTRY_SIZE;
+            let offset = match read_u32(meta.data, base) {
+                Some(value) => value as usize,
+                None => continue,
+            };
+            let length = match read_u16(meta.data, base + 4) {
+                Some(value) => value as usize,
+                None => continue,
+            };
+            let word = match data.get(offset..offset + length) {
+                Some(value) => value,
+                None => continue,
+            };
+            if ascii_prefix_match(word, prefix_bytes) {
+                out.push_str(&String::from_utf8_lossy(word));
+                out.push('\n');
+                remaining -= 1;
+            }
+        }
+        out
+    }
+}
+
+fn section_matches(section: Section<'_>, entry_size: usize) -> bool {
+    match (section.count as usize).checked_mul(entry_size) {
+        Some(expected) => section.data.len() == expected,
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn load_core() -> (Vec<u8>, Core<'static>) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/conime_core.bin");
+        let data = fs::read(&path).expect("read conime_core.bin");
+        let leaked: &'static [u8] = Box::leak(data.clone().into_boxed_slice());
+        let core = Core::new(leaked).expect("valid core data");
+        (data, core)
+    }
+
+    #[test]
+    fn rejects_corrupt_assets() {
+        assert!(Core::new(&[]).is_none());
+        assert!(Core::new(b"not a dictionary").is_none());
+        let (mut data, _) = load_core();
+        data[0] ^= 0xFF;
+        assert!(Core::new(&data).is_none());
+    }
+
+    #[test]
+    fn candidates_and_prefix() {
+        let (_data, core) = load_core();
+        let prefix: Vec<u16> = "ㄅㄧˋ".encode_utf16().collect();
+        assert!(core.is_prefix(&prefix));
+        let candidates = core.candidates(&prefix, false);
+        assert!(!candidates.is_empty());
+        assert!(candidates.contains(&('比' as u32)));
+        let simplified = core.candidates(&prefix, false);
+        let traditional = core.candidates(&prefix, true);
+        assert!(!simplified.is_empty());
+        assert!(!traditional.is_empty());
+        assert!(!core.is_prefix(&"ㄅㄅ".encode_utf16().collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn learning_changes_first_candidate() {
+        let (_data, mut core) = load_core();
+        let prefix: Vec<u16> = "ㄅㄧˋ".encode_utf16().collect();
+        let before = core.candidates(&prefix, false);
+        let chosen = before[before.len() - 1];
+        core.learn(&prefix, chosen);
+        let after = core.candidates(&prefix, false);
+        assert_eq!(after[0], chosen);
+        core.set_learning_enabled(false);
+        assert_eq!(core.candidates(&prefix, false), before);
+        core.clear_learned();
+    }
+
+    #[test]
+    fn conversion_handles_supplementary_planes() {
+        let (data, core) = load_core();
+        let _ = data;
+        let text: Vec<u16> = "後來麵乾幹發髮𨭆abc123".encode_utf16().collect();
+        let converted = core.to_output(&text, 2).expect("changed");
+        let result = String::from_utf16(&converted).unwrap();
+        assert_eq!(result, "后来面干干发发𬭶abc123");
+        assert!(core.to_output(&text, 9).is_none());
+    }
+
+    #[test]
+    fn english_prefix_returns_newline_separated_words() {
+        let (_data, core) = load_core();
+        let result = core.english("hel", 5);
+        let words: Vec<&str> = result.lines().collect();
+        assert!(!words.is_empty());
+        assert!(words.len() <= 5);
+        assert!(words.iter().all(|word| word.starts_with("hel")));
+    }
+}

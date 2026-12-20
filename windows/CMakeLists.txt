@@ -27,11 +27,11 @@ set(CONIME_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(CONIME_ASSETS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets")
 set(CONIME_CORE_ASSET "${CONIME_ROOT}/app/src/main/assets/conime_core.bin")
 
-# Reuse the portable C++17 dictionary core from the Android project.
+# C++17 dictionary core (kept here until the Windows Rust port).
 add_library(conime_core STATIC
-    "${CONIME_ROOT}/app/src/main/cpp/core.cpp"
+    src/core.cpp
 )
-target_include_directories(conime_core PUBLIC "${CONIME_ROOT}/app/src/main/cpp")
+target_include_directories(conime_core PUBLIC src)
 target_compile_features(conime_core PUBLIC cxx_std_17)
 target_compile_options(conime_core PRIVATE /O2 /W4 /permissive- /utf-8)
 

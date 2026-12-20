@@ -1,0 +1,13 @@
+[package]
+name = "conime-jni"
+version = "1.2.1"
+edition = "2021"
+
+[lib]
+name = "conime_core"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+conime-core = { path = "../conime-core" }
+jni = "=0.21.1"
