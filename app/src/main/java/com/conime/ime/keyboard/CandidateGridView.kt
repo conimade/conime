@@ -60,22 +60,21 @@ class CandidateGridView(context: Context) : View(context) {
         textPaint.textAlign = Paint.Align.CENTER
     }
 
-    fun setPage(candidates: List<String>, start: Int, count: Int) {
+    fun setPage(candidates: List<String>, start: Int, count: Int, columns: Int) {
         source = candidates
         startIndex = start
         itemCount = count.coerceAtLeast(0)
-        columns = 4
-        var short = true
-        for (index in 0 until itemCount) {
-            if (candidates[start + index].length > 2) {
-                short = false
-                break
-            }
-        }
-        if (short && itemCount > 0) columns = 6
+        this.columns = columns.coerceAtLeast(1)
         pressedIndex = -1
         requestLayout()
         invalidate()
+    }
+
+    /** Number of rows that fit completely inside the given viewport height. */
+    fun rowsForHeight(heightPx: Int): Int {
+        val usable = heightPx - topInset - bottomInset
+        if (usable <= 0f) return 1
+        return (usable / rowHeight).toInt().coerceAtLeast(1)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {

@@ -267,9 +267,9 @@ class KeyboardHost(
      * the whole screen, and the editor would hide the soft keyboard.
      *
      * The expanded candidate panel is the exception: it grows the input view
-     * upward until the panel covers most of the screen, so a whole page of
-     * candidates is visible without scrolling. Collapsing it returns the view to
-     * the normal keyboard height.
+     * upward until the panel covers half of the screen. The page size is then
+     * calculated from the panel viewport so a whole page fits without scrolling.
+     * Collapsing it returns the view to the normal keyboard height.
      */
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
@@ -291,7 +291,7 @@ class KeyboardHost(
         setMeasuredDimension(width, height)
     }
 
-    /** Height of the input view that makes the open panel fill most of the screen. */
+    /** Height of the input view that makes the open panel fill half of the screen. */
     private fun expandedHeight(collapsed: Int, top: Int, heightMeasureSpec: Int): Int {
         val target = (displayHeightPx() * PANEL_SCREEN_FRACTION).roundToInt() + top
         // Respect the space the window manager grants the input view.
@@ -384,7 +384,7 @@ class KeyboardHost(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         root.addView(header, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(PANEL_HEADER_DP)
         ))
 
         panelGrid = CandidateGridView(context).apply {
@@ -399,6 +399,9 @@ class KeyboardHost(
             overScrollMode = OVER_SCROLL_IF_CONTENT_SCROLLS
         }
         panelScroll = scroll
+        scroll.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (panelOpen && (bottom - top) != (oldBottom - oldTop)) renderPanel()
+        }
         scroll.addView(panelGrid, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ))
@@ -413,10 +416,12 @@ class KeyboardHost(
             panelCount.text = context.getString(R.string.candidate_panel_count, 0)
             panelPrev.visibility = GONE
             panelNext.visibility = GONE
-            panelGrid.setPage(emptyList(), 0, 0)
+            panelGrid.setPage(emptyList(), 0, 0, PANEL_COLUMNS_LONG)
             return
         }
-        val pages = (candidates.size + PANEL_PAGE_SIZE - 1) / PANEL_PAGE_SIZE
+        val rows = panelGrid.rowsForHeight(panelGridViewportHeight())
+        val pageStarts = buildPageStarts(rows)
+        val pages = pageStarts.size.coerceAtLeast(1)
         panelPage = panelPage.coerceIn(0, pages - 1)
         panelCount.text = if (pages > 1) {
             context.getString(
@@ -442,12 +447,41 @@ class KeyboardHost(
             }
         }
 
-        val start = panelPage * PANEL_PAGE_SIZE
-        val end = (start + PANEL_PAGE_SIZE).coerceAtMost(candidates.size)
-        panelGrid.setPage(candidates, start, end - start)
+        val start = pageStarts.getOrElse(panelPage) { 0 }
+        val columns = panelColumns(start, rows)
+        val end = (start + rows * columns).coerceAtMost(candidates.size)
+        panelGrid.setPage(candidates, start, end - start, columns)
         // A new page starts at its first row, even if the previous page was
         // scrolled down (the grid can overflow on short screens).
         panelScroll.scrollTo(0, 0)
+    }
+
+    /** Viewport height available to the candidate grid inside the open panel. */
+    private fun panelGridViewportHeight(): Int {
+        if (panelScroll.height > 0) return panelScroll.height
+        val panelHeight = (displayHeightPx() * PANEL_SCREEN_FRACTION).roundToInt()
+        return (panelHeight - panel.paddingTop - panel.paddingBottom - dp(PANEL_HEADER_DP))
+            .coerceAtLeast(0)
+    }
+
+    /** Page start offsets for a grid with the given number of visible rows. */
+    private fun buildPageStarts(rows: Int): List<Int> {
+        val starts = ArrayList<Int>()
+        var start = 0
+        while (start < candidates.size) {
+            starts.add(start)
+            start += rows * panelColumns(start, rows)
+        }
+        return starts
+    }
+
+    /** Six columns fit for short candidates; longer entries need four. */
+    private fun panelColumns(start: Int, rows: Int): Int {
+        val end = (start + rows * PANEL_COLUMNS_SHORT).coerceAtMost(candidates.size)
+        for (index in start until end) {
+            if (candidates[index].length > PANEL_SHORT_MAX_CHARS) return PANEL_COLUMNS_LONG
+        }
+        return PANEL_COLUMNS_SHORT
     }
 
     private fun togglePanel(open: Boolean) {
@@ -488,8 +522,11 @@ class KeyboardHost(
         const val PREF_HEIGHT = "keyboard_height"
         const val HEIGHT_MIN = 0.7f
         const val HEIGHT_MAX = 1.4f
-        private const val PANEL_PAGE_SIZE = 48
-        private const val PANEL_SCREEN_FRACTION = 0.8f
+        private const val PANEL_SCREEN_FRACTION = 0.5f
+        private const val PANEL_HEADER_DP = 40
+        private const val PANEL_COLUMNS_SHORT = 6
+        private const val PANEL_COLUMNS_LONG = 4
+        private const val PANEL_SHORT_MAX_CHARS = 2
         private const val ROW_GAP_DP = 5f
         private const val KEY_PADDING_DP = 4f
     }
