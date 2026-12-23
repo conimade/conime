@@ -218,6 +218,14 @@ function New-ProgressUi {
     $log.Font = New-Object System.Drawing.Font('Consolas', 9)
     $form.Controls.Add($log)
 
+    $folderButton = New-Object System.Windows.Forms.Button
+    $folderButton.Text = '打开目标文件夹'
+    $folderButton.Location = New-Object System.Drawing.Point(316, 436)
+    $folderButton.Size = New-Object System.Drawing.Size(140, 32)
+    $folderButton.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
+    $folderButton.Enabled = $false
+    $form.Controls.Add($folderButton)
+
     $copyButton = New-Object System.Windows.Forms.Button
     $copyButton.Text = '复制日志'
     $copyButton.Location = New-Object System.Drawing.Point(466, 436)
@@ -240,15 +248,25 @@ function New-ProgressUi {
         Bar = $bar
         Elapsed = $elapsed
         Log = $log
+        FolderButton = $folderButton
         CopyButton = $copyButton
         CloseButton = $closeButton
+        TargetFolders = @()
         StartTime = Get-Date
         Marquee = $true
         AllowClose = $false
         Failed = $false
     }
+    $folderButton.Tag = $ui
     $copyButton.Tag = $ui
     $closeButton.Tag = $ui
+    $folderButton.Add_Click({
+        param($sender, $e)
+        $state = $sender.Tag
+        try { Open-TargetFolders -Folders $state.TargetFolders | Out-Null } catch {
+            [void][System.Windows.Forms.MessageBox]::Show($state.Form, ('无法打开目标文件夹：' + [Environment]::NewLine + $_.Exception.Message), 'Conime 构建', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        }
+    })
     $copyButton.Add_Click({
         param($sender, $e)
         $state = $sender.Tag
@@ -361,6 +379,53 @@ function Show-ProgressFailure {
         return
     }
     [void][System.Windows.Forms.MessageBox]::Show($ErrorMessage, $Caption, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+}
+
+function Open-TargetFolders {
+    param([string[]]$Folders)
+    $opened = 0
+    foreach ($folder in @($Folders | Select-Object -Unique)) {
+        if ([string]::IsNullOrWhiteSpace($folder)) { continue }
+        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $folder + '"')
+        $opened++
+    }
+    return $opened
+}
+
+function Show-ProgressSuccess {
+    param(
+        $Ui,
+        [string]$Message,
+        [string[]]$TargetFolders = @()
+    )
+    if ($null -eq $Ui -or $null -eq $Ui.Form -or $Ui.Form.IsDisposed) {
+        [void][System.Windows.Forms.MessageBox]::Show($Message, 'Conime 构建', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        return
+    }
+    $Ui.AllowClose = $true
+    $Ui.Failed = $false
+    $Ui.Status.Text = '构建成功。可点击“打开目标文件夹”查看产物，或点击“关闭”退出。'
+    $Ui.Status.ForeColor = [System.Drawing.Color]::FromArgb(0, 128, 0)
+    $Ui.Bar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+    $Ui.Bar.Value = 100
+    $Ui.Marquee = $false
+    $Ui.CloseButton.Enabled = $true
+    $Ui.TargetFolders = @($TargetFolders | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+    $Ui.FolderButton.Enabled = ($Ui.TargetFolders.Count -gt 0)
+    $Ui.Heading.Text = $Ui.Heading.Text + ' - 构建完成'
+    $Ui.Form.Text = $Ui.Form.Text + ' - 构建完成'
+    $seconds = [int]((Get-Date) - $Ui.StartTime).TotalSeconds
+    $Ui.Elapsed.Text = '已用时 ' + $seconds + ' 秒'
+    try {
+        if ($Ui.Log.Text.Length -gt 0) { $Ui.Log.AppendText([Environment]::NewLine) }
+        $Ui.Log.AppendText('============================================================' + [Environment]::NewLine)
+        $Ui.Log.AppendText($Message)
+        $Ui.Log.SelectionStart = $Ui.Log.Text.Length
+        $Ui.Log.ScrollToCaret()
+    } catch {}
+    [System.Windows.Forms.Application]::DoEvents()
+    Wait-ProgressUiClosed -Ui $Ui
 }
 
 # ---------------------------------------------------------------- process / download helpers
@@ -1211,11 +1276,12 @@ function Invoke-BuildJob {
             Show-ProgressFailure -Ui $ui -ErrorMessage ('构建失败：' + $errMsg) -Caption 'Conime 构建 - 构建失败'
             throw
         }
-        Close-ProgressUi $ui
+        return $ui
     } else {
         Write-Host ''
         Write-Host ('==> 构建 ' + $Job.Title) -ForegroundColor Cyan
         Invoke-WithProgress -FilePath $filePath -ArgumentLine $argLine -WorkingDirectory $script:Root -Ui $null -Status ('正在构建 ' + $Job.Title + '...') -SuccessCodes @(0)
+        return $null
     }
 }
 
@@ -1234,6 +1300,25 @@ function Get-BuildResultDetails {
         }
     }
     return $details
+}
+
+function Get-BuildTargetFolders {
+    param([array]$Jobs)
+    $folders = @()
+    foreach ($job in $Jobs) {
+        if ($job.Id -eq 'windows') {
+            $dist = Join-Path $script:Root 'windows\build\dist'
+            $bin = Join-Path $script:Root 'windows\build\bin'
+            if (Test-Path -LiteralPath $dist) { $folders += $dist }
+            elseif (Test-Path -LiteralPath $bin) { $folders += $bin }
+        } elseif ($job.Id -eq 'android') {
+            $apkDir = Join-Path $script:Root 'app\build\outputs\apk\debug'
+            $apkRoot = Join-Path $script:Root 'app\build\outputs\apk'
+            if (Test-Path -LiteralPath $apkDir) { $folders += $apkDir }
+            elseif (Test-Path -LiteralPath $apkRoot) { $folders += $apkRoot }
+        }
+    }
+    return @($folders | Select-Object -Unique)
 }
 
 # ---------------------------------------------------------------- main
@@ -1260,9 +1345,12 @@ try {
     } else {
         $jobs = Get-BuildJobs -SelectedChoice $selected
         $index = 0
+        $lastUi = $null
         foreach ($job in $jobs) {
+            if ($null -ne $lastUi) { Close-ProgressUi $lastUi; $lastUi = $null }
             $index++
-            Invoke-BuildJob -Job $job -Step $index -Total $jobs.Count
+            $jobUi = Invoke-BuildJob -Job $job -Step $index -Total $jobs.Count
+            if ($null -ne $jobUi) { $lastUi = $jobUi }
         }
         $details = Get-BuildResultDetails -Jobs $jobs
         $message = '构建完成。'
@@ -1272,7 +1360,12 @@ try {
         Write-Host ''
         Write-Host $message -ForegroundColor Green
         if ($script:FromGui) {
-            [void][System.Windows.Forms.MessageBox]::Show($message, 'Conime 构建', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            if ($null -ne $lastUi) {
+                $targetFolders = Get-BuildTargetFolders -Jobs $jobs
+                Show-ProgressSuccess -Ui $lastUi -Message $message -TargetFolders $targetFolders
+            } else {
+                [void][System.Windows.Forms.MessageBox]::Show($message, 'Conime 构建', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            }
         }
     }
 } catch {
