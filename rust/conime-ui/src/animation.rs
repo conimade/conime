@@ -100,20 +100,20 @@ pub fn blend_color(from: u32, to: u32, t: f64) -> u32 {
     mix(0) | (mix(8) << 8) | (mix(16) << 16)
 }
 
-/// Popup show fade: fast, decelerating reveal that settles gently into 100%.
+/// Popup show fade: near-instant reveal so the window is readable on the
+/// first timer tick, then a short settle into fully opaque.
 pub const POPUP_SHOW_FRAMES: &[Keyframe] = &[
     keyframe(0.0, 0.0, Easing::Linear),
-    keyframe(0.42, 0.68, Easing::EaseOutCubic),
-    keyframe(0.74, 0.92, Easing::EaseOutQuad),
-    keyframe(0.90, 0.985, Easing::EaseOutQuad),
+    keyframe(0.22, 0.80, Easing::EaseOutCubic),
+    keyframe(0.55, 0.97, Easing::EaseOutQuad),
     keyframe(1.0, 1.0, Easing::EaseOutQuad),
 ];
 
-/// Popup hide fade: soft departure (no sudden first-frame drop), crisp finish.
+/// Popup hide fade: immediate brisk departure, then a crisp finish.
 pub const POPUP_HIDE_FRAMES: &[Keyframe] = &[
     keyframe(0.0, 1.0, Easing::Linear),
-    keyframe(0.22, 0.92, Easing::EaseInOutSine),
-    keyframe(0.62, 0.48, Easing::EaseInOutCubic),
+    keyframe(0.25, 0.55, Easing::EaseOutCubic),
+    keyframe(0.60, 0.12, Easing::EaseInOutCubic),
     keyframe(1.0, 0.0, Easing::EaseInQuad),
 ];
 

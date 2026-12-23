@@ -2,7 +2,7 @@
 
 基于与 Android 共用的 Rust 字典核心（`rust/conime-core`）与 mmap 数据（`conime_core.bin`），以原生 **TSF（Text Services Framework）文本服务 DLL** 实现的 Windows 注音输入法。Windows 侧同样全部使用 Rust（`windows-sys` + 手写 COM/TSF 原始 vtable），没有 Electron、.NET 或 WebView 运行时；候选窗使用原生 Win32/GDI 双缓冲自绘，按键路径直接调用 mmap 字典核心。
 
-> 当前状态：Windows 工程、引擎测试与 DLL COM 冒烟测试已通过；真实 TSF 注册与各软件兼容性需要管理员安装后在目标应用（记事本、Edge、Chrome、Office、终端等）中逐一手动验证。详见文末“验证状态”。
+> 当前状态：Windows 工程、引擎测试与 DLL COM 冒烟测试已通过；真实 TSF 注册与各软件兼容性需要管理员安装后在目标应用（记事本、Edge、Chrome、Office、终端等）中逐一手动验证。详见文末“验证状态”。下一阶段性能优化计划见 [NEXT_OPTIMIZATION.md](NEXT_OPTIMIZATION.md)。
 
 ### 稳定加载壳与可热重载实现 DLL
 
@@ -71,7 +71,7 @@
 - 所有窗口动画共用 `rust/conime-ui/src/animation.rs` 中的归一化关键帧轨道（`Keyframe { time, value, easing }`）与缓动曲线：淡入/淡出、列/行扫过、选中揭示与旧填充淡出、选中项移动、放大、抛射路径与抛射缩放、虚拟键高亮弹跳与箭头绘制均由多段关键帧插值驱动；相邻阶段（例如放大结束到抛射开始、行扫过结束到选中揭示）使用端点速度为 0 的缓动衔接，避免生硬突变。
 - 动效由原生 Win32/GDI 实现，不引入额外运行时：列/行填充和放大阶段绘制在候选窗网格上并复用双缓冲；抛射阶段由小型透明鼠标穿透置顶分层窗口承载蓝底白字精灵，每帧用 `UpdateLayeredWindow` 原子提交位置与像素（避免整屏透明窗或逐帧失效重绘造成的闪烁），因此可以飞出候选窗范围并到达应用中的输入光标位置，最终缩小消失。新的组合、取消、失焦或窗口隐藏会立即结束并清理未完成的动效。
 - 动效期间候选窗与虚拟键盘保持显示，直到精灵开始抛射才淡出隐藏；选字后停留延迟阶段不再重复失效重绘静态网格。动效计时器仅在高精度 1 ms 计时分辨率下以约 8 ms 间隔推进（动画结束后恢复系统计时精度），可充分利用 DWM 的 GPU 合成与高刷新率显示器。
-- 候选窗与虚拟键盘均使用 `WS_EX_LAYERED` 分层窗口，每帧先绘制到 32 位 DIB 双缓冲，再通过 `UpdateLayeredWindow(ULW_ALPHA)` 原子提交像素、位置、尺寸与整窗透明度（圆角由像素 Alpha 通道定义，不再使用 `SetWindowRgn` 或逐帧失效重绘），首次显示与移动前先同步合成首帧，避免空白、旧帧或半绘制表面被 DWM 合成造成闪烁：显示时约 140 ms 关键帧淡入（快速揭示后缓出落定）、隐藏时约 100 ms 关键帧淡出（柔和起步后干脆收尾，抛射开始时候选网格与键盘约 110 ms 淡出），快速重新输入会从当前透明度平滑反向过渡到目标透明度；位置与尺寸未变化时跳过重复 `SetWindowPos` 与冗余重绘，减少连续按键时的窗口抖动。关闭动效开关时窗口直接显示/隐藏。
+- 候选窗与虚拟键盘均使用 `WS_EX_LAYERED` 分层窗口，每帧先绘制到 32 位 DIB 双缓冲，再通过 `UpdateLayeredWindow(ULW_ALPHA)` 原子提交像素、位置、尺寸与整窗透明度（圆角由像素 Alpha 通道定义，不再使用 `SetWindowRgn` 或逐帧失效重绘），首次显示与移动前先同步合成首帧，避免空白、旧帧或半绘制表面被 DWM 合成造成闪烁：显示时约 55 ms 关键帧淡入（首帧即快速揭示，随后缓出落定）、隐藏时约 40 ms 关键帧淡出（立即干脆收尾，抛射开始时候选网格与键盘约 45 ms 淡出），快速重新输入会从当前透明度平滑反向过渡到目标透明度；位置与尺寸未变化时跳过重复 `SetWindowPos` 与冗余重绘，减少连续按键时的窗口抖动。关闭动效开关时窗口直接显示/隐藏。
 
 ### 符号面板与标点
 
@@ -185,15 +185,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -NoB
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -Proxy http://127.0.0.1:7897
 ```
 
-- 产物：`windows\build\dist\Conime-<version>-x64.msi`。未指定 `-Version` 时使用最近一个 `vX.Y.Z` git tag 的版本号（尚无标签时回退为 `1.2.2`）。
+- 产物：`windows\build\dist\Conime-<version>-x64.msi`。未指定 `-Version` 时使用最近一个 `vX.Y.Z` git tag 的版本号（尚无标签时回退为 `1.2.4`）。
 - WiX 下载文件会校验 SHA256；下载失败时可用 `-Proxy` 指定本地 HTTP 代理。
 - 安装（需要管理员权限，会触发 UAC；也可直接双击 MSI）：
 
 ```powershell
-msiexec /i windows\build\dist\Conime-1.2.2-x64.msi
+msiexec /i windows\build\dist\Conime-1.2.4-x64.msi
 # 静默安装 / 卸载
-msiexec /i windows\build\dist\Conime-1.2.2-x64.msi /qn
-msiexec /x windows\build\dist\Conime-1.2.2-x64.msi /qn
+msiexec /i windows\build\dist\Conime-1.2.4-x64.msi /qn
+msiexec /x windows\build\dist\Conime-1.2.4-x64.msi /qn
 ```
 
 MSI 行为：
@@ -283,6 +283,8 @@ windows/
 实现要点：
 
 - 字典通过 `CreateFileMappingW` / `MapViewOfFile` 只读映射 `conime_core.bin`，不复制到堆；`conime-engine` 的候选查询直接驱动 mmap 的 `conime-core`（映射在 `MappedCore` 释放核心后再解除，避免悬垂）。
+- 候选查询流式化：后台工作线程持有独立的只读字典映射，按音节分批返回部分排序快照；UI 线程先用组合文本标题显示空候选框架，再通过自定义窗口消息逐批填充候选。提交、翻页、方向键、角标与符号操作需要完整结果时会同步补全排序；新按键会使旧查询批次失效。rank 表延迟到首次候选计算时初始化，符号表首次打开符号面板时再加载。
+- 冷启动优化：激活阶段不再同步拉起托盘进程、创建默认关闭的虚拟键盘或等待字体预热；托盘启动与 GDI 字体缓存预热移到后台线程（停用时 join 后再卸载实现 DLL），虚拟键盘首次需要时才创建，候选窗按窗口实际 DPI 直接创建字体避免 96 DPI 与真实 DPI 两次重建。
 - 静态链接 MSVC 运行时（`+crt-static`），DLL 仅依赖系统 `ole32/advapi32/user32/gdi32/shell32/kernel32` 等系统 DLL，不需要 VC Redistributable。
 - 壳与实现 DLL 之间的私有版本化 ABI（`IConimeImpl`、`ConimeImplAbiVersion`/`ConimeImplCreate`/`ConimeImplCanUnloadNow`，ABI 版本 1）与 C++ 版本保持兼容；COM/TSF 接口通过 `windows-sys` + 手写原始 vtable 实现。
 - `conime_tsf.dll` 壳保持 TSF 注册与 COM 身份不变；实现 DLL 以版本化文件名加载，因此升级时不会覆盖已加载文件。壳通过隐藏顶层窗口接收设置广播并检查 `HKLM\Software\Conime\IME\ImplementationDll`；切换前先创建并激活新实现，失败则保留旧实现并在 5 秒内不重复尝试同一失败文件。候选窗/虚拟键盘窗口类名带模块路径哈希后缀，避免新旧实现 DLL 在同一进程内同时注册同名窗口类冲突。
@@ -297,7 +299,7 @@ windows/
 已在本机（Windows 10/11 内核 10.0.26300，非管理员会话）完成：
 
 - `windows\build.ps1 -Test`：Cargo/Rust x64 Release 构建通过，无编译警告；`engine_tests` 与 `com_smoke` 全部通过，产物不依赖 `VCRUNTIME140.dll` / `MSVCP*.dll`。
-- MSI 验证：`windows\package_msi.ps1 -NoBuild -Version 1.2.2` 生成 `Conime-1.2.2-x64.msi`，MSI 元数据 `ProductVersion=1.2.2`、内嵌文件与版本化实现 DLL 哈希名一致，`msiexec /a` 管理安装解包内容完整；相同 WiX 定义的 `1.2.0` 包已在管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中仅 `zh-Hans-CN` 出现一个 Conime 简体配置（旧版 `zh-Hant-TW`/`0x0404` 残留会被自动清理），开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
+- MSI 验证：`windows\package_msi.ps1 -NoBuild -Version 1.2.4` 生成 `Conime-1.2.4-x64.msi`，MSI 元数据 `ProductVersion=1.2.4`、内嵌文件与版本化实现 DLL 哈希名一致，`msiexec /a` 管理安装解包内容完整；相同 WiX 定义的 `1.2.0` 包已在管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中仅 `zh-Hans-CN` 出现一个 Conime 简体配置（旧版 `zh-Hant-TW`/`0x0404` 残留会被自动清理），开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
 - `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、Shift 单选第一列后松开提交第 1 行、长按符号循环/提交/组字时追加、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式/字体名归一化检查；同时验证符号宽度默认全角与半角切换下 `Shift` 标点和长按符号列表/提交的转换。
 - `com_smoke`：壳 DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过；并加载实现 DLL 校验 `ConimeImplAbiVersion == 1`、`ConimeImplCreate`、`IConimeImpl` 的 `IUnknown`/`IsComposing`、引用计数与 `ConimeImplCanUnloadNow`。
 - DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`、`DllInstall`。

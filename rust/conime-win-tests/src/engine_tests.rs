@@ -3,12 +3,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use conime_config as config;
 use conime_config::AppSettings;
 use conime_engine::{
-    badge_column_for_index, badge_row_for_index, local_index_for_badge, Engine, EngineOutcome,
-    KeyInput, ScriptMode, WindowState, PAGE_SIZE,
+    badge_column_for_index, badge_row_for_index, local_index_for_badge, CandidateStreamBatch,
+    Engine, EngineOutcome, KeyInput, ScriptMode, WindowState, PAGE_SIZE,
 };
 use conime_ui::animation::{
     arrow_draw_progress, blend_color, fill_settle, flight_path_progress, flight_scale_factor,
@@ -1427,6 +1429,151 @@ fn main() {
             }
             let _ = std::fs::remove_file(&learned_file);
         }
+    }
+
+    // ------------------------------------------------------- streaming candidates
+    {
+        let batches: Arc<Mutex<Vec<CandidateStreamBatch>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_batches = batches.clone();
+        let mut streamed = Engine::new();
+        check(streamed.initialize(&asset_dir), "stream init", line!());
+        streamed.set_script_mode(ScriptMode::Traditional);
+        streamed.set_candidate_stream_callback(Box::new(move |batch| {
+            sink_batches.lock().unwrap().push(batch);
+        }));
+        streamed.enable_candidate_streaming(&asset_dir);
+
+        let out = press(&mut streamed, b'1' as u32, false);
+        check(out.eaten, "stream first key eaten", line!());
+        let pending = streamed.get_window_state();
+        check(
+            pending.visible && pending.pending && pending.items.is_empty(),
+            "stream pending frame shown first",
+            line!(),
+        );
+
+        let mut saw_partial = false;
+        let mut final_state = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let ready: Vec<CandidateStreamBatch> = {
+                let mut queue = batches.lock().unwrap();
+                std::mem::take(&mut *queue)
+            };
+            for batch in ready {
+                if streamed.apply_stream_batch(batch) {
+                    let state = streamed.get_window_state();
+                    if state.pending {
+                        saw_partial = true;
+                        check(state.visible, "stream partial visible", line!());
+                    } else {
+                        final_state = Some(state);
+                    }
+                }
+            }
+            if final_state.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        check(saw_partial, "stream partial batch applied", line!());
+        check(final_state.is_some(), "stream final batch applied", line!());
+        if let Some(final_state) = final_state {
+            let mut sync = Engine::new();
+            check(sync.initialize(&asset_dir), "stream sync init", line!());
+            sync.set_script_mode(ScriptMode::Traditional);
+            press(&mut sync, b'1' as u32, false);
+            let expected = sync.get_window_state();
+            check(
+                final_state.items == expected.items,
+                "stream final matches sync candidate order",
+                line!(),
+            );
+        }
+
+        // A new key supersedes any in-flight query; stale batches must be ignored.
+        press(&mut streamed, b'U' as u32, false);
+        let second_pending = streamed.get_window_state();
+        check(
+            second_pending.visible
+                && second_pending.pending
+                && eq(&second_pending.title, "ㄅㄧ"),
+            "stream second key starts new pending query",
+            line!(),
+        );
+        let mut second_final = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let ready: Vec<CandidateStreamBatch> = {
+                let mut queue = batches.lock().unwrap();
+                std::mem::take(&mut *queue)
+            };
+            for batch in ready {
+                if streamed.apply_stream_batch(batch) {
+                    let state = streamed.get_window_state();
+                    if !state.pending {
+                        second_final = Some(state);
+                    }
+                }
+            }
+            if second_final.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Some(second_final) = second_final {
+            let mut sync = Engine::new();
+            check(sync.initialize(&asset_dir), "stream second sync init", line!());
+            sync.set_script_mode(ScriptMode::Traditional);
+            press(&mut sync, b'1' as u32, false);
+            press(&mut sync, b'U' as u32, false);
+            let expected = sync.get_window_state();
+            check(
+                eq(&second_final.title, "ㄅㄧ") && second_final.items == expected.items,
+                "stream second query matches sync order",
+                line!(),
+            );
+        } else {
+            check(false, "stream second query completed", line!());
+        }
+        streamed.shutdown();
+
+        // Committing before the worker replies must wait for complete ordering.
+        let quick_batches: Arc<Mutex<Vec<CandidateStreamBatch>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let quick_sink = quick_batches.clone();
+        let mut quick = Engine::new();
+        check(quick.initialize(&asset_dir), "stream quick init", line!());
+        quick.set_script_mode(ScriptMode::Traditional);
+        quick.set_candidate_stream_callback(Box::new(move |batch| {
+            quick_sink.lock().unwrap().push(batch);
+        }));
+        quick.enable_candidate_streaming(&asset_dir);
+        press(&mut quick, b'1' as u32, false);
+        let committed = press(&mut quick, VK_SPACE, false);
+        let mut sync = Engine::new();
+        check(sync.initialize(&asset_dir), "stream commit sync init", line!());
+        sync.set_script_mode(ScriptMode::Traditional);
+        press(&mut sync, b'1' as u32, false);
+        let expected_commit = press(&mut sync, VK_SPACE, false);
+        check(
+            committed.commit_text == expected_commit.commit_text
+                && !committed.commit_text.is_empty(),
+            "stream immediate commit uses full ranking",
+            line!(),
+        );
+        let stale: Vec<CandidateStreamBatch> = {
+            let mut queue = quick_batches.lock().unwrap();
+            std::mem::take(&mut *queue)
+        };
+        for batch in stale {
+            check(
+                !quick.apply_stream_batch(batch),
+                "stream stale batch rejected after sync commit",
+                line!(),
+            );
+        }
+        quick.shutdown();
     }
 
     let learned_file = app_data_root.join("Conime").join("zhuyin_learned.txt");

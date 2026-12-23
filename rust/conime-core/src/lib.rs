@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub const FORMAT_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 16;
@@ -129,10 +130,14 @@ pub fn trim_tones(text: &[u16]) -> &[u16] {
 /// The caller keeps the backing buffer alive and immutable for the lifetime of
 /// the engine. The engine itself owns only the derived rank tables and learning
 /// state.
+struct RankTables {
+    bmp: Vec<u16>,
+    non_bmp: Vec<(u32, u16)>,
+}
+
 pub struct Core<'a> {
     sections: [Section<'a>; SECTION_COUNT],
-    rank_bmp: Vec<u16>,
-    rank_non_bmp: Vec<(u32, u16)>,
+    ranks: OnceLock<RankTables>,
     learned: HashMap<Vec<u16>, Vec<u32>>,
     learning_enabled: bool,
     valid: bool,
@@ -142,8 +147,7 @@ impl<'a> Core<'a> {
     pub fn new(data: &'a [u8]) -> Option<Self> {
         let mut core = Core {
             sections: [Section::default(); SECTION_COUNT],
-            rank_bmp: Vec::new(),
-            rank_non_bmp: Vec::new(),
+            ranks: OnceLock::new(),
             learned: HashMap::new(),
             learning_enabled: true,
             valid: false,
@@ -277,25 +281,36 @@ impl<'a> Core<'a> {
             }
         }
 
-        self.rank_bmp = vec![NO_RANK; 65536];
-        self.rank_non_bmp.clear();
-        for index in 0..char_order.count as usize {
-            let code_point = read_u32_unchecked(char_order.data, index);
-            let rank = if index < NO_RANK as usize {
-                index as u16
-            } else {
-                NO_RANK
-            };
-            if code_point <= 0xFFFF {
-                self.rank_bmp[code_point as usize] = rank;
-            } else {
-                self.rank_non_bmp.push((code_point, rank));
-            }
-        }
-        self.rank_non_bmp.sort_unstable_by_key(|&(code_point, _)| code_point);
-
+        let _ = char_order;
         self.valid = true;
         true
+    }
+
+    fn rank_tables(&self) -> &RankTables {
+        self.ranks.get_or_init(|| {
+            let char_order = self.sections[CHAR_ORDER];
+            let mut tables = RankTables {
+                bmp: vec![NO_RANK; 65536],
+                non_bmp: Vec::new(),
+            };
+            for index in 0..char_order.count as usize {
+                let code_point = read_u32_unchecked(char_order.data, index);
+                let rank = if index < NO_RANK as usize {
+                    index as u16
+                } else {
+                    NO_RANK
+                };
+                if code_point <= 0xFFFF {
+                    tables.bmp[code_point as usize] = rank;
+                } else {
+                    tables.non_bmp.push((code_point, rank));
+                }
+            }
+            tables
+                .non_bmp
+                .sort_unstable_by_key(|&(code_point, _)| code_point);
+            tables
+        })
     }
 
     #[inline]
@@ -310,20 +325,21 @@ impl<'a> Core<'a> {
 
     #[inline]
     fn rank_of(&self, code_point: u32) -> i32 {
+        let tables = self.rank_tables();
         if code_point <= 0xFFFF {
-            let rank = self.rank_bmp[code_point as usize];
+            let rank = tables.bmp[code_point as usize];
             if rank == NO_RANK {
                 UNKNOWN_RANK
             } else {
                 rank as i32
             }
         } else {
-            match self
-                .rank_non_bmp
+            match tables
+                .non_bmp
                 .binary_search_by_key(&code_point, |&(key, _)| key)
             {
                 Ok(index) => {
-                    let rank = self.rank_non_bmp[index].1;
+                    let rank = tables.non_bmp[index].1;
                     if rank == NO_RANK {
                         UNKNOWN_RANK
                     } else {
@@ -389,25 +405,37 @@ impl<'a> Core<'a> {
         }
     }
 
-    pub fn candidates(&self, prefix: &[u16], traditional: bool) -> Vec<u32> {
+    fn sorted_points(map: &HashMap<u32, (i32, u32)>) -> Vec<u32> {
+        let mut items: Vec<(u32, (i32, u32))> = map
+            .iter()
+            .map(|(&code_point, &score)| (code_point, score))
+            .collect();
+        items.sort_unstable_by(|left, right| {
+            left.1 .0.cmp(&right.1 .0).then(left.1 .1.cmp(&right.1 .1))
+        });
+        items.into_iter().map(|(code_point, _)| code_point).collect()
+    }
+
+    fn scored_candidates(
+        &self,
+        prefix: &[u16],
+        traditional: bool,
+        learned: Option<&HashMap<Vec<u16>, Vec<u32>>>,
+        mut emit: Option<&mut dyn FnMut(&[u32], bool) -> bool>,
+    ) -> Vec<u32> {
         if !self.valid || prefix.is_empty() {
             return Vec::new();
         }
         let typed_length = prefix.len();
         let symbols = trim_tones(prefix);
-        let learned = if self.learning_enabled {
-            self.learned.get(symbols).filter(|chars| !chars.is_empty())
-        } else {
-            None
-        };
-
-        let mut exact: HashMap<u32, (i32, u32)> = HashMap::with_capacity(2048);
-        let mut extended: HashMap<u32, (i32, u32)> = HashMap::with_capacity(2048);
-        let mut sequence = 0u32;
+        let learned_chars = learned
+            .and_then(|map| map.get(symbols))
+            .filter(|chars| !chars.is_empty());
 
         let syllables = self.sections[SYLLABLES];
         let key_data = self.key_data();
-        let candidate_data = self.candidate_data();
+        let mut exact_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut extended_ranges: Vec<(usize, usize)> = Vec::new();
         for index in 0..syllables.count as usize {
             let base = index * SYLLABLE_ENTRY_SIZE;
             let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
@@ -430,38 +458,109 @@ impl<'a> Core<'a> {
                     break;
                 }
             }
-            let target = if only_tones { &mut exact } else { &mut extended };
-
-            for unit in 0..cand_len {
-                let code_point = read_u32_unchecked(candidate_data, cand_off + unit);
-                if !self.is_display(code_point, traditional) {
-                    continue;
-                }
-                let score = if let Some(learned_chars) = learned {
-                    let mut value = UNKNOWN_RANK;
-                    for (learned_index, &learned_cp) in learned_chars.iter().enumerate() {
-                        if learned_cp == code_point {
-                            value = -1000 + learned_index as i32;
-                            break;
-                        }
-                    }
-                    if value == UNKNOWN_RANK {
-                        value = self.rank_of(code_point);
-                    }
-                    value
-                } else {
-                    self.rank_of(code_point)
-                };
-                Self::add_score(target, &mut sequence, code_point, score);
+            if only_tones {
+                exact_ranges.push((cand_off, cand_len));
+            } else {
+                extended_ranges.push((cand_off, cand_len));
             }
         }
 
-        let chosen = if exact.is_empty() { extended } else { exact };
-        let mut items: Vec<(u32, (i32, u32))> = chosen.into_iter().collect();
-        items.sort_unstable_by(|left, right| {
-            left.1 .0.cmp(&right.1 .0).then(left.1 .1.cmp(&right.1 .1))
-        });
-        items.into_iter().map(|(code_point, _)| code_point).collect()
+        let chosen = if exact_ranges.is_empty() {
+            extended_ranges
+        } else {
+            exact_ranges
+        };
+        if chosen.is_empty() {
+            if let Some(callback) = emit.as_deref_mut() {
+                callback(&[], true);
+            }
+            return Vec::new();
+        }
+
+        let candidate_data = self.candidate_data();
+        let mut map: HashMap<u32, (i32, u32)> = HashMap::with_capacity(2048);
+        let mut sequence = 0u32;
+        let chunk_size = if emit.is_some() && chosen.len() > 1 {
+            ((chosen.len() + 3) / 4).max(1)
+        } else {
+            chosen.len()
+        };
+        let mut final_points = Vec::new();
+        let mut processed = 0usize;
+        for chunk in chosen.chunks(chunk_size) {
+            for &(cand_off, cand_len) in chunk {
+                for unit in 0..cand_len {
+                    let code_point = read_u32_unchecked(candidate_data, cand_off + unit);
+                    if !self.is_display(code_point, traditional) {
+                        continue;
+                    }
+                    let score = if let Some(learned_chars) = learned_chars {
+                        let mut value = UNKNOWN_RANK;
+                        for (learned_index, &learned_cp) in learned_chars.iter().enumerate() {
+                            if learned_cp == code_point {
+                                value = -1000 + learned_index as i32;
+                                break;
+                            }
+                        }
+                        if value == UNKNOWN_RANK {
+                            value = self.rank_of(code_point);
+                        }
+                        value
+                    } else {
+                        self.rank_of(code_point)
+                    };
+                    Self::add_score(&mut map, &mut sequence, code_point, score);
+                }
+            }
+            processed += chunk.len();
+            let is_last = processed >= chosen.len();
+            if let Some(callback) = emit.as_deref_mut() {
+                let snapshot = Self::sorted_points(&map);
+                let keep_going = callback(&snapshot, is_last);
+                if is_last {
+                    final_points = snapshot;
+                } else if !keep_going {
+                    return snapshot;
+                }
+            } else if is_last {
+                final_points = Self::sorted_points(&map);
+            }
+        }
+        final_points
+    }
+
+    pub fn candidates(&self, prefix: &[u16], traditional: bool) -> Vec<u32> {
+        let learned = if self.learning_enabled {
+            Some(&self.learned)
+        } else {
+            None
+        };
+        self.scored_candidates(prefix, traditional, learned, None)
+    }
+
+    pub fn candidates_with_learned(
+        &self,
+        prefix: &[u16],
+        traditional: bool,
+        learned: Option<&HashMap<Vec<u16>, Vec<u32>>>,
+    ) -> Vec<u32> {
+        self.scored_candidates(prefix, traditional, learned, None)
+    }
+
+    /// Streams progressively sorted candidate snapshots. The callback receives
+    /// partial sorted results (final = false) followed by the complete sorted
+    /// list (final = true). Returning false from the callback cancels early.
+    pub fn candidates_progressive_with_learned<F>(
+        &self,
+        prefix: &[u16],
+        traditional: bool,
+        learned: Option<&HashMap<Vec<u16>, Vec<u32>>>,
+        mut emit: F,
+    ) -> Vec<u32>
+    where
+        F: FnMut(&[u32], bool) -> bool,
+    {
+        self.scored_candidates(prefix, traditional, learned, Some(&mut emit))
     }
 
     pub fn all_candidates(&self) -> Vec<u32> {
@@ -475,6 +574,58 @@ impl<'a> Core<'a> {
             out.push(read_u32_unchecked(data, index));
         }
         out
+    }
+
+    /// Fast check whether a prefix yields at least one displayable candidate.
+    pub fn has_candidates(&self, prefix: &[u16], traditional: bool) -> bool {
+        if !self.valid || prefix.is_empty() {
+            return false;
+        }
+        let typed_length = prefix.len();
+        let syllables = self.sections[SYLLABLES];
+        let key_data = self.key_data();
+        let mut exact_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut extended_ranges: Vec<(usize, usize)> = Vec::new();
+        for index in 0..syllables.count as usize {
+            let base = index * SYLLABLE_ENTRY_SIZE;
+            let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
+            let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
+            let cand_off = read_u32(syllables.data, base + 8).unwrap_or(0) as usize;
+            let cand_len = read_u32(syllables.data, base + 12).unwrap_or(0) as usize;
+            if key_len < typed_length {
+                continue;
+            }
+            if !prefix_match(key_data, key_off, prefix, typed_length) {
+                continue;
+            }
+            let mut only_tones = true;
+            for unit in typed_length..key_len {
+                if !is_tone(read_u16_unchecked(key_data, key_off + unit)) {
+                    only_tones = false;
+                    break;
+                }
+            }
+            if only_tones {
+                exact_ranges.push((cand_off, cand_len));
+            } else {
+                extended_ranges.push((cand_off, cand_len));
+            }
+        }
+        let chosen = if exact_ranges.is_empty() {
+            extended_ranges
+        } else {
+            exact_ranges
+        };
+        let candidate_data = self.candidate_data();
+        for (cand_off, cand_len) in chosen {
+            for unit in 0..cand_len {
+                let code_point = read_u32_unchecked(candidate_data, cand_off + unit);
+                if self.is_display(code_point, traditional) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn is_prefix(&self, prefix: &[u16]) -> bool {

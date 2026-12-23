@@ -10,7 +10,7 @@
 <p align="center"><sub>注音输入 · 全部候选分页 · 本地离线语音</sub></p>
 
 - 包名：`com.conime.ime`
-- 当前版本：`1.2.2`（`versionCode 13`）
+- 当前版本：`1.2.4`（`versionCode 15`）
 - 最低系统：Android 8.0（API 26），目标 API 36
 - 仅打包 `arm64-v8a`；除内嵌的 sherpa-onnx 本地语音识别外，不依赖第三方输入法或云服务
 
@@ -109,7 +109,7 @@
 
 启用状态、切换输入法、麦克风权限、中文简繁模式四选一、键盘高度调节（70%–140%）、常用字自动提前、语音输入开关（默认关闭）、试用输入框。
 
-## 架构与性能（v1.2.2）
+## 架构与性能（v1.2.4）
 
 - 注音候选、英文联想、简繁过滤与转换都在 Rust native 核心（`rust/conime-core` + JNI 桥 `rust/conime-jni`）中完成；字典从 APK 内的 `conime_core.bin` 直接 mmap，冷启动不再解析文本或构建 Kotlin HashMap。
 - Windows 版与 Android 共用 `rust/conime-core`，其余 TSF 稳定壳、可热重载实现 DLL、设置界面、托盘与测试位于同一 Rust workspace（`rust/conime-com` / `conime-config` / `conime-engine` / `conime-ui` / `conime-tsf-impl` / `conime-tsf` / `conime-settings` / `conime-tray` / `conime-win-tests`）；旧 C++ 源码已全部移除。
@@ -130,7 +130,7 @@
 | 键盘重排 + 绘制 200 次 | 254.3 ms | 160 ms |
 | 展开候选面板 100 次 | 2,486.3 ms | 384 ms |
 
-v1.2.1 将 Android native 核心与 Windows TSF 壳/实现 DLL、设置和托盘全部从 C++17 迁移到 Rust；v1.2.2 调整 Windows 长按输入模式的候选顺序，将注音/声调放到最后（例如长按 `,` 键依次为 `，`、`＜`、`ㄝ`）。Android 侧行为保持不变：Android 差分测试 74,372 项全部通过（0 差异）；OnePlus 7 Pro 实测冷启动约 51 ms，四种模式候选平均约 1.5 / 1.0 / 0.85 / 0.59 ms，`toOutput` 20,000 次约 56 ms，关闭语音时进程 PSS 约 48 MB，与 v1.2.0 持平或略优；Windows 侧 `windows\build.ps1 -Test` 的 `engine_tests` 与 `com_smoke` 全部通过，并生成 `Conime-1.2.2-x64.msi`。
+v1.2.1 将 Android native 核心与 Windows TSF 壳/实现 DLL、设置和托盘全部从 C++17 迁移到 Rust；v1.2.2 调整 Windows 长按输入模式的候选顺序，将注音/声调放到最后（例如长按 `,` 键依次为 `，`、`＜`、`ㄝ`）；v1.2.4 优化 Windows 冷启动（延迟虚拟键盘与字体预热、按真实 DPI 建字体、后台拉起托盘）并把候选查词改为后台流式分批填充，候选窗先显示首帧。Android 侧行为保持不变：Android 差分测试 74,372 项全部通过（0 差异）；OnePlus 7 Pro 实测冷启动约 51 ms，四种模式候选平均约 1.5 / 1.0 / 0.85 / 0.59 ms，`toOutput` 20,000 次约 56 ms，关闭语音时进程 PSS 约 48 MB，与 v1.2.0 持平或略优；Windows 侧 `windows\build.ps1 -Test` 的 `engine_tests` 与 `com_smoke` 全部通过，并生成 `Conime-1.2.2-x64.msi`。
 
 调试构建内置差分测试与基准（不进入 release）：
 

@@ -37,9 +37,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub const VIRTUAL_KEY_COLOR_COUNT: i32 = 7;
 
 const FADE_TIMER_ID: usize = 1;
-const FADE_TIMER_INTERVAL_MS: u32 = 8;
-const WINDOW_SHOW_DURATION_MS: f64 = 140.0;
-const WINDOW_HIDE_DURATION_MS: f64 = 100.0;
+const FADE_TIMER_INTERVAL_MS: u32 = 4;
+const WINDOW_SHOW_DURATION_MS: f64 = 55.0;
+const WINDOW_HIDE_DURATION_MS: f64 = 40.0;
 const KEY_ANIM_DURATION_MS: f64 = 120.0;
 const ARROW_ANIM_DURATION_MS: f64 = 140.0;
 

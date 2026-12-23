@@ -2,17 +2,25 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::cell::{Cell, UnsafeCell};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use conime_com::*;
 use conime_config as config;
-use conime_engine::{local_index_for_badge, Engine, EngineOutcome, KeyInput, WindowState};
-use conime_ui::{Attachment, CandidateWindow, VirtualKeyboard, WindowJoinEdge};
+use conime_engine::{
+    local_index_for_badge, CandidateStreamBatch, Engine, EngineOutcome, KeyInput, WindowState,
+};
+use conime_ui::{
+    prewarm_candidate_font, Attachment, CandidateWindow, VirtualKeyboard, WindowJoinEdge,
+    CANDIDATE_STREAM_MESSAGE,
+};
 use windows_sys::core::{GUID, HRESULT};
-use windows_sys::Win32::Foundation::{BOOL, HMODULE, LPARAM, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleExW,
@@ -20,7 +28,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible, PostMessageW};
 
 const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
@@ -53,6 +61,8 @@ const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
 
 static LIVE_OBJECTS: AtomicI32 = AtomicI32::new(0);
 static MODULE_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static TRAY_ENSURE_STARTED: AtomicBool = AtomicBool::new(false);
+static FONT_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn is_shift_key(vk: u32) -> bool {
     vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT
@@ -206,6 +216,9 @@ struct Inner {
     long_press_vk: u32,
     long_press_input: KeyInput,
     badge_held_vk: u32,
+    stream_queue: Arc<Mutex<VecDeque<CandidateStreamBatch>>>,
+    tray_thread: Option<JoinHandle<()>>,
+    prewarm_thread: Option<JoinHandle<()>>,
 }
 
 impl Inner {
@@ -238,6 +251,9 @@ impl Inner {
             long_press_vk: 0,
             long_press_input: KeyInput::default(),
             badge_held_vk: 0,
+            stream_queue: Arc::new(Mutex::new(VecDeque::new())),
+            tray_thread: None,
+            prewarm_thread: None,
         }
     }
 
@@ -338,7 +354,6 @@ impl Inner {
             self.deactivate();
             return E_FAIL;
         }
-        self.keyboard.create(module as *mut c_void);
 
         let owner = self.owner as usize;
         self.window.set_settings_changed_callback(Box::new(move || unsafe {
@@ -385,7 +400,52 @@ impl Inner {
             inner.on_item_clicked(index);
         }));
 
-        config::ensure_tray_running();
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        self.stream_queue = queue.clone();
+        let hwnd_value = self.window.hwnd() as usize;
+        self.engine
+            .set_candidate_stream_callback(Box::new(move |batch| {
+                if let Ok(mut pending) = queue.lock() {
+                    pending.push_back(batch);
+                    while pending.len() > 32 {
+                        pending.pop_front();
+                    }
+                }
+                unsafe {
+                    PostMessageW(hwnd_value as HWND, CANDIDATE_STREAM_MESSAGE, 0, 0);
+                }
+            }));
+        self.engine.enable_candidate_streaming(&assets);
+        self.window.set_stream_update_callback(Box::new(move || unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.drain_candidate_stream();
+        }));
+
+        if !TRAY_ENSURE_STARTED.swap(true, Ordering::Relaxed) {
+            if let Ok(join) = std::thread::Builder::new()
+                .name("conime-tray-ensure".to_string())
+                .spawn(|| {
+                    let _ = config::ensure_tray_running();
+                })
+            {
+                self.tray_thread = Some(join);
+            }
+        }
+        if !FONT_PREWARM_STARTED.swap(true, Ordering::Relaxed) {
+            let dpi = unsafe { GetDpiForWindow(self.window.hwnd()) } as i32;
+            if let Ok(join) = std::thread::Builder::new()
+                .name("conime-font-prewarm".to_string())
+                .spawn(move || {
+                    prewarm_candidate_font(dpi);
+                })
+            {
+                self.prewarm_thread = Some(join);
+            }
+        }
 
         self.active = true;
         self.refresh_context_from_focus();
@@ -428,9 +488,21 @@ impl Inner {
         self.keyboard.hide();
         self.keyboard.reset_highlights();
         self.window.set_join_edge(WindowJoinEdge::None);
+        self.engine.shutdown();
+        if let Ok(mut queue) = self.stream_queue.lock() {
+            queue.clear();
+        }
+        if let Some(join) = self.tray_thread.take() {
+            let _ = join.join();
+        }
+        // Allow the next activation (possibly in another application) to
+        // ensure the tray process is still alive, without blocking this call.
+        TRAY_ENSURE_STARTED.store(false, Ordering::Relaxed);
+        if let Some(join) = self.prewarm_thread.take() {
+            let _ = join.join();
+        }
         self.keyboard.destroy();
         self.window.destroy();
-        self.engine.shutdown();
         unsafe {
             release_slot(&mut self.thread_mgr);
         }
@@ -1354,14 +1426,43 @@ impl Inner {
         self.update_virtual_keyboard(&state);
     }
 
-    fn update_virtual_keyboard(&mut self, state: &WindowState) {
-        if self.keyboard.hwnd().is_null() {
+    fn drain_candidate_stream(&mut self) {
+        if !self.active {
+            if let Ok(mut queue) = self.stream_queue.lock() {
+                queue.clear();
+            }
             return;
         }
+        let mut changed = false;
+        loop {
+            let next = match self.stream_queue.lock() {
+                Ok(mut queue) => queue.pop_front(),
+                Err(_) => None,
+            };
+            let Some(batch) = next else { break };
+            if self.engine.apply_stream_batch(batch) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.update_candidate_window();
+        }
+    }
+
+    fn update_virtual_keyboard(&mut self, state: &WindowState) {
         if !config::load_show_virtual_keyboard() {
-            self.keyboard.hide();
+            if !self.keyboard.hwnd().is_null() {
+                self.keyboard.hide();
+            }
             self.window.set_join_edge(WindowJoinEdge::None);
             return;
+        }
+        if self.keyboard.hwnd().is_null() {
+            let module = unsafe { module_handle() };
+            if !self.keyboard.create(module as *mut c_void) {
+                self.window.set_join_edge(WindowJoinEdge::None);
+                return;
+            }
         }
         let mut candidate = RECT {
             left: 0,

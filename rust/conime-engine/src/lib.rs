@@ -5,6 +5,10 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use conime_config as config;
 use conime_core::Core;
@@ -97,6 +101,27 @@ pub struct WindowState {
     pub selected: i32,
     pub page_start: i32,
     pub item_count: i32,
+    /// True while the grid frame is shown before streamed candidates arrive.
+    pub pending: bool,
+}
+
+/// Progressive candidate snapshot emitted by the background query worker.
+#[derive(Clone, Debug)]
+pub struct CandidateStreamBatch {
+    pub query_id: u64,
+    pub items: Vec<Vec<u16>>,
+    pub final_result: bool,
+}
+
+type LearnedPoints = HashMap<Vec<u16>, Vec<u32>>;
+type CandidateStreamSink = Arc<dyn Fn(CandidateStreamBatch) + Send + Sync>;
+
+struct StreamRequest {
+    query_id: u64,
+    prefix: Vec<u16>,
+    traditional: bool,
+    learned: Option<Arc<LearnedPoints>>,
+    sink: CandidateStreamSink,
 }
 
 struct MappedCore {
@@ -128,6 +153,57 @@ impl Drop for MappedCore {
                 CloseHandle(self.file);
             }
             self.file = INVALID_HANDLE_VALUE;
+        }
+    }
+}
+
+fn map_core_file(path: &Path) -> Option<MappedCore> {
+    let mut path_w = to_u16(&path.to_string_lossy());
+    path_w.push(0);
+    unsafe {
+        let file = CreateFileW(
+            path_w.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        );
+        if file == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut size: i64 = 0;
+        if GetFileSizeEx(file, &mut size) == 0 || size <= 0 || size > 64 * 1024 * 1024 {
+            CloseHandle(file);
+            return None;
+        }
+        let mapping = CreateFileMappingW(file, ptr::null(), PAGE_READONLY, 0, 0, ptr::null());
+        if mapping.is_null() {
+            CloseHandle(file);
+            return None;
+        }
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        if view.Value.is_null() {
+            CloseHandle(mapping);
+            CloseHandle(file);
+            return None;
+        }
+        let slice: &'static [u8] =
+            std::slice::from_raw_parts(view.Value as *const u8, size as usize);
+        match Core::new(slice) {
+            Some(core) => Some(MappedCore {
+                core: Some(core),
+                view: view.Value,
+                mapping,
+                file,
+            }),
+            None => {
+                UnmapViewOfFile(view);
+                CloseHandle(mapping);
+                CloseHandle(file);
+                None
+            }
         }
     }
 }
@@ -340,8 +416,17 @@ pub struct Engine {
     symbol_nav_active: bool,
 
     learned: HashMap<Vec<u16>, LearnedEntry>,
+    learned_snapshot: Arc<LearnedPoints>,
     learn_sequence: u64,
     learning_enabled: bool,
+    symbols_loaded: bool,
+
+    stream_tx: Option<Sender<StreamRequest>>,
+    stream_join: Option<JoinHandle<()>>,
+    stream_latest_id: Arc<AtomicU64>,
+    stream_query_id: u64,
+    stream_pending: bool,
+    stream_sink: Option<CandidateStreamSink>,
 }
 
 impl Default for Engine {
@@ -377,8 +462,16 @@ impl Engine {
             symbol_selected: 0,
             symbol_nav_active: false,
             learned: HashMap::new(),
+            learned_snapshot: Arc::new(HashMap::new()),
             learn_sequence: 0,
             learning_enabled: true,
+            symbols_loaded: false,
+            stream_tx: None,
+            stream_join: None,
+            stream_latest_id: Arc::new(AtomicU64::new(0)),
+            stream_query_id: 0,
+            stream_pending: false,
+            stream_sink: None,
         }
     }
 
@@ -389,7 +482,8 @@ impl Engine {
             self.shutdown();
             return false;
         }
-        self.load_symbols();
+        self.symbols_loaded = false;
+        self.symbols.clear();
         if let Some(app_data) = std::env::var_os("APPDATA") {
             let mut dir = PathBuf::from(app_data);
             dir.push("Conime");
@@ -405,6 +499,12 @@ impl Engine {
     }
 
     pub fn shutdown(&mut self) {
+        self.invalidate_stream_query();
+        self.stream_tx = None;
+        self.stream_sink = None;
+        if let Some(join) = self.stream_join.take() {
+            let _ = join.join();
+        }
         self.mapped = None;
         self.initialized = false;
         self.buffer.clear();
@@ -416,68 +516,196 @@ impl Engine {
         self.long_press_vk = 0;
         self.long_press_selected = 0;
         self.learned.clear();
+        self.learned_snapshot = Arc::new(HashMap::new());
         self.learn_sequence = 0;
         self.symbols_open = false;
+        self.symbols_loaded = false;
+    }
+
+    /// Starts a background candidate query worker. The worker maps its own
+    /// read-only view of the dictionary so the UI thread never blocks on
+    /// candidate ranking and can paint the popup frame first.
+    pub fn enable_candidate_streaming(&mut self, asset_dir: &Path) {
+        if self.stream_tx.is_some() {
+            return;
+        }
+        let mut path = asset_dir.to_path_buf();
+        path.push("conime_core.bin");
+        let (sender, receiver) = channel::<StreamRequest>();
+        let latest = self.stream_latest_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name("conime-candidates".to_string())
+            .spawn(move || {
+                let Some(mapped) = map_core_file(&path) else {
+                    return;
+                };
+                let Some(core) = mapped.core.as_ref() else {
+                    return;
+                };
+                // Warm the rank tables and candidate data pages off the UI thread.
+                let warm: Vec<u16> = "ㄅ".encode_utf16().collect();
+                let _ = core.candidates(&warm, true);
+                while let Ok(request) = receiver.recv() {
+                    if request.query_id != latest.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let learned = request.learned.clone();
+                    let traditional = request.traditional;
+                    let prefix = request.prefix;
+                    let sink = request.sink;
+                    let query_id = request.query_id;
+                    core.candidates_progressive_with_learned(
+                        &prefix,
+                        traditional,
+                        learned.as_deref(),
+                        |points, final_result| {
+                            if query_id != latest.load(Ordering::Relaxed) {
+                                return false;
+                            }
+                            let mut items = Vec::with_capacity(points.len());
+                            for &code_point in points {
+                                let mut text = Vec::new();
+                                append_code_point(&mut text, code_point);
+                                items.push(text);
+                            }
+                            sink(CandidateStreamBatch {
+                                query_id,
+                                items,
+                                final_result,
+                            });
+                            true
+                        },
+                    );
+                }
+            });
+        if let Ok(join) = spawned {
+            self.stream_tx = Some(sender);
+            self.stream_join = Some(join);
+        }
+    }
+
+    pub fn set_candidate_stream_callback(
+        &mut self,
+        callback: Box<dyn Fn(CandidateStreamBatch) + Send + Sync>,
+    ) {
+        self.stream_sink = Some(Arc::from(callback));
+    }
+
+    fn invalidate_stream_query(&mut self) {
+        self.stream_query_id = self.stream_query_id.wrapping_add(1);
+        self.stream_latest_id
+            .store(self.stream_query_id, Ordering::Relaxed);
+        self.stream_pending = false;
+    }
+
+    fn begin_stream_query(&mut self, next: &[u16]) -> bool {
+        let Some(sender) = self.stream_tx.as_ref() else {
+            return false;
+        };
+        let Some(sink) = self.stream_sink.clone() else {
+            return false;
+        };
+        if self.mapped.as_ref().and_then(|m| m.core.as_ref()).is_none() || next.is_empty() {
+            return false;
+        }
+        self.stream_query_id = self.stream_query_id.wrapping_add(1);
+        let query_id = self.stream_query_id;
+        self.stream_latest_id.store(query_id, Ordering::Relaxed);
+        let learned = if self.learning_enabled {
+            Some(self.learned_snapshot.clone())
+        } else {
+            None
+        };
+        let request = StreamRequest {
+            query_id,
+            prefix: next.to_vec(),
+            traditional: is_display_traditional(self.script_mode),
+            learned,
+            sink,
+        };
+        if sender.send(request).is_err() {
+            return false;
+        }
+        self.buffer = next.to_vec();
+        self.candidates.clear();
+        self.selected = 0;
+        self.page = 0;
+        self.nav_active = false;
+        self.stream_pending = true;
+        true
+    }
+
+    pub fn apply_stream_batch(&mut self, batch: CandidateStreamBatch) -> bool {
+        if !self.stream_pending || batch.query_id != self.stream_query_id {
+            return false;
+        }
+        self.candidates = batch.items;
+        if batch.final_result {
+            self.stream_pending = false;
+        }
+        if self.selected >= self.candidates.len() {
+            self.selected = 0;
+            self.page = 0;
+        }
+        true
+    }
+
+    pub fn is_stream_pending(&self) -> bool {
+        self.stream_pending
+    }
+
+    /// Makes sure sync engine logic (commit, navigation, tone edits) always
+    /// observes the complete candidate list even if a streamed query is still
+    /// in flight.
+    fn ensure_candidates_ready(&mut self) {
+        if !self.stream_pending {
+            return;
+        }
+        self.invalidate_stream_query();
+        self.candidates.clear();
+        if self.buffer.is_empty() {
+            return;
+        }
+        let points = match self.mapped.as_ref().and_then(|m| m.core.as_ref()) {
+            Some(core) => core.candidates(&self.buffer, is_display_traditional(self.script_mode)),
+            None => return,
+        };
+        let mut updated = Vec::with_capacity(points.len());
+        for point in points {
+            let mut text = Vec::new();
+            append_code_point(&mut text, point);
+            updated.push(text);
+        }
+        self.candidates = updated;
+        if self.candidates.is_empty() {
+            self.selected = 0;
+            self.page = 0;
+        } else if self.selected >= self.candidates.len() {
+            self.selected = 0;
+        }
     }
 
     fn load_core(&mut self) -> bool {
         let mut path = self.asset_dir.clone();
         path.push("conime_core.bin");
-        let mut path_w = to_u16(&path.to_string_lossy());
-        path_w.push(0);
-        unsafe {
-            let file = CreateFileW(
-                path_w.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                ptr::null_mut(),
-            );
-            if file == INVALID_HANDLE_VALUE {
-                return false;
+        match map_core_file(&path) {
+            Some(mapped) => {
+                self.mapped = Some(mapped);
+                true
             }
-            let mut size: i64 = 0;
-            if GetFileSizeEx(file, &mut size) == 0 || size <= 0 || size > 64 * 1024 * 1024 {
-                CloseHandle(file);
-                return false;
-            }
-            let mapping = CreateFileMappingW(file, ptr::null(), PAGE_READONLY, 0, 0, ptr::null());
-            if mapping.is_null() {
-                CloseHandle(file);
-                return false;
-            }
-            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-            if view.Value.is_null() {
-                CloseHandle(mapping);
-                CloseHandle(file);
-                return false;
-            }
-            let slice: &'static [u8] =
-                std::slice::from_raw_parts(view.Value as *const u8, size as usize);
-            match Core::new(slice) {
-                Some(core) => {
-                    self.mapped = Some(MappedCore {
-                        core: Some(core),
-                        view: view.Value,
-                        mapping,
-                        file,
-                    });
-                    true
-                }
-                None => {
-                    UnmapViewOfFile(view);
-                    CloseHandle(mapping);
-                    CloseHandle(file);
-                    false
-                }
-            }
+            None => false,
+        }
+    }
+
+    fn ensure_symbols_loaded(&mut self) {
+        if !self.symbols_loaded {
+            self.load_symbols();
         }
     }
 
     fn load_symbols(&mut self) {
         self.symbols.clear();
+        self.symbols_loaded = true;
         let mut path = self.asset_dir.clone();
         path.push("symbols.txt");
         let Ok(bytes) = fs::read(path) else { return; };
@@ -523,8 +751,42 @@ impl Engine {
         out
     }
 
+    fn decode_learned_points(text: &[u16]) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut index = 0usize;
+        while index < text.len() {
+            let mut code_point = u32::from(text[index]);
+            if (0xD800..=0xDBFF).contains(&code_point) && index + 1 < text.len() {
+                let low = u32::from(text[index + 1]);
+                if (0xDC00..=0xDFFF).contains(&low) {
+                    code_point = 0x10000 + ((code_point - 0xD800) << 10) + (low - 0xDC00);
+                    index += 1;
+                }
+            }
+            out.push(code_point);
+            index += 1;
+        }
+        out
+    }
+
+    fn rebuild_learned_snapshot(&mut self) {
+        let mut snapshot: LearnedPoints = HashMap::with_capacity(self.learned.len());
+        for (key, entry) in &self.learned {
+            if key.is_empty() || entry.chars.is_empty() {
+                continue;
+            }
+            let ordered = Self::learned_chars(entry);
+            let points = Self::decode_learned_points(&ordered);
+            if !points.is_empty() {
+                snapshot.insert(key.clone(), points);
+            }
+        }
+        self.learned_snapshot = Arc::new(snapshot);
+    }
+
     fn load_learned(&mut self) {
         self.learned.clear();
+        self.learned_snapshot = Arc::new(HashMap::new());
         self.learn_sequence = 0;
         let Some(path) = self.learned_path.clone() else { return; };
         let Ok(bytes) = fs::read(path) else { return; };
@@ -601,6 +863,7 @@ impl Engine {
                 }
             }
         }
+        self.rebuild_learned_snapshot();
     }
 
     fn load_script_mode(&mut self) {
@@ -846,12 +1109,23 @@ impl Engine {
         if self.mapped.as_ref().and_then(|m| m.core.as_ref()).is_none() || next.is_empty() {
             return false;
         }
-        let points = {
+        let traditional = is_display_traditional(self.script_mode);
+        let streaming = self.stream_tx.is_some() && self.stream_sink.is_some();
+        {
             let core = self.mapped.as_ref().and_then(|m| m.core.as_ref()).unwrap();
             if require_prefix && !core.is_prefix(&next) {
                 return false;
             }
-            core.candidates(&next, is_display_traditional(self.script_mode))
+            if require_candidates && streaming && !core.has_candidates(&next, traditional) {
+                return false;
+            }
+        }
+        if streaming && self.begin_stream_query(&next) {
+            return true;
+        }
+        let points = {
+            let core = self.mapped.as_ref().and_then(|m| m.core.as_ref()).unwrap();
+            core.candidates(&next, traditional)
         };
         if require_candidates && points.is_empty() {
             return false;
@@ -862,6 +1136,7 @@ impl Engine {
             append_code_point(&mut text, point);
             updated.push(text);
         }
+        self.invalidate_stream_query();
         self.buffer = next;
         self.candidates = updated;
         self.selected = 0;
@@ -881,6 +1156,7 @@ impl Engine {
     }
 
     fn clear_composition(&mut self) {
+        self.invalidate_stream_query();
         self.buffer.clear();
         self.symbol_keys.clear();
         self.candidates.clear();
@@ -970,10 +1246,12 @@ impl Engine {
         if let Some(core) = self.mapped.as_mut().and_then(|m| m.core.as_mut()) {
             core.set_learned(&key, &ordered);
         }
+        self.rebuild_learned_snapshot();
         self.save_learned();
     }
 
     fn finalize_current(&mut self) -> Vec<u16> {
+        self.ensure_candidates_ready();
         let display = self.current_display_candidate();
         if display.is_empty() {
             self.clear_composition();
@@ -1124,6 +1402,7 @@ impl Engine {
     }
 
     fn open_symbols(&mut self) {
+        self.ensure_symbols_loaded();
         self.symbols_open = true;
         self.symbol_page = 0;
         self.symbol_selected = 0;
@@ -1193,7 +1472,8 @@ impl Engine {
     }
 
     fn has_visible_grid(&self) -> bool {
-        self.symbols_open || (!self.buffer.is_empty() && !self.candidates.is_empty())
+        self.symbols_open
+            || (!self.buffer.is_empty() && (!self.candidates.is_empty() || self.stream_pending))
     }
 
     fn is_digit_key(vk: u32) -> bool {
@@ -1272,6 +1552,7 @@ impl Engine {
         if local_index < 0 || local_index >= PAGE_SIZE {
             return out;
         }
+        self.ensure_candidates_ready();
         if self.symbols_open {
             let total = self.symbols.len() as i32;
             let index = self.symbol_page * PAGE_SIZE + local_index;
@@ -1306,6 +1587,24 @@ impl Engine {
         let mut out = EngineOutcome::default();
         if input.ctrl || input.alt {
             return out;
+        }
+        let needs_complete_candidates = input.vk == VK_TAB
+            || matches!(
+                input.vk,
+                VK_LEFT
+                    | VK_RIGHT
+                    | VK_UP
+                    | VK_DOWN
+                    | VK_PRIOR
+                    | VK_NEXT
+                    | VK_OEM_MINUS
+                    | VK_OEM_PLUS
+                    | VK_SPACE
+                    | VK_RETURN
+            )
+            || (input.shift && Self::is_digit_key(input.vk));
+        if self.stream_pending && needs_complete_candidates && !self.buffer.is_empty() {
+            self.ensure_candidates_ready();
         }
 
         if input.shift && Self::is_digit_key(input.vk) && self.has_visible_grid() {
@@ -1420,6 +1719,7 @@ impl Engine {
             } else {
                 let next = self.buffer.clone();
                 if !self.try_set_buffer(&next) {
+                    self.invalidate_stream_query();
                     self.buffer = next;
                     self.candidates.clear();
                     self.reset_navigation();
@@ -1552,13 +1852,14 @@ impl Engine {
                 .clamp(0, (state.item_count - 1).max(0));
             return state;
         }
-        if !self.buffer.is_empty() && !self.candidates.is_empty() {
+        if !self.buffer.is_empty() && (!self.candidates.is_empty() || self.stream_pending) {
             let total = self.candidates.len() as i32;
-            let page_count = (total + PAGE_SIZE - 1) / PAGE_SIZE;
+            let page_count = ((total + PAGE_SIZE - 1) / PAGE_SIZE).max(1);
             let page = self.page.clamp(0, (page_count - 1).max(0));
             let page_start = page * PAGE_SIZE;
             state.visible = true;
             state.symbols = false;
+            state.pending = self.stream_pending;
             state.title = self.buffer.clone();
             state.items = self.candidates.clone();
             state.page = page;
@@ -1566,7 +1867,11 @@ impl Engine {
             state.page_start = page_start;
             state.item_count = PAGE_SIZE.min(total - page_start).max(0);
             let local_selected = self.selected as i32 - page_start;
-            state.selected = local_selected.clamp(0, (state.item_count - 1).max(0));
+            state.selected = if state.item_count > 0 {
+                local_selected.clamp(0, state.item_count - 1)
+            } else {
+                0
+            };
             return state;
         }
         state

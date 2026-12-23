@@ -32,25 +32,25 @@ dependencies = [
 
 [[package]]
 name = "conime-com"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "conime-config"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "conime-core"
-version = "1.2.2"
+version = "1.2.4"
 
 [[package]]
 name = "conime-engine"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "conime-config",
  "conime-core",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "conime-jni"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "conime-core",
  "jni",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "conime-settings"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "conime-config",
  "windows-sys 0.59.0",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "conime-tray"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "conime-config",
  "windows-sys 0.59.0",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "conime-tsf"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "conime-com",
  "conime-config",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "conime-tsf-impl"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "conime-com",
  "conime-config",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "conime-ui"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "conime-config",
  "conime-engine",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "conime-win-tests"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "conime-com",
  "conime-config",

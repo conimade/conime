@@ -35,19 +35,23 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN,
     SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, ULW_COLORKEY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WM_APP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const ANIMATION_TIMER_ID: usize = 1;
-const ANIMATION_TIMER_INTERVAL_MS: u32 = 8;
-const WINDOW_SHOW_DURATION_MS: f64 = 140.0;
-const WINDOW_HIDE_DURATION_MS: f64 = 100.0;
-const COMMIT_GRID_HIDE_DURATION_MS: f64 = 110.0;
+const ANIMATION_TIMER_INTERVAL_MS: u32 = 4;
+const WINDOW_SHOW_DURATION_MS: f64 = 55.0;
+const WINDOW_HIDE_DURATION_MS: f64 = 40.0;
+const COMMIT_GRID_HIDE_DURATION_MS: f64 = 45.0;
 const SELECTION_REVEAL_DURATION_MS: f64 = 90.0;
 const FILL_SETTLE_DURATION_MS: f64 = 90.0;
 const SELECTION_TRANSITION_DURATION_MS: f64 = 180.0;
 const OVERLAY_KEY_COLOR: u32 = rgb(255, 0, 255);
+
+/// Posted by the candidate query worker (via the UI bridge) when a streamed
+/// candidate snapshot is ready to be drained on the UI thread.
+pub const CANDIDATE_STREAM_MESSAGE: u32 = WM_APP + 0x41;
 
 const BACKGROUND_COLOR: u32 = rgb(238, 242, 247);
 const CELL_COLOR: u32 = rgb(255, 255, 255);
@@ -141,6 +145,76 @@ fn point(x: i32, y: i32) -> POINT {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
+}
+
+/// Gently warms the GDI font cache for the candidate popup on a background
+/// thread during activation, so the first keystroke does not pay the cold font
+/// realization cost while painting the window.
+pub fn prewarm_candidate_font(dpi: i32) {
+    let dpi = if dpi > 0 { dpi } else { 96 };
+    let size = config::load_candidate_font_size();
+    let family = config::load_candidate_font_family();
+    let family = if family.is_empty() {
+        config::DEFAULT_CANDIDATE_FONT_FAMILY
+    } else {
+        &family
+    };
+    let candidate_face = wide_nul(family);
+    let header_face = wide_nul("Microsoft JhengHei UI");
+    let sample = wide("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦ一二三四五六七八九十中國臺灣繁體简");
+    let scaled = scale(size, dpi);
+    let faces = [
+        (scaled, candidate_face.as_ptr()),
+        (scale(12, dpi), header_face.as_ptr()),
+    ];
+    unsafe {
+        let screen = GetDC(ptr::null_mut());
+        if screen.is_null() {
+            return;
+        }
+        let dc = CreateCompatibleDC(screen);
+        if !dc.is_null() {
+            for (height, face) in faces {
+                let font = CreateFontW(
+                    -height,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET as u32,
+                    OUT_DEFAULT_PRECIS as u32,
+                    CLIP_DEFAULT_PRECIS as u32,
+                    CLEARTYPE_QUALITY as u32,
+                    (DEFAULT_PITCH | FF_DONTCARE) as u32,
+                    face,
+                );
+                if font.is_null() {
+                    continue;
+                }
+                let old = SelectObject(dc, font);
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1024,
+                    bottom: height.max(16) + 8,
+                };
+                DrawTextW(
+                    dc,
+                    sample.as_ptr(),
+                    sample.len() as i32,
+                    &mut rect,
+                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                SelectObject(dc, old);
+                DeleteObject(font);
+            }
+            DeleteDC(dc);
+        }
+        ReleaseDC(ptr::null_mut(), screen);
+    }
 }
 
 fn wide_nul(text: &str) -> Vec<u16> {
@@ -317,6 +391,7 @@ pub struct CandidateWindow {
     timer_callback: Option<Box<dyn FnMut(i32)>>,
     commit_delay_callback: Option<Box<dyn FnMut()>>,
     commit_grid_hidden_callback: Option<Box<dyn FnMut()>>,
+    stream_update_callback: Option<Box<dyn FnMut()>>,
 
     pending_column: i32,
     column_start_ms: f64,
@@ -402,6 +477,7 @@ impl CandidateWindow {
             timer_callback: None,
             commit_delay_callback: None,
             commit_grid_hidden_callback: None,
+            stream_update_callback: None,
             pending_column: 0,
             column_start_ms: 0.0,
             column_fill_duration_ms: 0,
@@ -497,7 +573,8 @@ impl CandidateWindow {
             self.candidate_font_family = config::load_candidate_font_family();
             self.candidate_badge_color = config::load_candidate_badge_color();
             self.animation = config::load_animation_settings();
-            self.update_metrics(96);
+            let dpi = GetDpiForWindow(self.hwnd) as i32;
+            self.update_metrics(if dpi > 0 { dpi } else { 96 });
             true
         }
     }
@@ -694,7 +771,7 @@ impl CandidateWindow {
     }
 
     pub fn update(&mut self, state: &WindowState, anchor: Option<&RECT>) {
-        if !state.visible || state.items.is_empty() {
+        if !state.visible {
             self.hide();
             return;
         }
@@ -847,6 +924,10 @@ impl CandidateWindow {
 
     pub fn set_timer_callback(&mut self, callback: Box<dyn FnMut(i32)>) {
         self.timer_callback = Some(callback);
+    }
+
+    pub fn set_stream_update_callback(&mut self, callback: Box<dyn FnMut()>) {
+        self.stream_update_callback = Some(callback);
     }
 
     pub fn start_timer(&mut self, timer_id: i32, elapse_ms: u32) {
@@ -1209,6 +1290,7 @@ impl CandidateWindow {
         self.timer_callback = None;
         self.commit_delay_callback = None;
         self.commit_grid_hidden_callback = None;
+        self.stream_update_callback = None;
     }
 
     fn hide_overlay_window(&mut self) {
@@ -2118,6 +2200,12 @@ impl CandidateWindow {
         if settings_message != 0 && message == settings_message {
             self.reload_settings();
             if let Some(callback) = self.settings_changed_callback.as_mut() {
+                callback();
+            }
+            return 0;
+        }
+        if message == CANDIDATE_STREAM_MESSAGE {
+            if let Some(callback) = self.stream_update_callback.as_mut() {
                 callback();
             }
             return 0;
