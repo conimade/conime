@@ -9,6 +9,7 @@ $script:Root = Split-Path -Parent $PSScriptRoot
 $script:FromGui = -not $Choice
 $script:TempDir = $null
 $script:SdkDir = $null
+$script:FailureHandled = $false
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -163,12 +164,13 @@ function New-ProgressUi {
     param([string]$Title, [string]$Status)
     $form = New-Object System.Windows.Forms.Form
     $form.Text = $Title
-    $form.ClientSize = New-Object System.Drawing.Size(660, 430)
+    $form.ClientSize = New-Object System.Drawing.Size(700, 480)
+    $form.MinimumSize = New-Object System.Drawing.Size(600, 400)
     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
-    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
-    $form.MaximizeBox = $false
-    $form.MinimizeBox = $false
-    $form.ControlBox = $false
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::Sizable
+    $form.MaximizeBox = $true
+    $form.MinimizeBox = $true
+    $form.ControlBox = $true
     $form.TopMost = $true
     $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
     $form.BackColor = [System.Drawing.Color]::White
@@ -176,19 +178,22 @@ function New-ProgressUi {
     $heading = New-Object System.Windows.Forms.Label
     $heading.Text = $Title
     $heading.Location = New-Object System.Drawing.Point(20, 16)
-    $heading.Size = New-Object System.Drawing.Size(620, 28)
+    $heading.Size = New-Object System.Drawing.Size(660, 28)
+    $heading.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $heading.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11, [System.Drawing.FontStyle]::Bold)
     $form.Controls.Add($heading)
 
     $statusLabel = New-Object System.Windows.Forms.Label
     $statusLabel.Text = $Status
     $statusLabel.Location = New-Object System.Drawing.Point(20, 50)
-    $statusLabel.Size = New-Object System.Drawing.Size(620, 40)
+    $statusLabel.Size = New-Object System.Drawing.Size(660, 40)
+    $statusLabel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $form.Controls.Add($statusLabel)
 
     $bar = New-Object System.Windows.Forms.ProgressBar
     $bar.Location = New-Object System.Drawing.Point(20, 94)
-    $bar.Size = New-Object System.Drawing.Size(620, 22)
+    $bar.Size = New-Object System.Drawing.Size(660, 22)
+    $bar.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $bar.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
     $bar.MarqueeAnimationSpeed = 30
     $form.Controls.Add($bar)
@@ -196,19 +201,37 @@ function New-ProgressUi {
     $elapsed = New-Object System.Windows.Forms.Label
     $elapsed.Text = '已用时 0 秒'
     $elapsed.Location = New-Object System.Drawing.Point(20, 122)
-    $elapsed.Size = New-Object System.Drawing.Size(620, 22)
+    $elapsed.Size = New-Object System.Drawing.Size(660, 22)
+    $elapsed.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $elapsed.ForeColor = [System.Drawing.Color]::DimGray
     $form.Controls.Add($elapsed)
 
     $log = New-Object System.Windows.Forms.TextBox
     $log.Multiline = $true
     $log.ReadOnly = $true
+    $log.WordWrap = $true
     $log.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
     $log.Location = New-Object System.Drawing.Point(20, 150)
-    $log.Size = New-Object System.Drawing.Size(620, 262)
+    $log.Size = New-Object System.Drawing.Size(660, 270)
+    $log.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $log.BackColor = [System.Drawing.Color]::FromArgb(247, 247, 247)
     $log.Font = New-Object System.Drawing.Font('Consolas', 9)
     $form.Controls.Add($log)
+
+    $copyButton = New-Object System.Windows.Forms.Button
+    $copyButton.Text = '复制日志'
+    $copyButton.Location = New-Object System.Drawing.Point(466, 436)
+    $copyButton.Size = New-Object System.Drawing.Size(106, 32)
+    $copyButton.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
+    $form.Controls.Add($copyButton)
+
+    $closeButton = New-Object System.Windows.Forms.Button
+    $closeButton.Text = '关闭'
+    $closeButton.Location = New-Object System.Drawing.Point(582, 436)
+    $closeButton.Size = New-Object System.Drawing.Size(98, 32)
+    $closeButton.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
+    $closeButton.Enabled = $false
+    $form.Controls.Add($closeButton)
 
     $ui = @{
         Form = $form
@@ -217,9 +240,34 @@ function New-ProgressUi {
         Bar = $bar
         Elapsed = $elapsed
         Log = $log
+        CopyButton = $copyButton
+        CloseButton = $closeButton
         StartTime = Get-Date
         Marquee = $true
+        AllowClose = $false
+        Failed = $false
     }
+    $copyButton.Tag = $ui
+    $closeButton.Tag = $ui
+    $copyButton.Add_Click({
+        param($sender, $e)
+        $state = $sender.Tag
+        try { [System.Windows.Forms.Clipboard]::SetText($state.Log.Text) } catch {}
+    })
+    $closeButton.Add_Click({
+        param($sender, $e)
+        $state = $sender.Tag
+        $state.AllowClose = $true
+        $state.Form.Close()
+    })
+    $form.Add_FormClosing({
+        param($sender, $e)
+        $state = $sender.Tag
+        if ($state -and -not $state.AllowClose) {
+            $e.Cancel = $true
+        }
+    })
+    $form.Tag = $ui
     $form.Show()
     [System.Windows.Forms.Application]::DoEvents()
     return $ui
@@ -258,10 +306,61 @@ function Close-ProgressUi {
     param($Ui)
     if ($null -eq $Ui) { return }
     try {
-        $Ui.Form.Close()
-        $Ui.Form.Dispose()
+        $Ui.AllowClose = $true
+        if ($Ui.Form -and -not $Ui.Form.IsDisposed) { $Ui.Form.Close() }
+        if ($Ui.Form) { $Ui.Form.Dispose() }
     } catch {}
     [System.Windows.Forms.Application]::DoEvents()
+}
+
+function Wait-ProgressUiClosed {
+    param($Ui)
+    if ($null -eq $Ui -or $null -eq $Ui.Form) { return }
+    while (-not $Ui.Form.IsDisposed) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 50
+    }
+    [System.Windows.Forms.Application]::DoEvents()
+}
+
+function Show-ProgressFailure {
+    param(
+        $Ui,
+        [string]$ErrorMessage,
+        [string]$Caption = 'Conime 构建 - 构建失败',
+        [string]$Hint = ''
+    )
+    if ($null -ne $Ui -and $null -ne $Ui.Form -and -not $Ui.Form.IsDisposed) {
+        $Ui.Failed = $true
+        $Ui.AllowClose = $true
+        $Ui.Status.Text = '失败：' + (($ErrorMessage -split "\r?\n")[0])
+        $Ui.Status.ForeColor = [System.Drawing.Color]::FromArgb(180, 30, 30)
+        $Ui.Bar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+        $Ui.Bar.Value = 0
+        $Ui.Marquee = $false
+        $Ui.CloseButton.Enabled = $true
+        $Ui.Form.Text = $Ui.Form.Text + ' - 失败'
+        $seconds = [int]((Get-Date) - $Ui.StartTime).TotalSeconds
+        $Ui.Elapsed.Text = '已用时 ' + $seconds + ' 秒'
+        try {
+            if ($Ui.Log.Text.Length -gt 0) { $Ui.Log.AppendText([Environment]::NewLine) }
+            $Ui.Log.AppendText('============================================================' + [Environment]::NewLine)
+            $Ui.Log.AppendText($ErrorMessage + [Environment]::NewLine)
+            if ($Hint) { $Ui.Log.AppendText($Hint + [Environment]::NewLine) }
+            $Ui.Log.AppendText('日志窗口保持打开，请向上滚动查看完整输出；关闭窗口后本次流程结束。')
+            $Ui.Log.SelectionStart = $Ui.Log.Text.Length
+            $Ui.Log.ScrollToCaret()
+        } catch {}
+        [System.Windows.Forms.Application]::DoEvents()
+
+        $boxText = $ErrorMessage
+        if ($Hint) { $boxText += [Environment]::NewLine + [Environment]::NewLine + $Hint }
+        $boxText += [Environment]::NewLine + [Environment]::NewLine + '日志窗口会保持打开，点击“确定”后可查看完整日志；关闭日志窗口后程序退出。'
+        [void][System.Windows.Forms.MessageBox]::Show($Ui.Form, $boxText, $Caption, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        Wait-ProgressUiClosed -Ui $Ui
+        return
+    }
+    [void][System.Windows.Forms.MessageBox]::Show($ErrorMessage, $Caption, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
 }
 
 # ---------------------------------------------------------------- process / download helpers
@@ -332,6 +431,8 @@ function Invoke-WithProgress {
     } else {
         $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentLine -WorkingDirectory $WorkingDirectory -PassThru -WindowStyle Hidden -RedirectStandardOutput $outFile -RedirectStandardError $errFile
     }
+    # PowerShell 5.1 的 Process.ExitCode 必须在进程退出前先取一次 Handle 才会被缓存。
+    try { $null = $process.Handle } catch {}
 
     $lastTail = ''
     $lastRefresh = [DateTime]::MinValue
@@ -361,15 +462,16 @@ function Invoke-WithProgress {
 
     $outText = ''
     $errText = ''
+    $combinedLines = @()
     if (-not $Elevated) {
         if (Test-Path -LiteralPath $outFile) { $outText = [System.IO.File]::ReadAllText($outFile) }
         if (Test-Path -LiteralPath $errFile) { $errText = [System.IO.File]::ReadAllText($errFile) }
+        if ($outText) { $combinedLines += ($outText -split "`r?`n") }
+        if ($errText) { $combinedLines += ($errText -split "`r?`n") }
+        $combinedLines = @($combinedLines | Where-Object { $_ -ne '' })
         if ($null -ne $Ui) {
-            $combined = @()
-            if ($outText) { $combined += ($outText -split "`r?`n") }
-            if ($errText) { $combined += ($errText -split "`r?`n") }
-            $tail = @($combined | Where-Object { $_ -ne '' })
-            if ($tail.Count -gt 80) { $tail = $tail[($tail.Count - 80)..($tail.Count - 1)] }
+            $tail = $combinedLines
+            if ($tail.Count -gt 3000) { $tail = $tail[($tail.Count - 3000)..($tail.Count - 1)] }
             $Ui.Log.Text = ($tail -join [Environment]::NewLine)
             $Ui.Log.SelectionStart = $Ui.Log.Text.Length
             $Ui.Log.ScrollToCaret()
@@ -385,7 +487,13 @@ function Invoke-WithProgress {
         if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
     }
     if ($SuccessCodes -notcontains $exitCode) {
-        throw ('命令失败（退出码 ' + $exitCode + '）：' + $FilePath)
+        $detail = ''
+        if ($combinedLines.Count -gt 0) {
+            $tailLines = $combinedLines
+            if ($tailLines.Count -gt 15) { $tailLines = $tailLines[($tailLines.Count - 15)..($tailLines.Count - 1)] }
+            $detail = [Environment]::NewLine + [Environment]::NewLine + ($tailLines -join [Environment]::NewLine)
+        }
+        throw ('命令失败（退出码 ' + $exitCode + '）：' + $FilePath + $detail)
     }
 }
 
@@ -1037,9 +1145,9 @@ function Invoke-EnvironmentSetup {
             & $dep.Install $ui
         } catch {
             $err = $_.Exception.Message
-            Close-ProgressUi $ui
-            $msg = '自动安装失败：' + [Environment]::NewLine + $err + [Environment]::NewLine + [Environment]::NewLine + '手动安装方法：' + [Environment]::NewLine + $dep.Manual
-            [void][System.Windows.Forms.MessageBox]::Show($msg, 'Conime 构建 - 安装失败', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            $msg = '自动安装失败：' + [Environment]::NewLine + $err
+            $hint = '手动安装方法：' + [Environment]::NewLine + $dep.Manual
+            Show-ProgressFailure -Ui $ui -ErrorMessage $msg -Caption 'Conime 构建 - 安装失败' -Hint $hint
             return $false
         }
         Close-ProgressUi $ui
@@ -1097,9 +1205,13 @@ function Invoke-BuildJob {
         $ui = New-ProgressUi -Title ('正在构建 (' + $Step + '/' + $Total + ')') -Status ('正在构建 ' + $Job.Title + '...')
         try {
             Invoke-WithProgress -FilePath $filePath -ArgumentLine $argLine -WorkingDirectory $script:Root -Ui $ui -Status ('正在构建 ' + $Job.Title + '...') -SuccessCodes @(0)
-        } finally {
-            Close-ProgressUi $ui
+        } catch {
+            $errMsg = $_.Exception.Message
+            $script:FailureHandled = $true
+            Show-ProgressFailure -Ui $ui -ErrorMessage ('构建失败：' + $errMsg) -Caption 'Conime 构建 - 构建失败'
+            throw
         }
+        Close-ProgressUi $ui
     } else {
         Write-Host ''
         Write-Host ('==> 构建 ' + $Job.Title) -ForegroundColor Cyan
@@ -1167,7 +1279,7 @@ try {
     $message = $_.Exception.Message
     Write-Host ''
     Write-Host ('构建失败: ' + $message) -ForegroundColor Red
-    if ($script:FromGui) {
+    if ($script:FromGui -and -not $script:FailureHandled) {
         [void][System.Windows.Forms.MessageBox]::Show(('构建失败：' + [Environment]::NewLine + $message), 'Conime 构建', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     }
     $exitCode = 1

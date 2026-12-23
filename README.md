@@ -168,7 +168,7 @@ adb shell am start -n com.conime.ime/.SettingsActivity
 
 ## 构建
 
-推荐直接运行根目录的 `build.cmd`：图形界面提供「构建 Windows + Android」「构建 Windows」「构建 Android」三个选项。构建前会自动检查环境，缺失组件逐项弹窗确认并自动安装（含下载/安装进度）；环境检查与各平台安装项见 [windows/README.md](windows/README.md) 的「构建环境自动检查与安装」。也可用参数 `build.cmd 1` / `2` / `3` 跳过选择窗口，或 `build.cmd 3 -CheckOnly` 仅检查环境。
+推荐直接运行根目录的 `build.cmd`：图形界面提供「构建 Windows + Android」「构建 Windows」「构建 Android」三个选项。构建前会自动检查环境，缺失组件逐项弹窗确认并自动安装（含下载/安装进度，窗口可最大化；失败时日志窗口保持打开以便查看）；环境检查与各平台安装项见 [windows/README.md](windows/README.md) 的「构建环境自动检查与安装」。也可用参数 `build.cmd 1` / `2` / `3` 跳过选择窗口，或 `build.cmd 3 -CheckOnly` 仅检查环境。
 
 手动构建 Android 需要 JDK 17、Android SDK（compileSdk 36）、NDK 27.1.12297006、Rust 稳定版与 `aarch64-linux-android` target（`rustup target add aarch64-linux-android`）。Gradle 会自动调用 Cargo 编译 JNI 库；项目自带 Gradle Wrapper 8.14.3：
 
