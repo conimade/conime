@@ -147,6 +147,31 @@
 
 环境：Windows 10/11 x64、Rust 稳定版（`cargo`，已安装 `x86_64-pc-windows-msvc` target）、Visual Studio Build Tools（MSVC 链接器与 Windows SDK）。`rust/.cargo/config.toml` 为 Windows 目标启用静态 CRT（`+crt-static`），产物不依赖 VC Redistributable。
 
+### 构建环境自动检查与安装
+
+根目录 `build.cmd` 弹出图形界面选择构建目标（`1` Windows + Android、`2` Windows、`3` Android；也可直接 `build.cmd 2` 等跳过选择）。构建前会按所选范围逐项检测环境，列出缺失项；随后每项弹出确认框说明用途、将执行的操作与预计耗时，确认后自动下载/安装并显示进度窗口（状态、耗时与日志尾部）。安装完成后再次复检，失败会给出错误与手动安装方法。Java / Rust 等已有满足要求的版本时直接跳过安装（例如已安装 JDK 21 时不再安装 JDK 17）。`build.cmd 2 -CheckOnly` 可只输出检测结果而不安装或构建。
+
+Windows 构建所需项：
+
+| 缺失项 | 检测内容 | 自动安装方式 | 预计耗时 | 权限 |
+| --- | --- | --- | --- | --- |
+| Rust | `cargo` / `rustc` / `rustup` | 从 `https://win.rustup.rs/x86_64` 下载官方 `rustup-init.exe`，按当前用户静默安装 stable 工具链（minimal profile） | 约 1–3 分钟 | 普通用户 |
+| Rust target | `rustup target list --installed` | 运行 `rustup target add x86_64-pc-windows-msvc` | 约 10–60 秒 | 普通用户 |
+| MSVC | Build Tools 的 MSVC C++ 生成工具（`vswhere` / `link.exe`） | 下载并安装 Visual Studio Build Tools（`VCTools` 工作负载及推荐组件），安装包较大 | 约 5–20 分钟 | 管理员 |
+| WiX | `candle.exe` / `light.exe`（`CONIME_WIX_DIR`、`windows\build\tools\wix314` 或已安装 WiX 3.14/3.11） | 下载 WiX Toolset 3.14.1 便携版并校验 SHA256，解压到 `windows\build\tools\wix314` | 约 10–30 秒 | 普通用户 |
+
+Android 构建所需项（另含上面的 Rust）：
+
+| 缺失项 | 检测内容 | 自动安装方式 | 预计耗时 | 权限 |
+| --- | --- | --- | --- | --- |
+| Rust target | `aarch64-linux-android` | 运行 `rustup target add aarch64-linux-android` | 约 10–60 秒 | 普通用户 |
+| JDK | JDK 17 或更高版本（`java` 与 `javac`） | 下载 Adoptium Temurin JDK 17 MSI 并静默安装 | 约 1–3 分钟 | 管理员 |
+| Command-line Tools | SDK 的 `cmdline-tools\latest\bin\sdkmanager.bat` | 下载 Android SDK Command-line Tools 并解压到 SDK 目录的 `cmdline-tools\latest` | 约 1–2 分钟 | 普通用户 |
+| 许可协议 | `licenses\android-sdk-license` 非空 | 运行 `sdkmanager --licenses` 并自动输入 `y` 接受 Android SDK 许可协议 | 约 5–15 秒 | 普通用户 |
+| SDK 组件 | `platforms;android-36`、`build-tools` 36+、`platform-tools`、`ndk;27.1.12297006` | 使用 `sdkmanager` 安装缺失的 `platforms;android-36`、`build-tools;36.0.0`、`platform-tools`、`ndk;27.1.12297006` | 约 2–10 分钟（取决于下载速度） | 普通用户 |
+
+Android SDK 目录取自 `local.properties` 的 `sdk.dir`，其次 `ANDROID_HOME` / `ANDROID_SDK_ROOT`，最后为 `%LOCALAPPDATA%\Android\Sdk`。MSVC / JDK 安装会触发 Windows 用户账户控制（UAC），需在弹窗中选择“是”；JDK 或 MSVC 刚安装后若当前终端尚未识别，脚本会在本次会话内补充 `PATH` / `JAVA_HOME`，新开终端重启后同样可用。
+
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\build.ps1 -Test
 ```

@@ -1,18 +1,25 @@
 ﻿param(
     [ValidateSet('1', '2', '3')]
-    [string]$Choice = ''
+    [string]$Choice = '',
+    [switch]$CheckOnly
 )
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
+$script:Root = Split-Path -Parent $PSScriptRoot
+$script:FromGui = -not $Choice
+$script:TempDir = $null
+$script:SdkDir = $null
+[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+# ---------------------------------------------------------------- UI helpers
+
 function Show-ChoiceDialog {
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'Conime 构建'
-    $form.ClientSize = New-Object System.Drawing.Size(420, 292)
+    $form.ClientSize = New-Object System.Drawing.Size(430, 326)
     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
     $form.MaximizeBox = $false
@@ -28,19 +35,25 @@ function Show-ChoiceDialog {
     $title.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11, [System.Drawing.FontStyle]::Bold)
     $form.Controls.Add($title)
 
-    $state = @{ Choice = $null }
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Text = '构建前会自动检查环境，缺失时逐步确认并自动安装。'
+    $hint.AutoSize = $true
+    $hint.Location = New-Object System.Drawing.Point(24, 48)
+    $hint.ForeColor = [System.Drawing.Color]::DimGray
+    $form.Controls.Add($hint)
 
+    $state = @{ Choice = $null }
     $items = @(
         @{ Number = '1'; Text = '1. 构建 Windows + Android' },
         @{ Number = '2'; Text = '2. 构建 Windows' },
         @{ Number = '3'; Text = '3. 构建 Android' }
     )
-    $y = 62
+    $y = 84
     foreach ($item in $items) {
         $button = New-Object System.Windows.Forms.Button
         $button.Text = $item.Text
         $button.Location = New-Object System.Drawing.Point(24, $y)
-        $button.Size = New-Object System.Drawing.Size(372, 46)
+        $button.Size = New-Object System.Drawing.Size(382, 46)
         $button.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
         $button.Padding = New-Object System.Windows.Forms.Padding(12, 0, 0, 0)
         $button.BackColor = [System.Drawing.Color]::White
@@ -56,7 +69,7 @@ function Show-ChoiceDialog {
 
     $cancel = New-Object System.Windows.Forms.Button
     $cancel.Text = '取消'
-    $cancel.Location = New-Object System.Drawing.Point(316, 238)
+    $cancel.Location = New-Object System.Drawing.Point(326, 270)
     $cancel.Size = New-Object System.Drawing.Size(80, 34)
     $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $form.Controls.Add($cancel)
@@ -67,68 +80,1100 @@ function Show-ChoiceDialog {
     return $state.Choice
 }
 
-function Invoke-Step {
+function Show-ConfirmInstallDialog {
     param(
-        [string]$Title,
-        [string]$FilePath,
-        [object]$Arguments
+        [hashtable]$Dep,
+        [int]$Step,
+        [int]$Total,
+        [string]$Detail
     )
-    Write-Host ''
-    Write-Host ('==> ' + $Title) -ForegroundColor Cyan
-    & $FilePath @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw ('步骤失败（退出码 ' + $LASTEXITCODE + '）: ' + $Title)
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = ('Conime 构建 - 环境安装 (' + $Step + '/' + $Total + ')')
+    $form.ClientSize = New-Object System.Drawing.Size(580, 420)
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.TopMost = $true
+    $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
+    $form.BackColor = [System.Drawing.Color]::White
+
+    $heading = New-Object System.Windows.Forms.Label
+    $heading.Text = ('缺少构建环境（第 ' + $Step + ' / ' + $Total + ' 项）')
+    $heading.AutoSize = $true
+    $heading.Location = New-Object System.Drawing.Point(24, 20)
+    $heading.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11, [System.Drawing.FontStyle]::Bold)
+    $form.Controls.Add($heading)
+
+    $name = New-Object System.Windows.Forms.Label
+    $name.Text = $Dep.Name
+    $name.Location = New-Object System.Drawing.Point(24, 54)
+    $name.Size = New-Object System.Drawing.Size(532, 30)
+    $name.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11, [System.Drawing.FontStyle]::Bold)
+    $name.ForeColor = [System.Drawing.Color]::FromArgb(180, 40, 40)
+    $form.Controls.Add($name)
+
+    $body = New-Object System.Windows.Forms.TextBox
+    $body.Multiline = $true
+    $body.ReadOnly = $true
+    $body.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
+    $body.Location = New-Object System.Drawing.Point(24, 92)
+    $body.Size = New-Object System.Drawing.Size(532, 244)
+    $body.BackColor = [System.Drawing.Color]::FromArgb(248, 248, 248)
+    $text = '检测结果：' + $Detail + [Environment]::NewLine + [Environment]::NewLine
+    $text += '用途：' + $Dep.Reason + [Environment]::NewLine + [Environment]::NewLine
+    $text += '自动安装将执行：' + [Environment]::NewLine + $Dep.InstallDescription + [Environment]::NewLine + [Environment]::NewLine
+    $text += '预计耗时：' + $Dep.Estimate
+    if ($Dep.RequiresAdmin) {
+        $text += [Environment]::NewLine + [Environment]::NewLine + '注意：此步骤需要管理员权限，稍后会弹出 Windows 用户账户控制（UAC）窗口，请选择“是”。'
+    }
+    $body.Text = $text
+    $form.Controls.Add($body)
+
+    $install = New-Object System.Windows.Forms.Button
+    $install.Text = '自动安装并继续'
+    $install.Location = New-Object System.Drawing.Point(336, 358)
+    $install.Size = New-Object System.Drawing.Size(136, 38)
+    $install.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.Controls.Add($install)
+
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = '取消构建'
+    $cancel.Location = New-Object System.Drawing.Point(482, 358)
+    $cancel.Size = New-Object System.Drawing.Size(92, 38)
+    $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.Controls.Add($cancel)
+
+    $form.AcceptButton = $install
+    $form.CancelButton = $cancel
+    $result = $form.ShowDialog()
+    $form.Dispose()
+    return ($result -eq [System.Windows.Forms.DialogResult]::OK)
+}
+
+function Show-ManualInstructions {
+    param([hashtable]$Dep, [string]$Detail)
+    $text = '已取消自动安装。' + [Environment]::NewLine + [Environment]::NewLine
+    $text += '缺少：' + $Dep.Name + [Environment]::NewLine + $Detail + [Environment]::NewLine + [Environment]::NewLine
+    $text += '可稍后手动安装：' + [Environment]::NewLine + $Dep.Manual
+    [void][System.Windows.Forms.MessageBox]::Show($text, 'Conime 构建', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+}
+
+function New-ProgressUi {
+    param([string]$Title, [string]$Status)
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = $Title
+    $form.ClientSize = New-Object System.Drawing.Size(660, 430)
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.ControlBox = $false
+    $form.TopMost = $true
+    $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
+    $form.BackColor = [System.Drawing.Color]::White
+
+    $heading = New-Object System.Windows.Forms.Label
+    $heading.Text = $Title
+    $heading.Location = New-Object System.Drawing.Point(20, 16)
+    $heading.Size = New-Object System.Drawing.Size(620, 28)
+    $heading.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11, [System.Drawing.FontStyle]::Bold)
+    $form.Controls.Add($heading)
+
+    $statusLabel = New-Object System.Windows.Forms.Label
+    $statusLabel.Text = $Status
+    $statusLabel.Location = New-Object System.Drawing.Point(20, 50)
+    $statusLabel.Size = New-Object System.Drawing.Size(620, 40)
+    $form.Controls.Add($statusLabel)
+
+    $bar = New-Object System.Windows.Forms.ProgressBar
+    $bar.Location = New-Object System.Drawing.Point(20, 94)
+    $bar.Size = New-Object System.Drawing.Size(620, 22)
+    $bar.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
+    $bar.MarqueeAnimationSpeed = 30
+    $form.Controls.Add($bar)
+
+    $elapsed = New-Object System.Windows.Forms.Label
+    $elapsed.Text = '已用时 0 秒'
+    $elapsed.Location = New-Object System.Drawing.Point(20, 122)
+    $elapsed.Size = New-Object System.Drawing.Size(620, 22)
+    $elapsed.ForeColor = [System.Drawing.Color]::DimGray
+    $form.Controls.Add($elapsed)
+
+    $log = New-Object System.Windows.Forms.TextBox
+    $log.Multiline = $true
+    $log.ReadOnly = $true
+    $log.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
+    $log.Location = New-Object System.Drawing.Point(20, 150)
+    $log.Size = New-Object System.Drawing.Size(620, 262)
+    $log.BackColor = [System.Drawing.Color]::FromArgb(247, 247, 247)
+    $log.Font = New-Object System.Drawing.Font('Consolas', 9)
+    $form.Controls.Add($log)
+
+    $ui = @{
+        Form = $form
+        Heading = $heading
+        Status = $statusLabel
+        Bar = $bar
+        Elapsed = $elapsed
+        Log = $log
+        StartTime = Get-Date
+        Marquee = $true
+    }
+    $form.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+    return $ui
+}
+
+function Update-ProgressUi {
+    param(
+        $Ui,
+        [string]$Status = $null,
+        [int]$Percent = -1,
+        [string]$LogLine = $null
+    )
+    if ($null -eq $Ui) { return }
+    if ($null -ne $Status) { $Ui.Status.Text = $Status }
+    if ($Percent -ge 0) {
+        if ($Ui.Marquee) {
+            $Ui.Bar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+            $Ui.Marquee = $false
+        }
+        $value = [Math]::Max(0, [Math]::Min(100, $Percent))
+        $Ui.Bar.Value = $value
+    } elseif (-not $Ui.Marquee) {
+        $Ui.Bar.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
+        $Ui.Marquee = $true
+    }
+    if ($null -ne $LogLine -and $LogLine.Length -gt 0) {
+        if ($Ui.Log.Text.Length -gt 0) { $Ui.Log.AppendText([Environment]::NewLine) }
+        $Ui.Log.AppendText($LogLine)
+    }
+    $seconds = [int]((Get-Date) - $Ui.StartTime).TotalSeconds
+    $Ui.Elapsed.Text = '已用时 ' + $seconds + ' 秒'
+    [System.Windows.Forms.Application]::DoEvents()
+}
+
+function Close-ProgressUi {
+    param($Ui)
+    if ($null -eq $Ui) { return }
+    try {
+        $Ui.Form.Close()
+        $Ui.Form.Dispose()
+    } catch {}
+    [System.Windows.Forms.Application]::DoEvents()
+}
+
+# ---------------------------------------------------------------- process / download helpers
+
+function Add-ToSessionPath {
+    param([string]$Directory)
+    if ([string]::IsNullOrWhiteSpace($Directory)) { return }
+    if (-not (Test-Path -LiteralPath $Directory)) { return }
+    $parts = $env:PATH -split ';'
+    if ($parts -notcontains $Directory) {
+        $env:PATH = $Directory + ';' + $env:PATH
     }
 }
 
-function Build-Windows {
-    Invoke-Step -Title '构建 Windows（Release + 测试 + MSI）' -FilePath (Join-Path $root 'windows\package_msi.ps1') -Arguments @{ Test = $true }
+function Quote-ProcessArg {
+    param([string]$Argument)
+    if ($null -eq $Argument -or $Argument.Length -eq 0) { return '""' }
+    if ($Argument -notmatch '[\s"]') { return $Argument }
+    return '"' + ($Argument -replace '"', '\"') + '"'
 }
 
-function Build-Android {
-    Invoke-Step -Title '构建 Android（assembleDebug）' -FilePath (Join-Path $root 'gradlew.bat') -Arguments @('assembleDebug')
+function Join-ProcessArguments {
+    param([string[]]$Arguments)
+    $quoted = @()
+    foreach ($a in $Arguments) { $quoted += (Quote-ProcessArg $a) }
+    return ($quoted -join ' ')
 }
 
-$fromGui = -not $Choice
-if (-not $Choice) {
-    $Choice = Show-ChoiceDialog
-}
-if (-not $Choice) {
-    exit 0
+function Read-LogTail {
+    param([string]$Path, [int]$Tail = 60)
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    try {
+        $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+        $text = $sr.ReadToEnd()
+        $sr.Close()
+        $fs.Close()
+        if ([string]::IsNullOrEmpty($text)) { return @() }
+        $lines = @($text -split "`r?`n" | Where-Object { $_ -ne '' })
+        if ($lines.Count -gt $Tail) {
+            return $lines[($lines.Count - $Tail)..($lines.Count - 1)]
+        }
+        return $lines
+    } catch {
+        return @()
+    }
 }
 
-$buildWindows = ($Choice -eq '1' -or $Choice -eq '2')
-$buildAndroid = ($Choice -eq '1' -or $Choice -eq '3')
+function Invoke-WithProgress {
+    param(
+        [string]$FilePath,
+        [string]$ArgumentLine,
+        [string]$WorkingDirectory = $script:Root,
+        $Ui = $null,
+        [string]$Status = '正在执行...',
+        [int[]]$SuccessCodes = @(0),
+        [switch]$Elevated
+    )
+    Update-ProgressUi -Ui $Ui -Status $Status -Percent -1
+    $outFile = Join-Path $script:TempDir ('log-' + [guid]::NewGuid().ToString('N') + '.out')
+    $errFile = Join-Path $script:TempDir ('log-' + [guid]::NewGuid().ToString('N') + '.err')
+    $start = Get-Date
+    $process = $null
+    if ($Elevated) {
+        Update-ProgressUi -Ui $Ui -LogLine ('执行：' + $FilePath + ' ' + $ArgumentLine)
+        Update-ProgressUi -Ui $Ui -LogLine '如果出现用户账户控制（UAC）窗口，请选择“是”。'
+        $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentLine -WorkingDirectory $WorkingDirectory -Verb RunAs -PassThru
+    } else {
+        $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentLine -WorkingDirectory $WorkingDirectory -PassThru -WindowStyle Hidden -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    }
+
+    $lastTail = ''
+    $lastRefresh = [DateTime]::MinValue
+    while (-not $process.HasExited) {
+        Start-Sleep -Milliseconds 150
+        if ($null -ne $Ui) {
+            $seconds = [int]((Get-Date) - $start).TotalSeconds
+            $Ui.Elapsed.Text = '已用时 ' + $seconds + ' 秒'
+            if (-not $Elevated -and ((Get-Date) - $lastRefresh).TotalMilliseconds -ge 300) {
+                $lastRefresh = Get-Date
+                $lines = @()
+                $lines += (Read-LogTail -Path $outFile -Tail 45)
+                $lines += (Read-LogTail -Path $errFile -Tail 25)
+                $text = ($lines -join [Environment]::NewLine)
+                if ($text -ne $lastTail) {
+                    $lastTail = $text
+                    $Ui.Log.Text = $text
+                    $Ui.Log.SelectionStart = $Ui.Log.Text.Length
+                    $Ui.Log.ScrollToCaret()
+                }
+            }
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+    }
+    $process.WaitForExit()
+    $exitCode = $process.ExitCode
+
+    $outText = ''
+    $errText = ''
+    if (-not $Elevated) {
+        if (Test-Path -LiteralPath $outFile) { $outText = [System.IO.File]::ReadAllText($outFile) }
+        if (Test-Path -LiteralPath $errFile) { $errText = [System.IO.File]::ReadAllText($errFile) }
+        if ($null -ne $Ui) {
+            $combined = @()
+            if ($outText) { $combined += ($outText -split "`r?`n") }
+            if ($errText) { $combined += ($errText -split "`r?`n") }
+            $tail = @($combined | Where-Object { $_ -ne '' })
+            if ($tail.Count -gt 80) { $tail = $tail[($tail.Count - 80)..($tail.Count - 1)] }
+            $Ui.Log.Text = ($tail -join [Environment]::NewLine)
+            $Ui.Log.SelectionStart = $Ui.Log.Text.Length
+            $Ui.Log.ScrollToCaret()
+        }
+    } else {
+        if ($null -ne $Ui) { Update-ProgressUi -Ui $Ui -LogLine ('进程已退出，退出码：' + $exitCode) }
+    }
+    if (-not $script:FromGui) {
+        if ($outText) { Write-Host $outText.TrimEnd() }
+        if ($errText) { Write-Host $errText.TrimEnd() }
+    }
+    foreach ($f in @($outFile, $errFile)) {
+        if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    }
+    if ($SuccessCodes -notcontains $exitCode) {
+        throw ('命令失败（退出码 ' + $exitCode + '）：' + $FilePath)
+    }
+}
+
+function Invoke-DownloadWithProgress {
+    param(
+        [string]$Url,
+        [string]$Destination,
+        $Ui,
+        [string]$DisplayName
+    )
+    $dir = Split-Path -Parent $Destination
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Update-ProgressUi -Ui $Ui -Status ('正在下载 ' + $DisplayName + '...') -Percent -1
+    $response = $null
+    $inputStream = $null
+    $outputStream = $null
+    try {
+        $request = [System.Net.HttpWebRequest]::Create($Url)
+        $request.UserAgent = 'ConimeBuild/1.2.4'
+        $request.AllowAutoRedirect = $true
+        $request.Timeout = 60000
+        $request.ReadWriteTimeout = 300000
+        $response = $request.GetResponse()
+        $total = $response.ContentLength
+        $inputStream = $response.GetResponseStream()
+        $outputStream = [System.IO.File]::Create($Destination)
+        $buffer = New-Object byte[] 65536
+        $readTotal = [long]0
+        $lastUpdate = [DateTime]::MinValue
+        while (($count = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $outputStream.Write($buffer, 0, $count)
+            $readTotal += $count
+            if (((Get-Date) - $lastUpdate).TotalMilliseconds -ge 120) {
+                $lastUpdate = Get-Date
+                if ($total -gt 0) {
+                    $percent = [int](($readTotal * 100) / $total)
+                    $mbRead = [Math]::Round($readTotal / 1MB, 1)
+                    $mbTotal = [Math]::Round($total / 1MB, 1)
+                    Update-ProgressUi -Ui $Ui -Status ('正在下载 ' + $DisplayName + '：' + $mbRead + ' / ' + $mbTotal + ' MB') -Percent $percent
+                } else {
+                    $mbRead = [Math]::Round($readTotal / 1MB, 1)
+                    Update-ProgressUi -Ui $Ui -Status ('正在下载 ' + $DisplayName + '：' + $mbRead + ' MB') -Percent -1
+                }
+            }
+        }
+        $outputStream.Close()
+        $outputStream = $null
+        $inputStream.Close()
+        $inputStream = $null
+        $response.Close()
+        $response = $null
+        Update-ProgressUi -Ui $Ui -Status ('已下载 ' + $DisplayName) -Percent 100
+    } finally {
+        if ($outputStream) { $outputStream.Close() }
+        if ($inputStream) { $inputStream.Close() }
+        if ($response) { $response.Close() }
+    }
+}
+
+function Invoke-QuickCapture {
+    param([string]$FilePath, [string]$Arguments)
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $FilePath
+        $psi.Arguments = $Arguments
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $stdout = $p.StandardOutput.ReadToEnd()
+        $stderr = $p.StandardError.ReadToEnd()
+        $p.WaitForExit()
+        return @{ ExitCode = $p.ExitCode; Output = $stdout; Error = $stderr; Combined = ($stdout + [Environment]::NewLine + $stderr) }
+    } catch {
+        return @{ ExitCode = -1; Output = ''; Error = $_.Exception.Message; Combined = $_.Exception.Message }
+    }
+}
+
+function Find-ExecutablePath {
+    param([string]$Name, [string[]]$Fallbacks = @())
+    $cmd = Get-Command $Name -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    foreach ($path in $Fallbacks) {
+        if ($path -and (Test-Path -LiteralPath $path)) { return $path }
+    }
+    return $null
+}
+
+function Get-CargoBinDir {
+    if ($env:CARGO_HOME) { return (Join-Path $env:CARGO_HOME 'bin') }
+    return (Join-Path $env:USERPROFILE '.cargo\bin')
+}
+
+function Get-CargoExe {
+    $bin = Get-CargoBinDir
+    return (Find-ExecutablePath 'cargo.exe' @((Join-Path $bin 'cargo.exe')))
+}
+
+function Get-RustcExe {
+    $bin = Get-CargoBinDir
+    return (Find-ExecutablePath 'rustc.exe' @((Join-Path $bin 'rustc.exe')))
+}
+
+function Get-RustupExe {
+    $bin = Get-CargoBinDir
+    return (Find-ExecutablePath 'rustup.exe' @((Join-Path $bin 'rustup.exe')))
+}
+
+# ---------------------------------------------------------------- environment detection
+
+function Test-RustToolchain {
+    $missing = @()
+    if (-not (Get-CargoExe)) { $missing += 'cargo' }
+    if (-not (Get-RustcExe)) { $missing += 'rustc' }
+    if (-not (Get-RustupExe)) { $missing += 'rustup' }
+    if ($missing.Count -eq 0) {
+        return @{ Ok = $true; Detail = 'cargo / rustc / rustup 已安装' }
+    }
+    return @{ Ok = $false; Detail = '未找到：' + ($missing -join '、') }
+}
+
+function Test-RustTarget {
+    param([string]$Target)
+    $rustup = Get-RustupExe
+    if (-not $rustup) { return @{ Ok = $false; Detail = 'rustup 尚未安装' } }
+    $res = Invoke-QuickCapture -FilePath $rustup -Arguments 'target list --installed'
+    if ($res.ExitCode -ne 0) {
+        return @{ Ok = $false; Detail = '无法读取已安装的 Rust 目标' }
+    }
+    $installed = @($res.Output -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+    if ($installed -contains $Target) {
+        return @{ Ok = $true; Detail = ('Rust 目标 ' + $Target + ' 已安装') }
+    }
+    return @{ Ok = $false; Detail = ('未安装 Rust 目标 ' + $Target) }
+}
+
+function Test-MsvcBuildTools {
+    $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+    $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+        $res = Invoke-QuickCapture -FilePath $vswhere -Arguments '-latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath'
+        if ($res.ExitCode -eq 0 -and $res.Output.Trim().Length -gt 0) {
+            return @{ Ok = $true; Detail = ('已找到 MSVC Build Tools：' + $res.Output.Trim()) }
+        }
+    }
+    $link = Find-ExecutablePath 'link.exe' @()
+    if ($link) {
+        return @{ Ok = $true; Detail = ('在 PATH 中找到链接器：' + $link) }
+    }
+    return @{ Ok = $false; Detail = '未找到 Visual Studio Build Tools 的 MSVC C++ 生成工具（link.exe）' }
+}
+
+function Get-WixDir {
+    $candidates = @()
+    if ($env:CONIME_WIX_DIR) { $candidates += $env:CONIME_WIX_DIR }
+    $candidates += (Join-Path $script:Root 'windows\build\tools\wix314')
+    $candidates += 'C:\Program Files (x86)\WiX Toolset v3.14\bin'
+    $candidates += 'C:\Program Files (x86)\WiX Toolset v3.11\bin'
+    foreach ($dir in $candidates) {
+        if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'candle.exe')) -and (Test-Path -LiteralPath (Join-Path $dir 'light.exe'))) {
+            return $dir
+        }
+    }
+    return $null
+}
+
+function Test-WixToolset {
+    $wix = Get-WixDir
+    if ($wix) { return @{ Ok = $true; Detail = ('已找到 WiX：' + $wix) } }
+    return @{ Ok = $false; Detail = '未找到 WiX Toolset 3.14 / 3.11（candle.exe、light.exe）' }
+}
+
+function Get-JavaMajorVersion {
+    param([string]$JavaExe)
+    $res = Invoke-QuickCapture -FilePath $JavaExe -Arguments '-version'
+    if ($res.Combined -match 'version "(\d+)(?:\.(\d+))?') {
+        $major = [int]$Matches[1]
+        if ($major -eq 1 -and $Matches[2]) { $major = [int]$Matches[2] }
+        return $major
+    }
+    return 0
+}
+
+function Get-JavaCandidates {
+    $candidates = @()
+    if ($env:JAVA_HOME) { $candidates += (Join-Path $env:JAVA_HOME 'bin\java.exe') }
+    $cmd = Get-Command java.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { $candidates += $cmd.Source }
+    foreach ($base in @('C:\Program Files\Eclipse Adoptium', 'C:\Program Files\Java', 'C:\Program Files\Microsoft\jdk')) {
+        if (Test-Path -LiteralPath $base) {
+            $dirs = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+            foreach ($d in $dirs) { $candidates += (Join-Path $d.FullName 'bin\java.exe') }
+        }
+    }
+    return @($candidates | Select-Object -Unique)
+}
+
+function Test-JavaJdk {
+    $javacCmd = Find-ExecutablePath 'javac.exe' @()
+    $javacMajor = 0
+    if ($javacCmd) { $javacMajor = Get-JavaMajorVersion -JavaExe $javacCmd }
+    foreach ($javaExe in (Get-JavaCandidates)) {
+        if (-not (Test-Path -LiteralPath $javaExe)) { continue }
+        $major = Get-JavaMajorVersion -JavaExe $javaExe
+        if ($major -lt 17) { continue }
+        $javaDir = Split-Path -Parent $javaExe
+        $javaHome = Split-Path -Parent $javaDir
+        $javacExe = Join-Path $javaDir 'javac.exe'
+        if ((Test-Path -LiteralPath $javacExe) -or ($javacMajor -ge 17)) {
+            $detailHome = $javaHome
+            $info = Invoke-QuickCapture -FilePath $javaExe -Arguments '-XshowSettings:properties -version'
+            if ($info.Combined -match '(?m)^\s*java\.home\s*=\s*(.+?)\s*$') {
+                $detailHome = $Matches[1]
+            }
+            return @{ Ok = $true; Detail = ('已找到 JDK ' + $major + '：' + $detailHome) }
+        }
+    }
+    return @{ Ok = $false; Detail = '未找到 JDK 17 或更高版本（需要 java 与 javac）' }
+}
+
+function Resolve-LocalPropertiesValue {
+    param([string]$Value)
+    $sb = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt $Value.Length; $i++) {
+        if ($Value[$i] -eq '\' -and ($i + 1) -lt $Value.Length) {
+            $i++
+            [void]$sb.Append($Value[$i])
+        } else {
+            [void]$sb.Append($Value[$i])
+        }
+    }
+    return $sb.ToString()
+}
+
+function Get-AndroidSdkDir {
+    $localProperties = Join-Path $script:Root 'local.properties'
+    if (Test-Path -LiteralPath $localProperties) {
+        foreach ($line in [System.IO.File]::ReadAllLines($localProperties)) {
+            if ($line -match '^\s*sdk\.dir\s*=\s*(.+?)\s*$') {
+                $value = Resolve-LocalPropertiesValue -Value $Matches[1]
+                if ($value) { return $value }
+            }
+        }
+    }
+    if ($env:ANDROID_HOME) { return $env:ANDROID_HOME }
+    if ($env:ANDROID_SDK_ROOT) { return $env:ANDROID_SDK_ROOT }
+    return (Join-Path $env:LOCALAPPDATA 'Android\Sdk')
+}
+
+function Get-SdkManagerPath {
+    if ($script:SdkDir) {
+        $toolsRoot = Join-Path $script:SdkDir 'cmdline-tools'
+        if (Test-Path -LiteralPath $toolsRoot) {
+            $found = Get-ChildItem -LiteralPath $toolsRoot -Recurse -Filter 'sdkmanager.bat' -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1
+            if ($found) { return $found.FullName }
+        }
+    }
+    $cmd = Get-Command sdkmanager.bat -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    return $null
+}
+
+function Test-AndroidCmdlineTools {
+    $sdkmanager = Get-SdkManagerPath
+    if ($sdkmanager) { return @{ Ok = $true; Detail = ('已找到 sdkmanager：' + $sdkmanager) } }
+    return @{ Ok = $false; Detail = ('未找到 Android SDK Command-line Tools（' + (Join-Path $script:SdkDir 'cmdline-tools\latest\bin\sdkmanager.bat') + '）') }
+}
+
+function Test-AndroidLicenses {
+    $license = Join-Path $script:SdkDir 'licenses\android-sdk-license'
+    if ((Test-Path -LiteralPath $license) -and ((Get-Item -LiteralPath $license).Length -gt 0)) {
+        return @{ Ok = $true; Detail = 'Android SDK 许可已接受' }
+    }
+    return @{ Ok = $false; Detail = '尚未接受 Android SDK 许可协议（licenses\android-sdk-license 不存在）' }
+}
+
+function Get-MissingAndroidPackages {
+    $missing = @()
+    $sdk = $script:SdkDir
+    if (-not (Test-Path -LiteralPath (Join-Path $sdk 'platforms\android-36\android.jar'))) {
+        $missing += 'platforms;android-36'
+    }
+    $buildToolsOk = $false
+    $buildToolsDir = Join-Path $sdk 'build-tools'
+    if (Test-Path -LiteralPath $buildToolsDir) {
+        foreach ($dir in (Get-ChildItem -LiteralPath $buildToolsDir -Directory -ErrorAction SilentlyContinue)) {
+            $version = $null
+            if ([version]::TryParse($dir.Name, [ref]$version)) {
+                if ($version -ge [version]'36.0.0') { $buildToolsOk = $true }
+            }
+        }
+    }
+    if (-not $buildToolsOk) { $missing += 'build-tools;36.0.0' }
+    if (-not (Test-Path -LiteralPath (Join-Path $sdk 'platform-tools\adb.exe'))) {
+        $missing += 'platform-tools'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $sdk 'ndk\27.1.12297006\source.properties'))) {
+        $missing += 'ndk;27.1.12297006'
+    }
+    return $missing
+}
+
+function Test-AndroidPackages {
+    $missing = Get-MissingAndroidPackages
+    if ($missing.Count -eq 0) {
+        return @{ Ok = $true; Detail = 'Android SDK 组件齐全（platform 36 / build-tools 36+ / platform-tools / NDK 27.1.12297006）' }
+    }
+    return @{ Ok = $false; Detail = ('缺少 Android SDK 组件：' + ($missing -join '、')) }
+}
+
+# ---------------------------------------------------------------- installers
+
+function Install-RustToolchain {
+    param($Ui)
+    $installer = Join-Path $script:TempDir 'rustup-init.exe'
+    Invoke-DownloadWithProgress -Url 'https://win.rustup.rs/x86_64' -Destination $installer -Ui $Ui -DisplayName 'rustup-init.exe'
+    Invoke-WithProgress -FilePath $installer -ArgumentLine '-y --default-toolchain stable --profile minimal' -Ui $Ui -Status '正在安装 Rust 工具链（cargo / rustc / rustup）...' -SuccessCodes @(0)
+    Add-ToSessionPath (Get-CargoBinDir)
+}
+
+function Install-RustTarget {
+    param([string]$Target, $Ui)
+    $rustup = Get-RustupExe
+    if (-not $rustup) { throw 'rustup 未安装，无法添加 Rust 目标' }
+    Invoke-WithProgress -FilePath $rustup -ArgumentLine ('target add ' + $Target) -Ui $Ui -Status ('正在安装 Rust 目标 ' + $Target + '...') -SuccessCodes @(0)
+}
+
+function Install-MsvcBuildTools {
+    param($Ui)
+    $installer = Join-Path $script:TempDir 'vs_BuildTools.exe'
+    Invoke-DownloadWithProgress -Url 'https://aka.ms/vs/17/release/vs_BuildTools.exe' -Destination $installer -Ui $Ui -DisplayName 'Visual Studio Build Tools 安装程序'
+    $args = '--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+    Invoke-WithProgress -FilePath $installer -ArgumentLine $args -Ui $Ui -Status '正在安装 MSVC Build Tools（可能需要 5–20 分钟，请耐心等待）...' -SuccessCodes @(0, 3010, 1641) -Elevated
+}
+
+function Install-WixToolset {
+    param($Ui)
+    $zipPath = Join-Path $script:TempDir 'wix314-binaries.zip'
+    $url = 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip'
+    $expectedSha256 = '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31'
+    Invoke-DownloadWithProgress -Url $url -Destination $zipPath -Ui $Ui -DisplayName 'WiX Toolset 3.14.1'
+    Update-ProgressUi -Ui $Ui -Status '正在校验 WiX 下载文件...' -Percent -1
+    $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($actual -ne $expectedSha256) { throw ('WiX 下载校验失败：' + $actual) }
+    Update-ProgressUi -Ui $Ui -Status '正在解压 WiX Toolset...' -Percent -1
+    $extractDir = Join-Path $script:TempDir 'wix314-extract'
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+    $target = Join-Path $script:Root 'windows\build\tools\wix314'
+    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+    New-Item -ItemType Directory -Path $target -Force | Out-Null
+    Copy-Item -Path (Join-Path $extractDir '*') -Destination $target -Recurse -Force
+}
+
+function Install-JavaJdk {
+    param($Ui)
+    $msi = Join-Path $script:TempDir 'Temurin17-jdk.msi'
+    $url = 'https://api.adoptium.net/v3/installer/latest/17/ga/windows/x64/jdk/hotspot/normal/eclipse?project=jdk'
+    Invoke-DownloadWithProgress -Url $url -Destination $msi -Ui $Ui -DisplayName 'Adoptium Temurin JDK 17'
+    $argLine = '/i "' + $msi + '" /qn /norestart'
+    Invoke-WithProgress -FilePath 'msiexec.exe' -ArgumentLine $argLine -Ui $Ui -Status '正在安装 Adoptium Temurin JDK 17...' -SuccessCodes @(0, 3010, 1641) -Elevated
+    $candidates = @('C:\Program Files\Eclipse Adoptium', 'C:\Program Files\Java', 'C:\Program Files\Microsoft\jdk')
+    foreach ($base in $candidates) {
+        if (-not (Test-Path -LiteralPath $base)) { continue }
+        $dir = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+        if ($dir -and (Test-Path -LiteralPath (Join-Path $dir.FullName 'bin\java.exe'))) {
+            $env:JAVA_HOME = $dir.FullName
+            Add-ToSessionPath (Join-Path $dir.FullName 'bin')
+            return
+        }
+    }
+}
+
+function Get-AndroidCmdlineToolsUrl {
+    param($Ui)
+    Update-ProgressUi -Ui $Ui -Status '正在获取 Android Command-line Tools 下载地址...' -Percent -1
+    try {
+        $xmlText = (Invoke-WebRequest -Uri 'https://dl.google.com/android/repository/repository2-3.xml' -UseBasicParsing -TimeoutSec 60).Content
+        [xml]$xml = $xmlText
+        $package = $xml.SelectSingleNode("//remotePackage[@path='cmdline-tools;latest']")
+        if ($package) {
+            foreach ($archive in $package.SelectNodes('.//archive')) {
+                $hostNode = $archive.SelectSingleNode('host-os')
+                $urlNode = $archive.SelectSingleNode('.//complete/url')
+                if ($urlNode -and (-not $hostNode -or $hostNode.InnerText.Trim() -eq 'windows')) {
+                    return ('https://dl.google.com/android/repository/' + $urlNode.InnerText.Trim())
+                }
+            }
+        }
+    } catch {}
+    return 'https://dl.google.com/android/repository/commandlinetools-win-13114758_latest.zip'
+}
+
+function Install-AndroidCmdlineTools {
+    param($Ui)
+    $sdk = $script:SdkDir
+    if (-not (Test-Path -LiteralPath $sdk)) {
+        New-Item -ItemType Directory -Path $sdk -Force | Out-Null
+    }
+    $url = Get-AndroidCmdlineToolsUrl -Ui $Ui
+    $zipPath = Join-Path $script:TempDir 'cmdline-tools.zip'
+    Invoke-DownloadWithProgress -Url $url -Destination $zipPath -Ui $Ui -DisplayName 'Android Command-line Tools'
+    Update-ProgressUi -Ui $Ui -Status '正在解压 Android Command-line Tools...' -Percent -1
+    $extractDir = Join-Path $script:TempDir 'cmdline-tools-extract'
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+    $inner = Join-Path $extractDir 'cmdline-tools'
+    if (-not (Test-Path -LiteralPath $inner)) {
+        $first = Get-ChildItem -LiteralPath $extractDir -Directory | Select-Object -First 1
+        if (-not $first) { throw 'Android Command-line Tools 压缩包内容异常' }
+        $inner = $first.FullName
+    }
+    $parent = Join-Path $sdk 'cmdline-tools'
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    $dest = Join-Path $parent 'latest'
+    if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+    Copy-Item -Path $inner -Destination $dest -Recurse -Force
+}
+
+function New-YesResponseFile {
+    $path = Join-Path $script:TempDir ('licenses-' + [guid]::NewGuid().ToString('N') + '.txt')
+    $lines = @()
+    for ($i = 0; $i -lt 100; $i++) { $lines += 'y' }
+    [System.IO.File]::WriteAllLines($path, $lines, [System.Text.Encoding]::ASCII)
+    return $path
+}
+
+function Install-AndroidLicenses {
+    param($Ui)
+    $sdkmanager = Get-SdkManagerPath
+    if (-not $sdkmanager) { throw 'sdkmanager 未安装' }
+    $resp = New-YesResponseFile
+    $cmdLine = '/d /c ""' + $sdkmanager + '" --sdk_root="' + $script:SdkDir + '" --licenses < "' + $resp + '""'
+    Invoke-WithProgress -FilePath 'cmd.exe' -ArgumentLine $cmdLine -Ui $Ui -Status '正在接受 Android SDK 许可协议...' -SuccessCodes @(0)
+}
+
+function Install-AndroidPackages {
+    param($Ui)
+    $sdkmanager = Get-SdkManagerPath
+    if (-not $sdkmanager) { throw 'sdkmanager 未安装' }
+    $missing = Get-MissingAndroidPackages
+    if ($missing.Count -eq 0) { return }
+    $resp = New-YesResponseFile
+    $quotedArgs = @('--sdk_root="' + $script:SdkDir + '"')
+    foreach ($pkg in $missing) { $quotedArgs += ('"' + $pkg + '"') }
+    $cmdLine = '/d /c ""' + $sdkmanager + '" ' + ($quotedArgs -join ' ') + ' < "' + $resp + '""'
+    Invoke-WithProgress -FilePath 'cmd.exe' -ArgumentLine $cmdLine -Ui $Ui -Status ('正在安装 Android SDK 组件（' + ($missing -join '、') + '）...') -SuccessCodes @(0)
+}
+
+# ---------------------------------------------------------------- dependency list
+
+function Get-RequiredDependencies {
+    param([bool]$IncludeWindows, [bool]$IncludeAndroid)
+    $deps = @()
+
+    $deps += @{
+        Id = 'rust-toolchain'
+        Name = 'Rust 工具链（cargo / rustc / rustup）'
+        Reason = 'Windows 与 Android 的 Rust 核心、TSF DLL 和 JNI 库都由 Cargo 编译。'
+        InstallDescription = '从 https://win.rustup.rs/x86_64 下载官方 rustup-init.exe，按当前用户静默安装 stable 工具链（minimal profile）。'
+        Estimate = '约 1–3 分钟'
+        RequiresAdmin = $false
+        Manual = '运行 winget install Rustlang.Rustup，或访问 https://rustup.rs 下载 rustup-init.exe 安装。'
+        Check = { Test-RustToolchain }
+        Install = {
+            param($ui)
+            Install-RustToolchain -Ui $ui
+        }
+    }
+
+    if ($IncludeWindows) {
+        $deps += @{
+            Id = 'rust-target-windows'
+            Name = 'Rust 目标 x86_64-pc-windows-msvc'
+            Reason = 'Windows TSF DLL、设置程序、托盘与测试程序需要编译为 x86_64-pc-windows-msvc。'
+            InstallDescription = '运行 rustup target add x86_64-pc-windows-msvc。'
+            Estimate = '约 10–60 秒'
+            RequiresAdmin = $false
+            Manual = '运行 rustup target add x86_64-pc-windows-msvc。'
+            Check = { Test-RustTarget -Target 'x86_64-pc-windows-msvc' }
+            Install = {
+                param($ui)
+                Install-RustTarget -Target 'x86_64-pc-windows-msvc' -Ui $ui
+            }
+        }
+        $deps += @{
+            Id = 'msvc-build-tools'
+            Name = 'MSVC Build Tools（Visual Studio C++ 生成工具）'
+            Reason = 'Rust 在 Windows 上链接 DLL/EXE 需要 MSVC 链接器与 Windows SDK。'
+            InstallDescription = '下载 Visual Studio Build Tools 引导程序，以管理员权限静默安装 VCTools 工作负载及推荐组件。'
+            Estimate = '约 5–20 分钟（下载量较大）'
+            RequiresAdmin = $true
+            Manual = '下载 https://aka.ms/vs/17/release/vs_BuildTools.exe，或运行 winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"。'
+            Check = { Test-MsvcBuildTools }
+            Install = {
+                param($ui)
+                Install-MsvcBuildTools -Ui $ui
+            }
+        }
+        $deps += @{
+            Id = 'wix'
+            Name = 'WiX Toolset 3.14（MSI 打包）'
+            Reason = 'Windows 构建流程会使用 candle.exe / light.exe 生成 Conime-x64.msi 安装包。'
+            InstallDescription = '下载 WiX Toolset 3.14.1 便携压缩包，校验 SHA256 后解压到 windows\build\tools\wix314。'
+            Estimate = '约 10–30 秒'
+            RequiresAdmin = $false
+            Manual = '安装 WiX Toolset v3.14 并设置环境变量 CONIME_WIX_DIR 指向其 bin 目录，或让 windows\package_msi.ps1 自动下载。'
+            Check = { Test-WixToolset }
+            Install = {
+                param($ui)
+                Install-WixToolset -Ui $ui
+            }
+        }
+    }
+
+    if ($IncludeAndroid) {
+        $deps += @{
+            Id = 'java'
+            Name = 'JDK 17+（java / javac）'
+            Reason = 'Gradle 构建 Android APK 需要 JDK 17 或更高版本。'
+            InstallDescription = '从 Adoptium 下载 Temurin JDK 17 MSI，并以管理员权限静默安装。'
+            Estimate = '约 1–3 分钟'
+            RequiresAdmin = $true
+            Manual = '运行 winget install EclipseAdoptium.Temurin.17.JDK，或从 https://adoptium.net 安装 JDK 17+ 并设置 JAVA_HOME。'
+            Check = { Test-JavaJdk }
+            Install = {
+                param($ui)
+                Install-JavaJdk -Ui $ui
+            }
+        }
+        $deps += @{
+            Id = 'rust-target-android'
+            Name = 'Rust 目标 aarch64-linux-android'
+            Reason = 'Android 端的 Rust JNI 库 libconime_core.so 交叉编译到 arm64-v8a。'
+            InstallDescription = '运行 rustup target add aarch64-linux-android。'
+            Estimate = '约 10–60 秒'
+            RequiresAdmin = $false
+            Manual = '运行 rustup target add aarch64-linux-android。'
+            Check = { Test-RustTarget -Target 'aarch64-linux-android' }
+            Install = {
+                param($ui)
+                Install-RustTarget -Target 'aarch64-linux-android' -Ui $ui
+            }
+        }
+        $deps += @{
+            Id = 'android-cmdline-tools'
+            Name = 'Android SDK Command-line Tools'
+            Reason = '需要通过 sdkmanager 安装 Android SDK 组件并管理许可协议。'
+            InstallDescription = '下载 Google 官方 Android Command-line Tools，解压到 SDK 目录的 cmdline-tools\latest。'
+            Estimate = '约 1–2 分钟'
+            RequiresAdmin = $false
+            Manual = '从 Android 开发者网站下载 Command-line Tools，解压到 <Android SDK>\cmdline-tools\latest。'
+            Check = { Test-AndroidCmdlineTools }
+            Install = {
+                param($ui)
+                Install-AndroidCmdlineTools -Ui $ui
+            }
+        }
+        $deps += @{
+            Id = 'android-licenses'
+            Name = 'Android SDK 许可协议'
+            Reason = '安装 platform、build-tools、platform-tools 与 NDK 前必须接受 Android SDK 许可。'
+            InstallDescription = '运行 sdkmanager --licenses 并自动输入 y 接受许可协议。'
+            Estimate = '约 5–15 秒'
+            RequiresAdmin = $false
+            Manual = '运行 <Android SDK>\cmdline-tools\latest\bin\sdkmanager.bat --licenses 并接受许可。'
+            Check = { Test-AndroidLicenses }
+            Install = {
+                param($ui)
+                Install-AndroidLicenses -Ui $ui
+            }
+        }
+        $deps += @{
+            Id = 'android-sdk-packages'
+            Name = 'Android SDK 平台与 NDK 组件'
+            Reason = '项目需要 compileSdk 36、build-tools 36+、platform-tools 与 NDK 27.1.12297006。'
+            InstallDescription = '运行 sdkmanager 安装 platforms;android-36、build-tools;36.0.0、platform-tools、ndk;27.1.12297006。'
+            Estimate = '约 2–10 分钟（取决于下载速度）'
+            RequiresAdmin = $false
+            Manual = '运行 sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;27.1.12297006"。'
+            Check = { Test-AndroidPackages }
+            Install = {
+                param($ui)
+                Install-AndroidPackages -Ui $ui
+            }
+        }
+    }
+    return $deps
+}
+
+function Invoke-EnvironmentSetup {
+    param([array]$Dependencies)
+    $results = @()
+    foreach ($dep in $Dependencies) {
+        $check = & $dep.Check
+        $results += @{ Dep = $dep; Result = $check }
+    }
+
+    if ($script:CheckOnly) {
+        foreach ($entry in $results) {
+            if ($entry.Result.Ok) {
+                Write-Host ('[OK]      ' + $entry.Dep.Name + ' - ' + $entry.Result.Detail)
+            } else {
+                Write-Host ('[MISSING] ' + $entry.Dep.Name + ' - ' + $entry.Result.Detail)
+            }
+        }
+        $allOk = @($results | Where-Object { -not $_.Result.Ok }).Count -eq 0
+        return $allOk
+    }
+
+    $missing = @($results | Where-Object { -not $_.Result.Ok })
+    if ($missing.Count -eq 0) {
+        Write-Host '环境检查通过。'
+        return $true
+    }
+    foreach ($entry in $missing) {
+        Write-Host ('缺少环境：' + $entry.Dep.Name + ' - ' + $entry.Result.Detail)
+    }
+    if (-not $script:FromGui) {
+        Write-Host '请运行 build.cmd（不带参数）使用图形界面自动安装，或按提示手动安装。'
+        return $false
+    }
+
+    $summaryLines = @('环境检查完成：共 ' + $results.Count + ' 项，缺少 ' + $missing.Count + ' 项。', '')
+    foreach ($entry in $results) {
+        if ($entry.Result.Ok) {
+            $summaryLines += ('[已安装] ' + $entry.Dep.Name)
+        } else {
+            $summaryLines += ('[缺失]   ' + $entry.Dep.Name + '：' + $entry.Result.Detail)
+        }
+    }
+    $summaryLines += ''
+    $summaryLines += '点击“确定”后将逐项询问是否自动安装，并显示安装进度。'
+    [void][System.Windows.Forms.MessageBox]::Show(($summaryLines -join [Environment]::NewLine), 'Conime 构建 - 环境检查', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+
+    $step = 0
+    $total = $missing.Count
+    foreach ($entry in $missing) {
+        $step++
+        $dep = $entry.Dep
+        $current = & $dep.Check
+        if ($current.Ok) { continue }
+        if (-not (Show-ConfirmInstallDialog -Dep $dep -Step $step -Total $total -Detail $current.Detail)) {
+            Show-ManualInstructions -Dep $dep -Detail $current.Detail
+            return $false
+        }
+        $ui = New-ProgressUi -Title ('正在安装构建环境 (' + $step + '/' + $total + ')') -Status ('准备安装：' + $dep.Name)
+        try {
+            & $dep.Install $ui
+        } catch {
+            $err = $_.Exception.Message
+            Close-ProgressUi $ui
+            $msg = '自动安装失败：' + [Environment]::NewLine + $err + [Environment]::NewLine + [Environment]::NewLine + '手动安装方法：' + [Environment]::NewLine + $dep.Manual
+            [void][System.Windows.Forms.MessageBox]::Show($msg, 'Conime 构建 - 安装失败', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            return $false
+        }
+        Close-ProgressUi $ui
+        $after = & $dep.Check
+        if (-not $after.Ok) {
+            $msg = '安装程序已结束，但环境检测仍未通过：' + [Environment]::NewLine + $after.Detail + [Environment]::NewLine + [Environment]::NewLine
+            $msg += '如果刚安装 MSVC Build Tools 或 JDK，可能需要重新打开终端或重启电脑后再试。' + [Environment]::NewLine + '手动安装方法：' + [Environment]::NewLine + $dep.Manual
+            [void][System.Windows.Forms.MessageBox]::Show($msg, 'Conime 构建 - 检测未通过', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            return $false
+        }
+    }
+
+    foreach ($dep in $Dependencies) {
+        $check = & $dep.Check
+        if (-not $check.Ok) {
+            Write-Host ('环境复检失败：' + $dep.Name + ' - ' + $check.Detail)
+            return $false
+        }
+    }
+    Write-Host '所有构建环境已就绪。'
+    return $true
+}
+
+# ---------------------------------------------------------------- build jobs
+
+function Get-BuildJobs {
+    param([string]$SelectedChoice)
+    $jobs = @()
+    if ($SelectedChoice -eq '1' -or $SelectedChoice -eq '2') {
+        $jobs += @{ Id = 'windows'; Title = 'Windows（Release + 测试 + MSI）'; OutputKind = 'msi' }
+    }
+    if ($SelectedChoice -eq '1' -or $SelectedChoice -eq '3') {
+        $jobs += @{ Id = 'android'; Title = 'Android（assembleDebug）'; OutputKind = 'apk' }
+    }
+    return $jobs
+}
+
+function Invoke-BuildJob {
+    param([hashtable]$Job, [int]$Step, [int]$Total)
+    $filePath = ''
+    $argLine = ''
+    if ($Job.Id -eq 'windows') {
+        $filePath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $scriptPath = Join-Path $script:Root 'windows\package_msi.ps1'
+        $argLine = Join-ProcessArguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath, '-Test')
+    } else {
+        $filePath = Join-Path $env:SystemRoot 'System32\cmd.exe'
+        $gradlew = Join-Path $script:Root 'gradlew.bat'
+        $argLine = '/d /c ""' + $gradlew + '" assembleDebug"'
+        $env:ANDROID_HOME = $script:SdkDir
+        $env:ANDROID_SDK_ROOT = $script:SdkDir
+    }
+
+    if ($script:FromGui) {
+        $ui = New-ProgressUi -Title ('正在构建 (' + $Step + '/' + $Total + ')') -Status ('正在构建 ' + $Job.Title + '...')
+        try {
+            Invoke-WithProgress -FilePath $filePath -ArgumentLine $argLine -WorkingDirectory $script:Root -Ui $ui -Status ('正在构建 ' + $Job.Title + '...') -SuccessCodes @(0)
+        } finally {
+            Close-ProgressUi $ui
+        }
+    } else {
+        Write-Host ''
+        Write-Host ('==> 构建 ' + $Job.Title) -ForegroundColor Cyan
+        Invoke-WithProgress -FilePath $filePath -ArgumentLine $argLine -WorkingDirectory $script:Root -Ui $null -Status ('正在构建 ' + $Job.Title + '...') -SuccessCodes @(0)
+    }
+}
+
+function Get-BuildResultDetails {
+    param([array]$Jobs)
+    $details = @()
+    foreach ($job in $Jobs) {
+        if ($job.Id -eq 'windows') {
+            $dist = Join-Path $script:Root 'windows\build\dist'
+            $msi = Get-ChildItem -LiteralPath $dist -Filter '*.msi' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($msi) { $details += ('MSI: ' + $msi.FullName) }
+        } elseif ($job.Id -eq 'android') {
+            $apk = Join-Path $script:Root 'app\build\outputs\apk\debug\app-debug.apk'
+            if (Test-Path -LiteralPath $apk) { $details += ('APK: ' + $apk) }
+        }
+    }
+    return $details
+}
+
+# ---------------------------------------------------------------- main
+
+$selected = $Choice
+if (-not $selected) { $selected = Show-ChoiceDialog }
+if (-not $selected) { exit 0 }
+
+$script:TempDir = Join-Path $env:TEMP ('conime-build-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $script:TempDir -Force | Out-Null
+$script:SdkDir = Get-AndroidSdkDir
+
+$includeWindows = $selected -eq '1' -or $selected -eq '2'
+$includeAndroid = $selected -eq '1' -or $selected -eq '3'
+$exitCode = 0
 
 try {
-    Set-Location -LiteralPath $root
-    if ($buildWindows) { Build-Windows }
-    if ($buildAndroid) { Build-Android }
-
-    $details = @()
-    if ($buildWindows) {
-        $msi = Get-ChildItem -LiteralPath (Join-Path $root 'windows\build\dist') -Filter '*.msi' -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($msi) { $details += ('MSI: ' + $msi.FullName) }
+    $deps = Get-RequiredDependencies -IncludeWindows $includeWindows -IncludeAndroid $includeAndroid
+    $envReady = Invoke-EnvironmentSetup -Dependencies $deps
+    if (-not $envReady) {
+        $exitCode = 1
+    } elseif ($script:CheckOnly) {
+        $exitCode = 0
+    } else {
+        $jobs = Get-BuildJobs -SelectedChoice $selected
+        $index = 0
+        foreach ($job in $jobs) {
+            $index++
+            Invoke-BuildJob -Job $job -Step $index -Total $jobs.Count
+        }
+        $details = Get-BuildResultDetails -Jobs $jobs
+        $message = '构建完成。'
+        if ($details.Count -gt 0) {
+            $message += [Environment]::NewLine + [Environment]::NewLine + ($details -join [Environment]::NewLine)
+        }
+        Write-Host ''
+        Write-Host $message -ForegroundColor Green
+        if ($script:FromGui) {
+            [void][System.Windows.Forms.MessageBox]::Show($message, 'Conime 构建', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        }
     }
-    if ($buildAndroid) {
-        $apk = Join-Path $root 'app\build\outputs\apk\debug\app-debug.apk'
-        if (Test-Path -LiteralPath $apk) { $details += ('APK: ' + $apk) }
-    }
-    $message = '构建完成。'
-    if ($details.Count -gt 0) { $message += [Environment]::NewLine + [Environment]::NewLine + ($details -join [Environment]::NewLine) }
-    Write-Host ''
-    Write-Host $message -ForegroundColor Green
-    if ($fromGui) {
-        [void][System.Windows.Forms.MessageBox]::Show($message, 'Conime 构建', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-    }
-    exit 0
 } catch {
     $message = $_.Exception.Message
     Write-Host ''
     Write-Host ('构建失败: ' + $message) -ForegroundColor Red
-    if ($fromGui) {
+    if ($script:FromGui) {
         [void][System.Windows.Forms.MessageBox]::Show(('构建失败：' + [Environment]::NewLine + $message), 'Conime 构建', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     }
-    exit 1
+    $exitCode = 1
+} finally {
+    if ($script:TempDir -and (Test-Path -LiteralPath $script:TempDir)) {
+        Remove-Item -LiteralPath $script:TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
+exit $exitCode
