@@ -140,3 +140,20 @@
     - **语种提示动态加权与兜底重解码**：SenseVoice 默认使用 `auto` 自动语种检测；当短促发音（如单字“是/对/好”）返回空、乱码、被拒的日韩语种或极低置信度单音节时，自动以当前键盘主语种（中文键盘传 `zh`，英文键盘传 `en`）执行一次兜底重解码。
     - **对齐 SenseVoice 最佳采样窗口（15~20s 自动分段）**：当单次按住说话超过 `15~20` 秒时，在 Silero VAD 检测到 `0.8~1.2` 秒静音停顿点处自动切片，将前半段音频提前送入 SenseVoice 定稿上屏并清空该段缓冲，避免超长音频注意力衰减导致吞字或漏字。
   - **验收标准**：用户高频英文词与专有名词流式识别准确率明显提升；短促单字不再误判为日韩语被丢弃；连续长按说话超过 25 秒可自动分段上屏且不漏字。
+
+
+- [ ] **T12: 大文件 Git 忽略配置与 `build.cmd` 自动检测下载 `.onnx` 模型资源**
+  - **目标文件**：`.gitignore`、`build.cmd`（及底层调用的构建检查脚本）
+  - **具体要求**：
+    - **禁止大文件纳入 Git 版本控制**：在根目录 `.gitignore` 中添加 `*.onnx` 和 `*.wav` 忽略规则，避免庞大的模型权重文件与测试音频录音污染 Git 仓库历史。
+    - **构建前自动检测与下载 `.onnx` 资源**：在 `build.cmd` 的构建环境与资源预检阶段，自动校验 `app/src/main/assets/sherpa/` 下全部必需的 `.onnx` 模型文件（流式 Zipformer 模型、SenseVoice int8 模型及 `silero_vad.onnx`）是否存在且非空。
+    - **缺失提示与自动拉取**：若检测到缺失任意 `.onnx` 模型文件，在 `build.cmd` 界面/日志中提示缺失项并自动从官方 GitHub Release（`k2-fsa/sherpa-onnx`）下载解压至对应目录（支持 `-CheckOnly` 模式下报告缺失状态）。
+  - **验收标准**：`git status` 不会追踪任何 `.onnx` 或 `.wav` 文件；删除本地某个 `.onnx` 后运行 `build.cmd` 可自动检测到缺失并重新下载恢复，随后正常完成构建。
+
+- [ ] **T13: 升级双端语音识别主力模型至最新高精度版本（2025-09-09 SenseVoice + 2023-02-20 Zipformer）**
+  - **目标文件**：`build.cmd`（模型下载清单）、`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`rust/conime-voice/src/lib.rs`、`README.md`
+  - **具体要求**：
+    - **升级全平台离线定稿模型**：将定稿模型从旧版 `2024-07-17` 升级为 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09`（体积约 228 MB，保持 C-API/JNI 接口零改动原位替换，大幅提升中英混说、抗噪与标点断句准确率）。
+    - **升级双语流式预览模型**：将流式模型从 `small` 版（`2023-02-16`）升级为标准版 `sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20`（int8 量化版），提升流式预览跟手准确率并完整支持 `hotwords_file` 热词增强。
+    - **更新构建下载清单一并校验**：在 `build.cmd` 的自动检测下载逻辑中更新上述两套主力模型与 `silero_vad.onnx` 的下载 URL、文件名校验与解压映射路径，确保 Android APK 打包与 Windows MSI 打包均自动使用最新模型资产。
+  - **验收标准**：运行 `build.cmd` 可自动拉取 `2025-09-09` 版 SenseVoice 与 `2023-02-20` 版 Zipformer int8 模型并成功构建 Android 与 Windows 产物，双端实测中英混说与热词识别准确率正常生效。
