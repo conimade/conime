@@ -1202,6 +1202,17 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
         88,
         30,
     );
+    let version_text = format!("版本 v{}", env!("CARGO_PKG_VERSION"));
+    add(
+        "STATIC",
+        &version_text,
+        SS_CENTER as u32,
+        0,
+        476,
+        606,
+        228,
+        20,
+    );
 
     if !(*app).slider.is_null() {
         SendMessageW(

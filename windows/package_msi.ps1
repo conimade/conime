@@ -58,7 +58,7 @@ if (-not $Version) {
     if ($tagVersion -and $tagVersion -match '^\d+\.\d+\.\d+$') {
         $Version = $tagVersion
     } else {
-        $Version = '1.2.4'
+        $Version = '1.2.5'
     }
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {

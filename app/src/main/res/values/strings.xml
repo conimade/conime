@@ -67,7 +67,7 @@
     <string name="settings_test_hint_voice_off">点这里试用注音输入</string>
     <string name="settings_test_title">试用键盘</string>
     <string name="settings_test_hint">点这里，然后长按空格键说话</string>
-    <string name="settings_version">版本 %1$s</string>
+    <string name="settings_version">版本 v%1$s</string>
     <string name="settings_footer">注音候选数据来自 CC-CEDICT，字符频率来自 Rime essay 语料。</string>
     <string name="ime_not_enabled">请先启用 Conime 输入法</string>
     <string name="open_settings">去设置</string>
