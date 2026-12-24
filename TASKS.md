@@ -9,7 +9,7 @@
 
 ## 阶段一：Rust 核心口语顺滑算法（去语气词、冗余标点与口吃折叠）
 
-- [ ] **T01: 实现 Rust 纯文本口语顺滑模块 (`rust/conime-core`)**
+- [x] **T01: 实现 Rust 纯文本口语顺滑模块 (`rust/conime-core`)**
   - **目标文件**：`rust/conime-core/src/voice_clean.rs`、`rust/conime-core/src/lib.rs`
   - **具体要求**：
     - 零外部重型依赖实现 `clean_voice_text(raw: &str) -> String`。
@@ -19,7 +19,7 @@
     - **标点拓扑修复**：保留句中逗号与句中/句末问号/感叹号；合并连续重复标点（强语气符号优先）；剥离句首残余标点与句末多余句号/逗号；在英文单词间及中英文交界处规范空格。
   - **验收标准**：在 `voice_clean.rs` 中编写完整的 `#[cfg(test)]` 单元测试，运行 `cargo test -p conime-core` 100% 通过。
 
-- [ ] **T02: 暴露 JNI 接口供 Android 端调用 (`rust/conime-jni`)**
+- [x] **T02: 暴露 JNI 接口供 Android 端调用 (`rust/conime-jni`)**
   - **目标文件**：`rust/conime-jni/src/lib.rs`、`app/src/main/java/com/conime/ime/input/NativeCore.kt`
   - **具体要求**：
     - 新增 JNI 导出函数 `Java_com_conime_ime_input_NativeCore_cleanVoiceText`，内部调用 `conime_core::clean_voice_text`。
@@ -30,7 +30,7 @@
 
 ## 阶段二：Android 端中英双语放开与文本后处理集成
 
-- [ ] **T03: 解除中英文键盘的语音语种门禁 (`VoiceText.kt` & `LocalSpeechRecognizer.kt`)**
+- [x] **T03: 解除中英文键盘的语音语种门禁 (`VoiceText.kt` & `LocalSpeechRecognizer.kt`)**
   - **目标文件**：`app/src/main/java/com/conime/ime/voice/VoiceText.kt`、`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`app/src/main/java/com/conime/ime/voice/VoiceS2T.kt`
   - **具体要求**：
     - 检查 `LocalSpeechRecognizer.kt`，确保 SenseVoice 初始化的 `language` 参数为自动检测（`""` 或 `"auto"`），不随键盘模式写死单一语言。
