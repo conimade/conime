@@ -62,6 +62,12 @@ pub const MIN_FLIGHT_DURATION_MS: i32 = 100;
 pub const MAX_FLIGHT_DURATION_MS: i32 = 2000;
 pub const MAX_TYPING_SPEED_INFLUENCE: i32 = 100;
 
+pub const VOICE_HOTKEY_RMENU: u32 = 0xA5;
+pub const VOICE_HOTKEY_RCONTROL: u32 = 0xA3;
+pub const VOICE_HOTKEY_F2: u32 = 0x71;
+pub const VOICE_HOTKEY_F3: u32 = 0x72;
+pub const DEFAULT_VOICE_HOTKEY_VK: u32 = VOICE_HOTKEY_RMENU;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnimationSettings {
     pub enabled: bool,
@@ -107,6 +113,8 @@ pub struct AppSettings {
     pub candidate_badge_color: ColorRef,
     pub show_virtual_keyboard: bool,
     pub full_width_symbols: bool,
+    pub voice_enabled: bool,
+    pub voice_hotkey_vk: u32,
     pub animation: AnimationSettings,
 }
 
@@ -119,6 +127,8 @@ impl Default for AppSettings {
             candidate_badge_color: DEFAULT_CANDIDATE_BADGE_COLOR,
             show_virtual_keyboard: false,
             full_width_symbols: true,
+            voice_enabled: false,
+            voice_hotkey_vk: DEFAULT_VOICE_HOTKEY_VK,
             animation: AnimationSettings::default(),
         }
     }
@@ -222,6 +232,13 @@ pub fn normalize_candidate_badge_color(value: ColorRef) -> ColorRef {
     value & 0x00FF_FFFF
 }
 
+pub fn normalize_voice_hotkey_vk(value: u32) -> u32 {
+    match value {
+        VOICE_HOTKEY_RMENU | VOICE_HOTKEY_RCONTROL | VOICE_HOTKEY_F2 | VOICE_HOTKEY_F3 => value,
+        _ => DEFAULT_VOICE_HOTKEY_VK,
+    }
+}
+
 pub fn normalize_candidate_font_family(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -302,6 +319,7 @@ struct WriteFlags {
     virtual_keyboard: bool,
     animation: bool,
     full_width_symbols: bool,
+    voice: bool,
 }
 
 fn write_values(settings: &AppSettings, flags: WriteFlags) -> bool {
@@ -391,6 +409,14 @@ fn write_values(settings: &AppSettings, flags: WriteFlags) -> bool {
             if settings.full_width_symbols { 1 } else { 0 },
         );
     }
+    if flags.voice {
+        ok &= write_dword(key, "VoiceEnabled", if settings.voice_enabled { 1 } else { 0 });
+        ok &= write_dword(
+            key,
+            "VoiceHotkeyVk",
+            normalize_voice_hotkey_vk(settings.voice_hotkey_vk),
+        );
+    }
     if flags.animation {
         let mut animation = settings.animation.clone();
         normalize_animation_settings(&mut animation);
@@ -438,6 +464,12 @@ pub fn load_settings() -> AppSettings {
     if let Some(full) = read_dword("FullWidthSymbols") {
         settings.full_width_symbols = full != 0;
     }
+    if let Some(enabled) = read_dword("VoiceEnabled") {
+        settings.voice_enabled = enabled != 0;
+    }
+    if let Some(hotkey) = read_dword("VoiceHotkeyVk") {
+        settings.voice_hotkey_vk = normalize_voice_hotkey_vk(hotkey);
+    }
     settings.animation = load_animation_settings();
     settings
 }
@@ -470,6 +502,16 @@ pub fn load_show_virtual_keyboard() -> bool {
 
 pub fn load_full_width_symbols() -> bool {
     read_dword("FullWidthSymbols").unwrap_or(1) != 0
+}
+
+pub fn load_voice_enabled() -> bool {
+    read_dword("VoiceEnabled").unwrap_or(0) != 0
+}
+
+pub fn load_voice_hotkey_vk() -> u32 {
+    read_dword("VoiceHotkeyVk")
+        .map(normalize_voice_hotkey_vk)
+        .unwrap_or(DEFAULT_VOICE_HOTKEY_VK)
 }
 
 pub fn load_animation_settings() -> AnimationSettings {
@@ -526,6 +568,7 @@ fn empty_flags() -> WriteFlags {
         virtual_keyboard: false,
         animation: false,
         full_width_symbols: false,
+        voice: false,
     }
 }
 
@@ -569,6 +612,15 @@ pub fn save_show_virtual_keyboard(show: bool) -> bool {
     write_values(&settings, flags)
 }
 
+pub fn save_voice_settings(enabled: bool, hotkey_vk: u32) -> bool {
+    let mut settings = AppSettings::default();
+    settings.voice_enabled = enabled;
+    settings.voice_hotkey_vk = normalize_voice_hotkey_vk(hotkey_vk);
+    let mut flags = empty_flags();
+    flags.voice = true;
+    write_values(&settings, flags)
+}
+
 pub fn save_settings(settings: &AppSettings) -> bool {
     let flags = WriteFlags {
         script: true,
@@ -578,6 +630,7 @@ pub fn save_settings(settings: &AppSettings) -> bool {
         virtual_keyboard: true,
         animation: true,
         full_width_symbols: true,
+        voice: true,
     };
     write_values(settings, flags)
 }

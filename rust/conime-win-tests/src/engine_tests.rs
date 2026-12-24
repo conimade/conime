@@ -160,6 +160,31 @@ fn main() {
     check(next_virtual_key_color(6) == 0, "color 6", line!());
     check(next_virtual_key_color(7) == 0, "color 7", line!());
     check(AppSettings::default().full_width_symbols, "default full width", line!());
+    {
+        let defaults = AppSettings::default();
+        check(!defaults.voice_enabled, "default voice disabled", line!());
+        check(
+            defaults.voice_hotkey_vk == config::VOICE_HOTKEY_RMENU,
+            "default voice hotkey",
+            line!(),
+        );
+        check(
+            config::normalize_voice_hotkey_vk(config::VOICE_HOTKEY_RCONTROL)
+                == config::VOICE_HOTKEY_RCONTROL,
+            "voice hotkey right ctrl",
+            line!(),
+        );
+        check(
+            config::normalize_voice_hotkey_vk(config::VOICE_HOTKEY_F2) == config::VOICE_HOTKEY_F2,
+            "voice hotkey f2",
+            line!(),
+        );
+        check(
+            config::normalize_voice_hotkey_vk(0xDEAD) == config::DEFAULT_VOICE_HOTKEY_VK,
+            "voice hotkey fallback",
+            line!(),
+        );
+    }
     check(
         config::normalize_candidate_badge_color(0x00030201) == 0x00030201,
         "badge color",

@@ -94,6 +94,15 @@ const IDC_PARABOLA_MAX: i32 = 1032;
 const IDC_FLIGHT_DURATION: i32 = 1033;
 const IDC_SPEED_INFLUENCE: i32 = 1034;
 const IDC_COMMIT_DELAY: i32 = 1035;
+const IDC_VOICE_ENABLED: i32 = 1036;
+const IDC_VOICE_HOTKEY: i32 = 1037;
+
+const VOICE_HOTKEYS: &[(&str, u32)] = &[
+    ("右 Alt（默认）", conime_config::VOICE_HOTKEY_RMENU),
+    ("右 Ctrl", conime_config::VOICE_HOTKEY_RCONTROL),
+    ("F2", conime_config::VOICE_HOTKEY_F2),
+    ("F3", conime_config::VOICE_HOTKEY_F3),
+];
 
 struct AppState {
     instance: HINSTANCE,
@@ -107,6 +116,8 @@ struct AppState {
     font_combo: HWND,
     preview: HWND,
     virtual_keyboard_check: HWND,
+    voice_enabled_check: HWND,
+    voice_hotkey_combo: HWND,
     full_symbol_radio: HWND,
     half_symbol_radio: HWND,
     badge_color_button: HWND,
@@ -156,6 +167,8 @@ fn new_app() -> AppState {
         font_combo: ptr::null_mut(),
         preview: ptr::null_mut(),
         virtual_keyboard_check: ptr::null_mut(),
+        voice_enabled_check: ptr::null_mut(),
+        voice_hotkey_combo: ptr::null_mut(),
         full_symbol_radio: ptr::null_mut(),
         half_symbol_radio: ptr::null_mut(),
         badge_color_button: ptr::null_mut(),
@@ -266,6 +279,19 @@ fn compare_family(left: &[u16], right: &[u16]) -> std::cmp::Ordering {
     let l = String::from_utf16_lossy(left);
     let r = String::from_utf16_lossy(right);
     l.to_lowercase().cmp(&r.to_lowercase())
+}
+
+unsafe fn selected_voice_hotkey() -> u32 {
+    let app = APP;
+    if (*app).voice_hotkey_combo.is_null() {
+        return conime_config::DEFAULT_VOICE_HOTKEY_VK;
+    }
+    let index = SendMessageW((*app).voice_hotkey_combo, CB_GETCURSEL, 0, 0) as i32;
+    if index >= 0 && (index as usize) < VOICE_HOTKEYS.len() {
+        VOICE_HOTKEYS[index as usize].1
+    } else {
+        conime_config::DEFAULT_VOICE_HOTKEY_VK
+    }
 }
 
 unsafe fn selected_script_mode() -> &'static str {
@@ -550,6 +576,9 @@ unsafe fn save_current_settings() {
         && SendMessageW((*app).virtual_keyboard_check, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
     settings.full_width_symbols = (*app).full_symbol_radio.is_null()
         || SendMessageW((*app).full_symbol_radio, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
+    settings.voice_enabled = !(*app).voice_enabled_check.is_null()
+        && SendMessageW((*app).voice_enabled_check, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
+    settings.voice_hotkey_vk = selected_voice_hotkey();
     let mut animation = AnimationSettings::default();
     animation.enabled = (*app).anim_enabled_check.is_null()
         || SendMessageW((*app).anim_enabled_check, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
@@ -841,6 +870,38 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
 
     add(
         "BUTTON",
+        "本地离线语音输入",
+        BS_GROUPBOX as u32,
+        0,
+        16,
+        528,
+        448,
+        104,
+    );
+    (*app).voice_enabled_check = add(
+        "BUTTON",
+        "启用本地离线语音输入（按住说话，松开上屏）",
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        IDC_VOICE_ENABLED,
+        30,
+        552,
+        420,
+        22,
+    );
+    add("STATIC", "按住说话快捷键：", SS_LEFT as u32, 0, 30, 582, 120, 18);
+    (*app).voice_hotkey_combo = add(
+        "COMBOBOX",
+        "",
+        CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP,
+        IDC_VOICE_HOTKEY,
+        150,
+        578,
+        180,
+        160,
+    );
+
+    add(
+        "BUTTON",
         "选字动效",
         BS_GROUPBOX as u32,
         0,
@@ -1117,7 +1178,7 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
         SS_LEFT as u32,
         IDC_STATUS,
         16,
-        534,
+        644,
         488,
         22,
     );
@@ -1127,7 +1188,7 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
         IDOK,
         520,
-        528,
+        638,
         88,
         30,
     );
@@ -1137,7 +1198,7 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
         IDCANCEL,
         616,
-        528,
+        638,
         88,
         30,
     );
@@ -1183,6 +1244,31 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
             } as usize,
             0,
         );
+    }
+    if !(*app).voice_enabled_check.is_null() {
+        SendMessageW(
+            (*app).voice_enabled_check,
+            BM_SETCHECK,
+            if initial.voice_enabled {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            } as usize,
+            0,
+        );
+    }
+    if !(*app).voice_hotkey_combo.is_null() {
+        let combo = (*app).voice_hotkey_combo;
+        for (label, _) in VOICE_HOTKEYS {
+            let text = to_wide_nul(label);
+            SendMessageW(combo, CB_ADDSTRING, 0, text.as_ptr() as isize);
+        }
+        let selected_hotkey = conime_config::normalize_voice_hotkey_vk(initial.voice_hotkey_vk);
+        let selected_index = VOICE_HOTKEYS
+            .iter()
+            .position(|(_, vk)| *vk == selected_hotkey)
+            .unwrap_or(0);
+        SendMessageW(combo, CB_SETCURSEL, selected_index, 0);
     }
     let symbol_selected = if initial.full_width_symbols {
         (*app).full_symbol_radio
@@ -1494,7 +1580,7 @@ fn main() {
             left: 0,
             top: 0,
             right: scale(720, dpi),
-            bottom: scale(576, dpi),
+            bottom: scale(682, dpi),
         };
         AdjustWindowRectEx(&mut rect, style, 0, 0);
         let mut work: RECT = zeroed();

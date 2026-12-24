@@ -44,7 +44,7 @@
 ## 阶段三：Windows 端 TSF 离线语音架构与配置扩展
 > **参考设计文档**：在执行阶段三（T04–T07）前，请务必先阅读 `docs/windows-voice-architecture.md` 中的进程隔离规范与 Windows TSF 按键避坑提示。
 
-- [ ] **T04: 扩展 Windows 配置结构与原生 Win32 设置界面 (`conime-config` & `conime-settings`)**
+- [x] **T04: 扩展 Windows 配置结构与原生 Win32 设置界面 (`conime-config` & `conime-settings`)**
   - **目标文件**：`rust/conime-config/src/lib.rs`、`rust/conime-settings/src/main.rs`（及相关 UI 文件）
   - **具体要求**：
     - 在配置结构体中新增 `voice_enabled: bool`（默认 `false`）和 `voice_hotkey_vk: u32`（默认 `0xA5`，即 `VK_RMENU` 右 Alt 键）。
