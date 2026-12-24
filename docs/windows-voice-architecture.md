@@ -10,7 +10,7 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 
 最佳实践：守护进程 + 命名管道（IPC）解耦
 
-• 语音守护进程（conime-tray）：复用项目现有的后台单实例通知区域托盘进程，嵌入 conime-voice 模块，统一负责麦克风采集、模型生命周期管理（懒加载与闲置释放）、流式/离线双阶段推理以及文本后处理。
+• 语音守护进程（conime-tray）：复用项目现有的后台单实例通知区域托盘进程，嵌入 conime-voice 模块，统一负责麦克风采集、前后 300ms 环形缓冲管理、Silero VAD 有效人声检测、模型生命周期管理（懒加载与闲置释放）、流式/离线双阶段推理以及文本后处理。
 • TSF 宿主端（conime-tsf-impl + conime-ui）：仅负责拦截热键（按下/松开）、在输入光标附近绘制轻量级录音状态胶囊浮层，并通过本地命名管道（Named Pipe）与 conime-tray 双向通信，将接收到的临时预览或定稿文本写入 TSF 编辑上下文（ITfContext）。
 
 数据流向
@@ -24,7 +24,7 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 1. 配置层（rust/conime-config）与原生设置界面（rust/conime-settings）
 
 • 配置结构扩展：在 conime-config 中新增以下持久化配置字段：
-	• voice_enabled: bool：默认 false（与 Android 端保持一致，关闭时不加载模型、不拦截热键）。
+	• voice_enabled: bool：默认 false（与 Android 端保持一致，关闭时不加载模型、不拦截热键、不开启预热采集）。
 	• voice_hotkey_vk: u32：默认 0xA5（VK_RMENU，右 Alt 键），支持在设置中切换为右 Ctrl（0xA3，VK_RCONTROL）或功能键（如 VK_F2）等。
 • Win32 设置界面扩展：
 	• 在 rust/conime-settings 的原生 Win32 设置窗口中增加「启用本地离线语音输入」复选框及「按住说话快捷键」下拉选择框。
@@ -41,21 +41,24 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 • 流式预览更新：
 	• 收到 PartialText 后，通过 TSF EditSession 创建或更新当前 ITfComposition 范围，在光标处展示正在组字的虚线预览文本。
 • OnTestKeyUp / OnKeyUp：
-	• 检测到目标热键抬起时，向 conime-tray 发送 StopVoice 指令，并将浮层状态更新为「识别中…」。
+	• 检测到目标热键抬起时，立即将浮层切换为「识别中…」（保证松手瞬间的即时视觉反馈），并向 conime-tray 发送 StopVoice 指令（后台会自动补采 300ms 尾音后再执行定稿）。
 	• 收到 FinalText 后，通过 EditSession 将定稿文本替换当前 Composition 内容并调用 EndComposition 完成正式上屏（若无激活的 Composition，则通过 ITfInsertAtSelection 直接插入光标处），随后隐藏录音浮层。
 
-3. 音频采集与 sherpa-onnx 推理（rust/conime-voice & rust/conime-tray）
+3. 音频前端（前后 300ms 缓冲 + Silero VAD）与推理引擎（rust/conime-voice & rust/conime-tray）
 
 在 Rust workspace 中新增 rust/conime-voice crate，并集成进 rust/conime-tray：
-• 麦克风音频采集：引入 cpal crate 采集系统默认输入设备音频流，实时重采样并归一化为 16kHz、单声道、f32 PCM 格式。
-• 模型复用与 C-API 绑定：
-	• 复用 app/src/main/assets/sherpa/ 目录下现有的两套模型：流式双语模型（zipformer-small-bilingual-zh-en int8）与定稿模型（sense-voice-zh-en-ja-ko-yue int8）。
-	• 通过 bindgen 绑定 sherpa-onnx C-API（c-api.h）或使用兼容封装执行推理。
-	• SenseVoice 初始化 language 参数保持自动检测（"" / "auto"），支持纯中文、纯英文及中英混说。
-• 文本后处理管线：
-	1. 定稿结果首先传入 conime_core::clean_voice_text() 执行口语顺滑（剔除停顿处的“嗯、额”等语气词、折叠口吃重复词、保留句中逗号与问号、剥离句末多余句号）。
-	2. 随后调用 conime-core 的简繁转换接口，确保上屏字形与 Windows 设置中的「简繁四模式」完全一致。
-• 内存按需回收：参照 Android 端生命周期策略，语音引擎在首次按下热键时懒加载；若连续 2 分钟无语音请求，自动销毁推理实例并释放内存。
+• 麦克风采集与前后 300ms 环形缓冲区（audio_frontend.rs）：
+	• 引入 cpal crate 采集系统默认输入设备音频流，实时重采样并归一化为 16kHz、单声道、f32 PCM 格式（300ms 对应 4800 个采样点，约 19.2 KB）。
+	• 前 300ms 预卷缓冲（Pre-roll Ring Buffer）：仅在输入法处于激活上下文且 voice_enabled == true 时维持定长 4800 采样点的环形缓冲区；按下热键瞬间导出全部历史样本拼接到音频开头，消除按键延迟与麦克风唤醒导致的吞首字问题；一旦输入法失焦或切出，立即停止采集并清空缓冲，避免常驻占用系统麦克风指示灯。
+	• 后 300ms 尾音补采（Post-roll Tail）：收到 StopVoice 后进入 PostRolling 状态，继续采集 4800 采样点尾音后再关闭本轮采集，防止松手过快截断句尾韵母。
+	• 误触保护：若从按下到松开的总按住时长低于 250ms，直接丢弃本次缓冲并回复空定稿，避免轻触热键误触发识别。
+• Silero VAD 有效人声切片：
+	• 加载 sherpa-onnx 轻量级 silero_vad.onnx（约 1.8 MB，推荐参数：threshold = 0.5、min_silence_duration = 0.5s、min_speech_duration = 0.2s、window_size = 512、max_speech_duration = 20.0s）。
+	• 定稿阶段先将包含前后 300ms 保护的完整音频送入 SherpaOnnxVoiceActivityDetector 提取有效人声片段（SpeechSegment）并拼接；若 VAD 未检测到有效人声，直接返回空字符串（触发「没有听清，请再说一次」），彻底消除空调声、键盘敲击声等纯环境噪音产生的幻觉乱码。
+• 双模型推理与文本后处理管线：
+	• 复用 app/src/main/assets/sherpa/ 目录下的流式双语模型（zipformer-small-bilingual-zh-en int8）与定稿模型（sense-voice-zh-en-ja-ko-yue int8），SenseVoice 初始化 language 参数保持自动检测（"" / "auto"），支持纯中文、纯英文及中英混说。
+	• 定稿结果依次传入 conime_core::clean_voice_text()（剔除停顿处的“嗯、额”等语气词、折叠口吃重复词、保留句中逗号与问号、剥离句末多余句号）以及 conime-core 的简繁转换接口（跟随 Windows 设置中的「简繁四模式」）。
+• 内存按需回收：语音引擎在首次按下热键时懒加载；若连续 2 分钟无语音请求，自动销毁推理实例并释放内存。
 
 4. 录音状态浮层 UI（rust/conime-ui）
 
@@ -65,7 +68,7 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 5. 构建与安装包打包（windows/）
 
 • 更新 windows/build.ps1 与 WiX 打包脚本 windows/package_msi.ps1。
-• 构建与打包时自动将 sherpa-onnx 所需的 Windows x64 动态库（sherpa-onnx-c-api.dll、onnxruntime.dll）及 sherpa 模型目录输出至目标文件夹并纳入 MSI 安装包（可配置为可选安装组件，保持基础安装包轻量化）。
+• 构建与打包时自动将 sherpa-onnx 所需的 Windows x64 动态库（sherpa-onnx-c-api.dll、onnxruntime.dll）及 sherpa 模型目录（含流式 Zipformer、SenseVoice 与 silero_vad.onnx）输出至目标文件夹并纳入 MSI 安装包（可配置为可选安装组件，保持基础安装包轻量化）。
 
 三、 Windows TSF 关键避坑指南
 
@@ -74,4 +77,4 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 	• 在 ITfKeyEventSink 处理热键时，必须同时识别并清理该伴随的 VK_LCONTROL 状态，避免将其误判为 Ctrl 组合快捷键，从而污染后续的输入状态机。
 2. 窗口失焦（Focus Loss）时的录音状态兜底
 	• 若用户在按住右 Alt 录音过程中使用鼠标点击了其他应用窗口，或通过 Alt+Tab 切换焦点，当前宿主进程将无法收到对应的 OnKeyUp 事件。
-	• 必须在 ITfThreadMgrEventSink::OnSetFocus 失去焦点回调以及 ITfCompositionSink::OnCompositionTerminated 回调中增加兜底逻辑：一旦检测到正在录音时发生失焦或组合被外部终止，立即向 conime-tray 发送取消指令、清理 Composition 并关闭浮层，防止界面卡死在录音状态。
+	• 必须在 ITfThreadMgrEventSink::OnSetFocus 失去焦点回调以及 ITfCompositionSink::OnCompositionTerminated 回调中增加兜底逻辑：一旦检测到正在录音或预热采集时发生失焦或组合被外部终止，立即向 conime-tray 发送取消/停止预热指令、清理 Composition 并关闭浮层，防止界面卡死在录音状态或后台持续占用麦克风。
