@@ -60,6 +60,43 @@
                            Value="&quot;[INSTALLFOLDER]conime_tray.exe&quot;"
                            KeyPath="yes" />
           </Component>
+          <Component Id="ConimeSherpaCApiDll" Guid="52E68007-9CD6-4DD3-929C-AD2B2AA0D8F5" Win64="yes">
+            <File Id="ConimeSherpaCApiDllFile" Name="sherpa-onnx-c-api.dll" Source="$(var.SourceDir)\sherpa-onnx-c-api.dll" KeyPath="yes" />
+          </Component>
+          <Component Id="ConimeOnnxRuntimeDll" Guid="36CA2718-E0B2-4EEF-8FBD-93AC8F28B57A" Win64="yes">
+            <File Id="ConimeOnnxRuntimeDllFile" Name="onnxruntime.dll" Source="$(var.SourceDir)\onnxruntime.dll" KeyPath="yes" />
+          </Component>
+          <Component Id="ConimeOnnxRuntimeProvidersDll" Guid="419A8A63-B436-4F7A-89EA-BC81572818FE" Win64="yes">
+            <File Id="ConimeOnnxRuntimeProvidersDllFile" Name="onnxruntime_providers_shared.dll" Source="$(var.SourceDir)\onnxruntime_providers_shared.dll" KeyPath="yes" />
+          </Component>
+          <Component Id="ConimeSherpaCxxApiDll" Guid="0E126AC6-F510-41A0-AFD0-0CBA33CC884D" Win64="yes">
+            <File Id="ConimeSherpaCxxApiDllFile" Name="sherpa-onnx-cxx-api.dll" Source="$(var.SourceDir)\sherpa-onnx-cxx-api.dll" KeyPath="yes" />
+          </Component>
+          <Directory Id="ConimeSherpaFolder" Name="sherpa">
+            <Directory Id="ConimeSenseVoiceFolder" Name="sensevoice">
+              <Component Id="ConimeSenseVoiceModel" Guid="DEA2C846-9D89-489B-AB21-4264EEEFDE5F" Win64="yes">
+                <File Id="ConimeSenseVoiceModelFile" Name="model.int8.onnx" Source="$(var.SourceDir)\sherpa\sensevoice\model.int8.onnx" KeyPath="yes" />
+              </Component>
+              <Component Id="ConimeSenseVoiceTokens" Guid="4A456C8B-E507-482D-B34E-9458C73B277B" Win64="yes">
+                <File Id="ConimeSenseVoiceTokensFile" Name="tokens.txt" Source="$(var.SourceDir)\sherpa\sensevoice\tokens.txt" KeyPath="yes" />
+              </Component>
+            </Directory>
+            <Component Id="ConimeEncoderModel" Guid="21AEFF93-8E2B-43CE-944C-65810BE5E38E" Win64="yes">
+              <File Id="ConimeEncoderModelFile" Name="encoder.int8.onnx" Source="$(var.SourceDir)\sherpa\encoder.int8.onnx" KeyPath="yes" />
+            </Component>
+            <Component Id="ConimeDecoderModel" Guid="69891D26-9CDB-410F-B56C-26CA4C82F93A" Win64="yes">
+              <File Id="ConimeDecoderModelFile" Name="decoder.int8.onnx" Source="$(var.SourceDir)\sherpa\decoder.int8.onnx" KeyPath="yes" />
+            </Component>
+            <Component Id="ConimeJoinerModel" Guid="FEEFC120-970B-4C3C-9D50-D2BC01E49B0F" Win64="yes">
+              <File Id="ConimeJoinerModelFile" Name="joiner.int8.onnx" Source="$(var.SourceDir)\sherpa\joiner.int8.onnx" KeyPath="yes" />
+            </Component>
+            <Component Id="ConimeSherpaTokens" Guid="24AFCC2A-4F99-458C-AA62-84E1A0A0A214" Win64="yes">
+              <File Id="ConimeSherpaTokensFile" Name="tokens.txt" Source="$(var.SourceDir)\sherpa\tokens.txt" KeyPath="yes" />
+            </Component>
+            <Component Id="ConimeSileroVadModel" Guid="3233808B-C717-4369-AF09-661417B8DDE5" Win64="yes">
+              <File Id="ConimeSileroVadModelFile" Name="silero_vad.onnx" Source="$(var.SourceDir)\sherpa\silero_vad.onnx" KeyPath="yes" />
+            </Component>
+          </Directory>
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
@@ -89,6 +126,17 @@
       <ComponentRef Id="ConimeSettings" />
       <ComponentRef Id="ConimeTray" />
       <ComponentRef Id="ConimeTrayRunKey" />
+      <ComponentRef Id="ConimeSherpaCApiDll" />
+      <ComponentRef Id="ConimeOnnxRuntimeDll" />
+      <ComponentRef Id="ConimeOnnxRuntimeProvidersDll" />
+      <ComponentRef Id="ConimeSherpaCxxApiDll" />
+      <ComponentRef Id="ConimeEncoderModel" />
+      <ComponentRef Id="ConimeDecoderModel" />
+      <ComponentRef Id="ConimeJoinerModel" />
+      <ComponentRef Id="ConimeSherpaTokens" />
+      <ComponentRef Id="ConimeSileroVadModel" />
+      <ComponentRef Id="ConimeSenseVoiceModel" />
+      <ComponentRef Id="ConimeSenseVoiceTokens" />
       <ComponentRef Id="ConimeStartMenuShortcut" />
     </Feature>
 

@@ -94,7 +94,7 @@
     - **异常兜底**：在 `ITfThreadMgrEventSink::OnSetFocus` 失去窗口焦点时强制中止录音并清理状态，防止焦点切走导致卡死在录音状态。
   - **验收标准**：在记事本、浏览器等桌面应用中按住右 Alt 说话可看到实时流式预览，松开后自动替换为去语气词、去句末句号且符合简繁设置的定稿文本。
 
-- [ ] **T07: 更新 Windows 构建与 MSI 打包脚本 (`windows/`)**
+- [x] **T07: 更新 Windows 构建与 MSI 打包脚本 (`windows/`)**
   - **目标文件**：`windows/build.ps1`、`windows/package_msi.ps1`
   - **具体要求**：
     - 在构建与打包流程中自动复制 `sherpa-onnx` 所需的 Windows x64 运行时 DLL（`sherpa-onnx-c-api.dll`、`onnxruntime.dll`）及模型目录（含流式 Zipformer、SenseVoice 与 `silero_vad.onnx`）到输出目录与 WiX 安装包配置中。

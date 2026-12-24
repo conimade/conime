@@ -13,7 +13,25 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $sourceDir = Join-Path $here 'build\bin'
-$required = @('conime_tsf.dll', 'conime_tsf_impl.dll', 'conime_core.bin', 'symbols.txt', 'conime_settings.exe', 'conime_tray.exe')
+$required = @(
+    'conime_tsf.dll',
+    'conime_tsf_impl.dll',
+    'conime_core.bin',
+    'symbols.txt',
+    'conime_settings.exe',
+    'conime_tray.exe',
+    'sherpa-onnx-c-api.dll',
+    'onnxruntime.dll',
+    'onnxruntime_providers_shared.dll',
+    'sherpa-onnx-cxx-api.dll',
+    'sherpa\encoder.int8.onnx',
+    'sherpa\decoder.int8.onnx',
+    'sherpa\joiner.int8.onnx',
+    'sherpa\tokens.txt',
+    'sherpa\silero_vad.onnx',
+    'sherpa\sensevoice\model.int8.onnx',
+    'sherpa\sensevoice\tokens.txt'
+)
 
 if (-not $NoBuild) {
     $buildArgs = @{ Config = $Config }
