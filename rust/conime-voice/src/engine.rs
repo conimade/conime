@@ -4,6 +4,7 @@
 //! This module is linked only into `conime-tray`; the TSF implementation DLL
 //! talks to it through the named pipe in `conime-voice-protocol`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use conime_core::{clean_voice_text, Core};
 use conime_voice_protocol::{
-    Command, PipeServer, ScriptMode, StartOptions, VoiceError, VoiceEvent, VoiceState,
+    Command, PipeEvent, PipeServer, ScriptMode, StartOptions, VoiceError, VoiceEvent, VoiceState,
     DEFAULT_PIPE_NAME,
 };
 use sherpa_onnx::{
@@ -315,6 +316,7 @@ pub fn resolve_assets_root() -> Option<PathBuf> {
 pub struct VoiceHost {
     _daemon: VoiceDaemon,
     _server: Arc<PipeServer>,
+    ime_active: Arc<AtomicBool>,
 }
 
 impl VoiceHost {
@@ -329,11 +331,22 @@ impl VoiceHost {
     pub fn sender(&self) -> DaemonSender {
         self._daemon.sender()
     }
+
+    /// Whether a focused Conime TSF client currently owns the input context.
+    /// The tray low-level keyboard hook uses this so right-Alt stays a normal
+    /// menu key whenever Conime is not the active input method.
+    pub fn ime_active(&self) -> Arc<AtomicBool> {
+        self.ime_active.clone()
+    }
 }
 
 pub fn start_voice_host(assets_root: &Path) -> Option<VoiceHost> {
     let anchor = Arc::new(std::sync::OnceLock::<Arc<PipeServer>>::new());
     let sink_anchor = anchor.clone();
+    let ime_active = Arc::new(AtomicBool::new(false));
+    let ime_active_pipe = ime_active.clone();
+    let focused_clients = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let focused_pipe = focused_clients.clone();
     let config = DaemonConfig {
         assets_root: assets_root.to_path_buf(),
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
@@ -346,8 +359,31 @@ pub fn start_voice_host(assets_root: &Path) -> Option<VoiceHost> {
         }
     });
     let sender = daemon.sender();
-    let server = PipeServer::start(DEFAULT_PIPE_NAME, move |command| {
-        let _ = sender.send_command(command);
+    let server = PipeServer::start_with_events(DEFAULT_PIPE_NAME, move |event| {
+        let mut set = focused_pipe.lock().unwrap_or_else(|e| e.into_inner());
+        match event {
+            PipeEvent::Connected(_) => {}
+            PipeEvent::Command(client_id, Command::Focus(focused)) => {
+                if focused {
+                    set.insert(client_id);
+                } else {
+                    set.remove(&client_id);
+                }
+                let active = !set.is_empty();
+                ime_active_pipe.store(active, Ordering::SeqCst);
+                let _ = sender.send_command(Command::Focus(active));
+            }
+            PipeEvent::Command(_, command) => {
+                let _ = sender.send_command(command);
+            }
+            PipeEvent::Disconnected(client_id) => {
+                if set.remove(&client_id) {
+                    let active = !set.is_empty();
+                    ime_active_pipe.store(active, Ordering::SeqCst);
+                    let _ = sender.send_command(Command::Focus(active));
+                }
+            }
+        }
     })
     .ok()?;
     let server = Arc::new(server);
@@ -355,6 +391,7 @@ pub fn start_voice_host(assets_root: &Path) -> Option<VoiceHost> {
     Some(VoiceHost {
         _daemon: daemon,
         _server: server,
+        ime_active,
     })
 }
 

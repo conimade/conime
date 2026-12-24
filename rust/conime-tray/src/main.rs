@@ -5,9 +5,13 @@
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use conime_config as config;
 use conime_config::{open_settings_app, to_wide, to_wide_nul};
+use conime_voice::protocol::{ScriptMode, StartOptions};
+use conime_voice::DaemonSender;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS,
     HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
@@ -25,11 +29,17 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
-    GetMessageW, LoadIconW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    TranslateMessage, HICON, ICONINFO, IDI_APPLICATION, MSG, WNDCLASSEXW, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WS_OVERLAPPED,
+    CallNextHookEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DispatchMessageW, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    HC_ACTION, HHOOK, HICON, ICONINFO, IDI_APPLICATION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_UP, MSG, WH_KEYBOARD_LL, WNDCLASSEXW, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WS_OVERLAPPED,
 };
 
 const TRAY_WINDOW_CLASS: &str = "ConimeTrayWindowClass";
@@ -42,7 +52,184 @@ static ICON_OWNED: AtomicBool = AtomicBool::new(false);
 static mut NID: NOTIFYICONDATAW = unsafe { zeroed() };
 static ICON_ADDED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED_MESSAGE: AtomicU64 = AtomicU64::new(0);
+static SETTINGS_CHANGED_MESSAGE: AtomicU64 = AtomicU64::new(0);
 static LAST_OPEN_TICK: AtomicU64 = AtomicU64::new(0);
+static VOICE_HOOK_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+struct VoiceHookState {
+    sender: DaemonSender,
+    ime_active: Arc<AtomicBool>,
+    enabled: AtomicBool,
+    hotkey_vk: AtomicU32,
+    held: AtomicBool,
+    companion_ctrl: AtomicBool,
+    script_mode: Mutex<ScriptMode>,
+}
+
+static VOICE_HOOK: OnceLock<VoiceHookState> = OnceLock::new();
+
+fn voice_hotkey_matches(configured: u32, vk: u32, extended: bool) -> bool {
+    match configured {
+        config::VOICE_HOTKEY_RMENU => {
+            vk == config::VOICE_HOTKEY_RMENU || (vk == VK_MENU as u32 && extended)
+        }
+        config::VOICE_HOTKEY_RCONTROL => {
+            vk == config::VOICE_HOTKEY_RCONTROL || (vk == VK_CONTROL as u32 && extended)
+        }
+        other => vk == other,
+    }
+}
+
+fn right_alt_pressed() -> bool {
+    unsafe {
+        (GetAsyncKeyState(VK_RMENU as i32) as u16 & 0x8000) != 0
+            || (GetKeyState(VK_RMENU as i32) as u16 & 0x8000) != 0
+    }
+}
+
+fn reload_voice_hook_settings(notify: bool) {
+    let Some(state) = VOICE_HOOK.get() else {
+        return;
+    };
+    let settings = config::load_settings();
+    let enabled = settings.voice_enabled;
+    let hotkey = config::normalize_voice_hotkey_vk(settings.voice_hotkey_vk);
+    let previous_hotkey = state.hotkey_vk.swap(hotkey, Ordering::SeqCst);
+    state.enabled.store(enabled, Ordering::SeqCst);
+    if let Ok(mut mode) = state.script_mode.lock() {
+        *mode = ScriptMode::parse(&settings.script_mode).unwrap_or(ScriptMode::Traditional);
+    }
+    if notify && (!enabled || previous_hotkey != hotkey) {
+        state.held.store(false, Ordering::SeqCst);
+        state.companion_ctrl.store(false, Ordering::SeqCst);
+        state.sender.cancel();
+    }
+}
+
+unsafe extern "system" fn low_level_keyboard_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        if let Some(state) = VOICE_HOOK.get() {
+            let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let message = wparam as u32;
+            let is_up = matches!(message, WM_KEYUP | WM_SYSKEYUP)
+                || (kb.flags & LLKHF_UP) != 0;
+            let is_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) && !is_up;
+            let vk = kb.vkCode;
+            let extended = (kb.flags & LLKHF_EXTENDED) != 0;
+            let configured = state.hotkey_vk.load(Ordering::SeqCst);
+            let enabled = state.enabled.load(Ordering::SeqCst);
+            let active = state.ime_active.load(Ordering::SeqCst);
+            let held = state.held.load(Ordering::SeqCst);
+
+            // Swallow repeats and the matching release once this hook owns the
+            // press, even if the IME lost focus before the key was released.
+            if held && voice_hotkey_matches(configured, vk, extended) {
+                if is_down {
+                    return 1;
+                }
+                if is_up {
+                    state.held.store(false, Ordering::SeqCst);
+                    state.sender.stop();
+                    return 1;
+                }
+            }
+
+            // Some layouts synthesize a companion left Ctrl around right Alt
+            // (AltGr). Only swallow that pair, never ordinary Ctrl shortcuts.
+            if configured == config::VOICE_HOTKEY_RMENU
+                && vk == VK_LCONTROL as u32
+                && !extended
+            {
+                if state.companion_ctrl.load(Ordering::SeqCst) {
+                    if is_up {
+                        state.companion_ctrl.store(false, Ordering::SeqCst);
+                    }
+                    return 1;
+                }
+                if is_down && (held || (active && enabled && right_alt_pressed())) {
+                    state.companion_ctrl.store(true, Ordering::SeqCst);
+                    return 1;
+                }
+            }
+
+            if active && enabled && voice_hotkey_matches(configured, vk, extended) {
+                if is_down {
+                    if state.held.swap(true, Ordering::SeqCst) {
+                        return 1;
+                    }
+                    let script_mode = *state
+                        .script_mode
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let options = StartOptions {
+                        chinese: true,
+                        script_mode,
+                    };
+                    if state.sender.start(options) {
+                        return 1;
+                    }
+                    state.held.store(false, Ordering::SeqCst);
+                    return 0;
+                }
+                if is_up {
+                    // The key-down was not owned by this hook (fallback path);
+                    // let TSF receive the release and finish its session.
+                    return 0;
+                }
+            }
+        }
+    }
+    CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
+}
+
+fn install_voice_keyboard_hook(host: &conime_voice::VoiceHost) -> bool {
+    if VOICE_HOOK.get().is_none() {
+        let state = VoiceHookState {
+            sender: host.sender(),
+            ime_active: host.ime_active(),
+            enabled: AtomicBool::new(false),
+            hotkey_vk: AtomicU32::new(config::DEFAULT_VOICE_HOTKEY_VK),
+            held: AtomicBool::new(false),
+            companion_ctrl: AtomicBool::new(false),
+            script_mode: Mutex::new(ScriptMode::Traditional),
+        };
+        if VOICE_HOOK.set(state).is_err() {
+            return false;
+        }
+        reload_voice_hook_settings(false);
+    }
+    let existing = VOICE_HOOK_HANDLE.load(Ordering::SeqCst);
+    if !existing.is_null() {
+        return true;
+    }
+    let module = unsafe { GetModuleHandleW(ptr::null()) };
+    let hook = unsafe {
+        SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(low_level_keyboard_proc),
+            module,
+            0,
+        )
+    };
+    if hook.is_null() {
+        return false;
+    }
+    VOICE_HOOK_HANDLE.store(hook, Ordering::SeqCst);
+    true
+}
+
+fn remove_voice_keyboard_hook() {
+    let hook = VOICE_HOOK_HANDLE.swap(ptr::null_mut(), Ordering::SeqCst);
+    if !hook.is_null() {
+        unsafe {
+            UnhookWindowsHookEx(hook as HHOOK);
+        }
+    }
+}
 
 fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     r | (g << 8) | (b << 16)
@@ -244,6 +431,11 @@ unsafe extern "system" fn wnd_proc(
         add_tray_icon(hwnd);
         return 0;
     }
+    let settings_changed = SETTINGS_CHANGED_MESSAGE.load(Ordering::SeqCst);
+    if settings_changed != 0 && message as u64 == settings_changed {
+        reload_voice_hook_settings(true);
+        return 0;
+    }
     match message {
         TRAY_CALLBACK_MESSAGE => {
             if wparam as u32 != TRAY_ICON_ID {
@@ -260,6 +452,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            remove_voice_keyboard_hook();
             remove_tray_icon();
             PostQuitMessage(0);
             0
@@ -316,6 +509,10 @@ fn main() {
             RegisterWindowMessageW(taskbar_name.as_ptr()) as u64,
             Ordering::SeqCst,
         );
+        SETTINGS_CHANGED_MESSAGE.store(
+            config::settings_changed_message() as u64,
+            Ordering::SeqCst,
+        );
         ICON = create_tray_icon(32);
         if !ICON.is_null() {
             ICON_OWNED.store(true, Ordering::SeqCst);
@@ -326,8 +523,11 @@ fn main() {
 
         // The voice engine lives inside this tray process (never inside the
         // injected TSF DLL); it talks to the TSF through a named pipe.
-        let _voice_host = conime_voice::resolve_assets_root()
+        let voice_host = conime_voice::resolve_assets_root()
             .and_then(|root| conime_voice::start_voice_host(&root));
+        if let Some(host) = &voice_host {
+            install_voice_keyboard_hook(host);
+        }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -335,6 +535,8 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
+        remove_voice_keyboard_hook();
+        drop(voice_host);
         if ICON_OWNED.load(Ordering::SeqCst) && !ICON.is_null() {
             DestroyIcon(ICON);
         }

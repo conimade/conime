@@ -300,7 +300,9 @@ impl VoiceCapsule {
             return;
         }
         self.state = CapsuleState::Listening;
-        self.anchor = anchor.copied();
+        if anchor.is_some() {
+            self.anchor = anchor.copied();
+        }
         self.target_level = 0.0;
         self.display_level = 0.0;
         self.phase = 0.0;
@@ -316,6 +318,36 @@ impl VoiceCapsule {
             return;
         }
         self.target_level = (level.min(1000) as f32 / 1000.0).clamp(0.0, 1.0);
+    }
+
+    pub fn set_anchor(&mut self, anchor: Option<&RECT>) {
+        let Some(rect) = anchor else {
+            return;
+        };
+        let changed = match self.anchor {
+            Some(old) => {
+                old.left != rect.left
+                    || old.top != rect.top
+                    || old.right != rect.right
+                    || old.bottom != rect.bottom
+            }
+            None => true,
+        };
+        if !changed {
+            return;
+        }
+        self.anchor = Some(*rect);
+        if self.visible && self.state != CapsuleState::Hidden {
+            self.render_present();
+        }
+    }
+
+    pub fn clear_anchor(&mut self) {
+        self.anchor = None;
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible && self.state != CapsuleState::Hidden
     }
 
     pub fn show_recognizing(&mut self, anchor: Option<&RECT>) {

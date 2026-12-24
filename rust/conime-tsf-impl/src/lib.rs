@@ -62,10 +62,13 @@ const VOICE_NOTICE_DISABLED: &str = "语音输入已关闭";
 
 const LONG_PRESS_START_TIMER_ID: i32 = 2;
 const LONG_PRESS_CYCLE_TIMER_ID: i32 = 3;
+const VOICE_CARET_TIMER_ID: i32 = 4;
 const LONG_PRESS_DELAY_MS: u32 = 450;
 const LONG_PRESS_CYCLE_MS: u32 = 500;
+const VOICE_CARET_INTERVAL_MS: u32 = 60;
 
 const TF_ES_SYNC: u32 = 0x1;
+const TF_ES_READ: u32 = 0x2;
 const TF_ES_READWRITE: u32 = 0x6;
 const TF_ES_ASYNCDONTCARE: u32 = 0;
 const TF_IAS_QUERYONLY: u32 = 0x2;
@@ -405,7 +408,15 @@ impl Inner {
         self.sync_voice_focus();
     }
 
-    fn start_voice_session(&mut self, wparam_vk: u32) {
+    fn voice_session_owner(&self) -> bool {
+        self.active
+            && self.voice_foreground
+            && self.voice_enabled
+            && !self.context.is_null()
+            && !self.thread_mgr.is_null()
+    }
+
+    fn begin_voice_listening_state(&mut self) {
         self.cancel_pending_long_press();
         self.commit_pending_edit();
         if self.engine.is_composing() {
@@ -421,11 +432,40 @@ impl Inner {
 
         self.capsule.hide();
         self.voice_phase = VoicePhase::Listening;
+        self.voice_partial.clear();
+        self.voice_composition = false;
+    }
+
+    fn start_voice_caret_tracking(&mut self) {
+        self.window
+            .start_timer(VOICE_CARET_TIMER_ID, VOICE_CARET_INTERVAL_MS);
+    }
+
+    fn stop_voice_caret_tracking(&mut self) {
+        self.window.stop_timer(VOICE_CARET_TIMER_ID);
+    }
+
+    fn refresh_voice_caret(&mut self) {
+        if !self.active
+            || self.context.is_null()
+            || self.client_id == TF_CLIENTID_NULL
+            || self.owner.is_null()
+        {
+            return;
+        }
+        if unsafe { (*self.owner).dropping.get() } {
+            return;
+        }
+        unsafe {
+            request_caret_refresh_impl(self.owner, self.context, self.client_id);
+        }
+    }
+
+    fn start_voice_session(&mut self, wparam_vk: u32) {
+        self.begin_voice_listening_state();
         self.voice_hotkey_held = true;
         self.voice_hotkey_wparam = wparam_vk;
         self.voice_companion_ctrl = false;
-        self.voice_partial.clear();
-        self.voice_composition = false;
 
         if self.voice_client.is_none() && !self.window.hwnd().is_null() {
             self.voice_client = VoiceClient::start(self.window.hwnd());
@@ -435,11 +475,14 @@ impl Inner {
             self.voice_hotkey_held = false;
             let anchor = self.voice_anchor();
             self.capsule.show_notice(anchor.as_ref(), VOICE_NOTICE_UNAVAILABLE);
+            self.start_voice_caret_tracking();
             return;
         }
         self.sync_voice_focus();
+        self.refresh_voice_caret();
         let anchor = self.voice_anchor();
         self.capsule.show_listening(anchor.as_ref());
+        self.start_voice_caret_tracking();
         let options = StartOptions {
             chinese: true,
             script_mode: Self::script_mode_from_config(),
@@ -456,8 +499,10 @@ impl Inner {
         self.voice_hotkey_held = false;
         if self.voice_phase == VoicePhase::Listening {
             self.voice_phase = VoicePhase::Recognizing;
+            self.refresh_voice_caret();
             let anchor = self.voice_anchor();
             self.capsule.show_recognizing(anchor.as_ref());
+            self.start_voice_caret_tracking();
             if let Some(client) = &self.voice_client {
                 client.send(Command::Stop);
             }
@@ -470,6 +515,7 @@ impl Inner {
         self.voice_hotkey_held = false;
         self.voice_companion_ctrl = false;
         self.voice_partial.clear();
+        self.stop_voice_caret_tracking();
         self.capsule.hide();
         if was_active {
             if let Some(client) = &self.voice_client {
@@ -505,17 +551,29 @@ impl Inner {
         match event {
             VoiceEvent::State(state) => match state {
                 VoiceState::Listening => {
+                    if self.voice_phase != VoicePhase::Listening
+                        && matches!(self.voice_phase, VoicePhase::Idle | VoicePhase::Notice)
+                        && self.voice_session_owner()
+                    {
+                        self.voice_hotkey_held = false;
+                        self.voice_companion_ctrl = false;
+                        self.begin_voice_listening_state();
+                    }
                     if self.voice_phase == VoicePhase::Listening {
+                        self.refresh_voice_caret();
                         let anchor = self.voice_anchor();
                         self.capsule.show_listening(anchor.as_ref());
+                        self.start_voice_caret_tracking();
                     }
                 }
                 VoiceState::Recognizing => {
                     if self.voice_phase == VoicePhase::Listening {
                         self.voice_hotkey_held = false;
                         self.voice_phase = VoicePhase::Recognizing;
+                        self.refresh_voice_caret();
                         let anchor = self.voice_anchor();
                         self.capsule.show_recognizing(anchor.as_ref());
+                        self.start_voice_caret_tracking();
                     }
                 }
                 VoiceState::Idle => {}
@@ -572,16 +630,21 @@ impl Inner {
             }
             self.voice_composition = false;
             self.voice_phase = VoicePhase::Notice;
+            self.refresh_voice_caret();
             let anchor = self.voice_anchor();
             self.capsule.show_notice(anchor.as_ref(), VOICE_NOTICE_EMPTY);
+            self.start_voice_caret_tracking();
             return;
         }
         if !self.context.is_null() && self.client_id != TF_CLIENTID_NULL {
             let units: Vec<u16> = text.encode_utf16().collect();
             self.request_edit(&units, &[], false);
+        } else if self.voice_composition && !self.composition.is_null() {
+            self.request_edit(&[], &[], false);
         }
         self.voice_composition = false;
         self.voice_phase = VoicePhase::Idle;
+        self.stop_voice_caret_tracking();
         self.capsule.hide();
     }
 
@@ -600,8 +663,10 @@ impl Inner {
             VoiceError::NoMatch => VOICE_NOTICE_EMPTY,
             VoiceError::Busy | VoiceError::Internal => VOICE_NOTICE_UNAVAILABLE,
         };
+        self.refresh_voice_caret();
         let anchor = self.voice_anchor();
         self.capsule.show_notice(anchor.as_ref(), message);
+        self.start_voice_caret_tracking();
     }
 
     fn refresh_context_from_focus(&mut self) {
@@ -654,6 +719,7 @@ impl Inner {
             bottom: 0,
         };
         self.has_anchor = false;
+        self.capsule.clear_anchor();
         for key in self.eaten_keys.iter_mut() {
             *key = false;
         }
@@ -799,6 +865,7 @@ impl Inner {
         }
         self.active = false;
         self.cancel_voice_session(false);
+        self.stop_voice_caret_tracking();
         self.commit_pending_edit();
 
         if !self.composition.is_null()
@@ -942,13 +1009,10 @@ impl Inner {
         let vk_num = wparam as u32;
         let vk = wparam as usize;
         let matched = vk < 256 && self.eaten_keys[vk];
-        let mut released = false;
-        if self.active && self.voice_hotkey_held && self.hotkey_matches_release(vk_num, lparam) {
-            self.release_voice_hotkey();
-            released = true;
-        }
+        let hotkey_release =
+            self.active && self.voice_hotkey_held && self.hotkey_matches_release(vk_num, lparam);
         unsafe {
-            *eaten = if matched || released { 1 } else { 0 };
+            *eaten = if matched || hotkey_release { 1 } else { 0 };
         }
         if self.active
             && !self.voice_active()
@@ -979,6 +1043,16 @@ impl Inner {
 
     fn on_long_press_timer(&mut self, timer_id: i32) {
         if !self.active || !self.engine.is_initialized() {
+            return;
+        }
+        if timer_id == VOICE_CARET_TIMER_ID {
+            if !self.voice_active()
+                && (self.voice_phase != VoicePhase::Notice || !self.capsule.is_visible())
+            {
+                self.window.stop_timer(VOICE_CARET_TIMER_ID);
+                return;
+            }
+            self.refresh_voice_caret();
             return;
         }
         if timer_id == LONG_PRESS_START_TIMER_ID {
@@ -1397,6 +1471,7 @@ impl Inner {
                 bottom: 0,
             };
             self.has_anchor = false;
+            self.capsule.clear_anchor();
             for key in self.eaten_keys.iter_mut() {
                 *key = false;
             }
@@ -1444,6 +1519,7 @@ impl Inner {
                 bottom: 0,
             };
             self.has_anchor = false;
+            self.capsule.clear_anchor();
             for key in self.eaten_keys.iter_mut() {
                 *key = false;
             }
@@ -1779,6 +1855,60 @@ impl Inner {
         }
     }
 
+    fn update_live_anchor(&mut self, context: RawCom, ec: TfEditCookie) {
+        if context.is_null() {
+            return;
+        }
+        let mut selection = TfSelection::default();
+        let mut fetched: u32 = 0;
+        let hr = unsafe {
+            let ctx = &*vtbl_of::<ITfContextVtbl>(context);
+            (ctx.get_selection)(
+                context,
+                ec,
+                TF_DEFAULT_SELECTION,
+                1,
+                &mut selection,
+                &mut fetched,
+            )
+        };
+        if !succeeded(hr) || fetched == 0 || selection.range.is_null() {
+            if !selection.range.is_null() {
+                unsafe { com_release(selection.range) };
+            }
+            return;
+        }
+        unsafe {
+            let vt = &*vtbl_of::<ITfRangeVtbl>(selection.range);
+            let _ = (vt.collapse)(selection.range, ec, TF_ANCHOR_END);
+        }
+        let mut view: RawCom = ptr::null_mut();
+        let view_hr = unsafe {
+            let ctx = &*vtbl_of::<ITfContextVtbl>(context);
+            (ctx.get_active_view)(context, &mut view)
+        };
+        if succeeded(view_hr) && !view.is_null() {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let mut clipped: BOOL = 0;
+            let hr = unsafe {
+                let vt = &*vtbl_of::<ITfContextViewVtbl>(view);
+                (vt.get_text_ext)(view, ec, selection.range, &mut rect, &mut clipped)
+            };
+            if succeeded(hr) && (rect.right > rect.left || rect.bottom > rect.top) {
+                self.anchor = rect;
+                self.has_anchor = true;
+                self.capsule.set_anchor(Some(&rect));
+            }
+            unsafe { com_release(view) };
+        }
+        unsafe { com_release(selection.range) };
+    }
+
     fn record_typing_key(&mut self) {
         let now = unsafe { GetTickCount64() };
         if self.last_typing_key_ms != 0 && now > self.last_typing_key_ms {
@@ -2051,6 +2181,48 @@ unsafe fn request_edit_impl(
     result
 }
 
+unsafe fn request_caret_refresh_impl(
+    service: *mut ServiceObject,
+    context: RawCom,
+    client_id: TfClientId,
+) -> HRESULT {
+    if context.is_null() || client_id == TF_CLIENTID_NULL {
+        return E_FAIL;
+    }
+    let ctx_vt = &*vtbl_of::<ITfContextVtbl>(context);
+    let session = CaretSession::create(service, context);
+    let mut session_result: HRESULT = S_OK;
+    let hr = (ctx_vt.request_edit_session)(
+        context,
+        client_id,
+        session as RawCom,
+        TF_ES_SYNC | TF_ES_READ,
+        &mut session_result,
+    );
+    com_release(session as RawCom);
+    let mut result = if succeeded(hr) && !succeeded(session_result) {
+        session_result
+    } else {
+        hr
+    };
+    if !succeeded(result) {
+        let async_session = CaretSession::create(service, context);
+        let mut async_result: HRESULT = S_OK;
+        let async_hr = (ctx_vt.request_edit_session)(
+            context,
+            client_id,
+            async_session as RawCom,
+            TF_ES_ASYNCDONTCARE | TF_ES_READ,
+            &mut async_result,
+        );
+        com_release(async_session as RawCom);
+        if succeeded(async_hr) {
+            result = S_OK;
+        }
+    }
+    result
+}
+
 // ---------------------------------------------------------------- EditSession vtable
 
 unsafe extern "system" fn edit_session_qi(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT {
@@ -2121,6 +2293,99 @@ static EDIT_SESSION_VTBL: ITfEditSessionVtbl = ITfEditSessionVtbl {
     add_ref: edit_session_add_ref,
     release: edit_session_release,
     do_edit_session: edit_session_do,
+};
+
+#[repr(C)]
+struct CaretSession {
+    vtbl: *const ITfEditSessionVtbl,
+    refs: Cell<u32>,
+    service: *mut ServiceObject,
+    context: RawCom,
+}
+
+impl CaretSession {
+    unsafe fn create(service: *mut ServiceObject, context: RawCom) -> *mut CaretSession {
+        add_ref_object(service);
+        com_add_ref(context);
+        Box::into_raw(Box::new(CaretSession {
+            vtbl: &CARET_SESSION_VTBL,
+            refs: Cell::new(1),
+            service,
+            context,
+        }))
+    }
+}
+
+unsafe extern "system" fn caret_session_qi(
+    this: RawCom,
+    riid: *const GUID,
+    ppv: *mut RawCom,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = &*riid;
+    if guid_eq(iid, &IID_IUNKNOWN) || guid_eq(iid, &IID_ITF_EDIT_SESSION) {
+        let session = this as *mut CaretSession;
+        (*session).refs.set((*session).refs.get() + 1);
+        *ppv = this;
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn caret_session_add_ref(this: RawCom) -> u32 {
+    let session = this as *mut CaretSession;
+    let count = (*session).refs.get() + 1;
+    (*session).refs.set(count);
+    count
+}
+
+unsafe extern "system" fn caret_session_release(this: RawCom) -> u32 {
+    let session = this as *mut CaretSession;
+    let current = (*session).refs.get();
+    if current == 0 {
+        return 0;
+    }
+    let count = current - 1;
+    (*session).refs.set(count);
+    if count == 0 {
+        let service = (*session).service;
+        let context = (*session).context;
+        drop(Box::from_raw(session));
+        if !context.is_null() {
+            com_release(context);
+        }
+        if !service.is_null() {
+            release_object(service);
+        }
+    }
+    count
+}
+
+unsafe extern "system" fn caret_session_do(this: RawCom, ec: TfEditCookie) -> HRESULT {
+    let session = this as *mut CaretSession;
+    let service = (*session).service;
+    let context = (*session).context;
+    if !service.is_null() {
+        let inner = &mut *(*service).inner.get();
+        if inner.active {
+            inner.update_live_anchor(context, ec);
+        }
+    }
+    S_OK
+}
+
+static CARET_SESSION_VTBL: ITfEditSessionVtbl = ITfEditSessionVtbl {
+    query_interface: caret_session_qi,
+    add_ref: caret_session_add_ref,
+    release: caret_session_release,
+    do_edit_session: caret_session_do,
 };
 
 // ---------------------------------------------------------------- IConimeImpl vtable

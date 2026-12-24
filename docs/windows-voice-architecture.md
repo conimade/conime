@@ -30,16 +30,22 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 	• 在 rust/conime-settings 的原生 Win32 设置窗口中增加「启用本地离线语音输入」复选框及「按住说话快捷键」下拉选择框。
 	• 用户点击保存后，通过现有的设置广播机制通知所有已加载的 TSF 实例及 conime-tray 进程更新状态。
 
-2. TSF 按键拦截与上屏控制（rust/conime-tsf-impl）
+2. 热键拦截归属与上屏控制（rust/conime-tsf-impl & rust/conime-tray）
 
-在 TSF 文本服务的 ITfKeyEventSink 接口实现中处理按住与松开逻辑：
-• OnTestKeyDown / OnKeyDown：
+热键拦截由 conime-tray 的全局低级键盘钩子（WH_KEYBOARD_LL）统一执行，仅在 voice_enabled == true 且存在已聚焦的 Conime TSF 上下文（TSF 通过管道上报 Command::Focus）时生效，从而覆盖 Windows 11 记事本等不会把右 Alt 送入 ITfKeyEventSink 的现代宿主，同时不影响普通菜单 Alt 与其他应用。TSF 文本服务的 ITfKeyEventSink 仍保留同样的热键兜底处理与焦点同步：
+• 托盘 WH_KEYBOARD_LL 钩子（主路径）：
+	• 匹配配置的右 Alt / 右 Ctrl / F2 / F3；右 Alt 同时兼容 VK_RMENU 与带扩展位（bit 24）的 VK_MENU，并吞掉可能伴随合成的 VK_LCONTROL，防止 AltGr 激活宿主菜单。
+	• 吞掉热键按下、自动连发（重复 keydown）与松开事件；首次按下直接向 conime-voice 发送 Start，松开时发送 Stop，焦点切换或设置变更时发送 Cancel。
+	• 钩子回调运行在 conime-tray 的消息循环线程，通过 KBDLLHOOKSTRUCT 的 LLKHF_UP / LLKHF_EXTENDED 标志区分按下、松开与扩展键，非热键事件始终 CallNextHookEx 透传。
+• TSF OnTestKeyDown / OnKeyDown / OnTestKeyUp / OnKeyUp（兜底与状态同步）：
+	• OnTestKeyDown / OnTestKeyUp 只判定并设置 *pfEaten = TRUE，不在测试回调中改变录音状态；真正的状态转换在 OnKeyDown / OnKeyUp 中完成。
 	• 校验 voice_enabled == true 且当前处于空闲状态。
 	• 精确匹配配置的热键（默认 wParam == VK_RMENU 时，必须在 lParam 中校验扩展键标志位 bit 24 == 1，以严格区分左 Alt 与右 Alt）。
 	• 拦截自动连发（Auto-Repeat）：长按按键期间 Windows 会持续触发重复的 WM_KEYDOWN（lParam 的 bit 30 == 1），必须过滤掉重复按下事件，仅在首次按下时触发录音。
 	• 返回 *pfEaten = TRUE 吞掉该按键事件，防止触发宿主窗口菜单栏焦点激活；向 conime-tray 发送 StartVoice 指令并显示录音状态浮层。
 • 流式预览更新：
 	• 收到 PartialText 后，通过 TSF EditSession 创建或更新当前 ITfComposition 范围，在光标处展示正在组字的虚线预览文本。
+	• 管道事件在后台线程接收后通过 PostMessageW 投递到 TSF UI 线程，再在 UI 线程中执行 RequestEditSession，避免跨线程调用 TSF 编辑接口。
 • OnTestKeyUp / OnKeyUp：
 	• 检测到目标热键抬起时，立即将浮层切换为「识别中…」（保证松手瞬间的即时视觉反馈），并向 conime-tray 发送 StopVoice 指令（后台会自动补采 300ms 尾音后再执行定稿）。
 	• 收到 FinalText 后，通过 EditSession 将定稿文本替换当前 Composition 内容并调用 EndComposition 完成正式上屏（若无激活的 Composition，则通过 ITfInsertAtSelection 直接插入光标处），随后隐藏录音浮层。
@@ -63,6 +69,7 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 4. 录音状态浮层 UI（rust/conime-ui）
 
 • 复用 conime-ui 中已有的自绘窗口与渲染管线，在输入光标或候选窗附近绘制一个紧凑的状态胶囊浮层（适配深色/浅色主题）。
+• 浮层位置跟随当前输入光标：录音/识别/提示期间 TSF 以只读 EditSession 定时读取 ITfContext::GetSelection 与 ITfContextView::GetTextExt 更新锚点并同步重绘胶囊（无法取得时退回当前鼠标位置），不再只在组合文本变化时才更新。
 • 浮层需清晰反馈三种状态：「正在聆听…」（附带基于实时 PCM 振幅计算的音量条）、「识别中…」、以及无有效语音输入时的「没有听清，请再说一次」（短暂提示后自动隐藏）。
 
 5. 构建与安装包打包（windows/）

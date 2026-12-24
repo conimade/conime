@@ -14,9 +14,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA,
+    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA,
     ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
     INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
@@ -25,7 +32,7 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, WaitNamedPipeW,
     PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::Sleep;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, Sleep};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\conime_voice_v1";
@@ -481,10 +488,31 @@ pub struct PipeServer {
     next_client_id: Arc<Mutex<u64>>,
 }
 
+/// Per-client lifecycle event from the pipe server. The tray uses client ids
+/// to track which focused TSF instance owns input while ignoring stale focus
+/// flags from background clients or crashed host processes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PipeEvent {
+    Connected(u64),
+    Command(u64, Command),
+    Disconnected(u64),
+}
+
 impl PipeServer {
     pub fn start<F>(pipe_name: &str, handler: F) -> io::Result<Self>
     where
         F: Fn(Command) + Send + Sync + 'static,
+    {
+        Self::start_with_events(pipe_name, move |event| {
+            if let PipeEvent::Command(_, command) = event {
+                handler(command);
+            }
+        })
+    }
+
+    pub fn start_with_events<F>(pipe_name: &str, handler: F) -> io::Result<Self>
+    where
+        F: Fn(PipeEvent) + Send + Sync + 'static,
     {
         let stop = Arc::new(AtomicBool::new(false));
         let clients = Arc::new(Mutex::new(HashMap::new()));
@@ -501,6 +529,14 @@ impl PipeServer {
             .name("conime-voice-pipe-accept".to_string())
             .spawn(move || {
                 let name = wide_nul(&accept_pipe_name);
+                // Build the SD once per accept thread; ConvertString... returns
+                // an allocated descriptor that must outlive all CreateNamedPipeW
+                // calls and is released by PipeSecurity::drop.
+                let security = PipeSecurity::new();
+                let security_ptr = security
+                    .as_ref()
+                    .map(PipeSecurity::as_ptr)
+                    .unwrap_or(ptr::null());
                 while !accept_stop.load(Ordering::SeqCst) {
                     let handle = unsafe {
                         CreateNamedPipeW(
@@ -511,7 +547,7 @@ impl PipeServer {
                             8192,
                             8192,
                             0,
-                            ptr::null(),
+                            security_ptr,
                         )
                     };
                     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
@@ -545,6 +581,7 @@ impl PipeServer {
                         .name("conime-voice-pipe-client".to_string())
                         .spawn(move || {
                             let handle = raw_handle as HANDLE;
+                            handler(PipeEvent::Connected(id));
                             let mut decoder = LineDecoder::new();
                             let mut buffer = [0u8; 2048];
                             while !stop.load(Ordering::SeqCst) {
@@ -582,10 +619,11 @@ impl PipeServer {
                                 }
                                 for line in decoder.push(&buffer[..read as usize]) {
                                     if let Some(command) = decode_command(&line) {
-                                        handler(command);
+                                        handler(PipeEvent::Command(id, command));
                                     }
                                 }
                             }
+                            handler(PipeEvent::Disconnected(id));
                             if let Ok(mut map) = clients.lock() {
                                 map.remove(&id);
                             }
@@ -669,6 +707,119 @@ impl Drop for PipeServer {
 #[allow(dead_code)]
 fn _error_names() -> u32 {
     ERROR_BROKEN_PIPE | ERROR_FILE_NOT_FOUND
+}
+
+/// Security descriptor for the voice pipe.
+///
+/// Packaged/sandboxed hosts (such as Windows 11 Notepad running inside an
+/// AppContainer) only receive access when their token SIDs — including
+/// ALL APPLICATION PACKAGES (S-1-15-2-1) — are granted. Keep SYSTEM,
+/// Administrators and Everyone as before while explicitly allowing the
+/// AppContainer SID so those sandboxes do not hit ACCESS_DENIED.
+struct PipeSecurity {
+    descriptor: PSECURITY_DESCRIPTOR,
+    attributes: SECURITY_ATTRIBUTES,
+}
+
+impl PipeSecurity {
+    fn new() -> Option<Self> {
+        // Keep the pipe private to the current user while also granting the
+        // ALL APPLICATION PACKAGES group (S-1-15-2-1) used by AppContainer /
+        // packaged hosts such as Windows 11 Notepad.
+        let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        match current_user_sid_string() {
+            Some(user_sid) => {
+                sddl.push_str("(A;;GA;;;");
+                sddl.push_str(&user_sid);
+                sddl.push(')');
+            }
+            None => sddl.push_str("(A;;GA;;;WD)"),
+        }
+        sddl.push_str("(A;;GA;;;S-1-15-2-1)");
+        let sddl = wide_nul(&sddl);
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || descriptor.is_null() {
+            return None;
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        Some(Self {
+            descriptor,
+            attributes,
+        })
+    }
+
+    fn as_ptr(&self) -> *const SECURITY_ATTRIBUTES {
+        &self.attributes
+    }
+}
+
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        if !self.descriptor.is_null() {
+            unsafe {
+                LocalFree(self.descriptor as *mut std::ffi::c_void);
+            }
+        }
+    }
+}
+
+fn current_user_sid_string() -> Option<String> {
+    let mut token: HANDLE = ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        unsafe { CloseHandle(token) };
+        return None;
+    }
+    let word_count = (needed as usize + std::mem::size_of::<usize>() - 1)
+        / std::mem::size_of::<usize>();
+    let mut buffer = vec![0usize; word_count];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr() as *mut std::ffi::c_void,
+            (buffer.len() * std::mem::size_of::<usize>()) as u32,
+            &mut needed,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return None;
+    }
+    let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+    let mut sid_string: *mut u16 = ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_string) } == 0
+        || sid_string.is_null()
+    {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *sid_string.add(len) != 0 {
+            len += 1;
+        }
+    }
+    let text = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, len)) };
+    unsafe { LocalFree(sid_string as *mut std::ffi::c_void) };
+    Some(text)
 }
 
 #[cfg(test)]
