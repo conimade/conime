@@ -1,124 +1,142 @@
-Conime 语音输入升级与 Windows TSF 语音扩展任务清单 (TASKS.md)
+# Conime 语音输入升级与 Windows TSF 语音扩展任务清单 (TASKS.md)
 
-AI Agent 执行规范 (Execution Rules)
-1. 原子化推进：严格按阶段顺序执行，每次只修改当前任务涉及的模块，完成后立即运行对应测试（cargo test / gradlew test / windows\build.ps1 -Test）。
-2. 参考设计文档：在执行阶段三（T04–T07）前，请务必先阅读 docs/windows-voice-architecture.md 中的进程隔离规范、前后 300ms 缓冲状态机与 Windows TSF 按键避坑提示。
-3. 跨端兼容保护：修改 rust/conime-core 时必须保证 Android JNI 与 Windows TSF 均能正常编译通过，禁止破坏现有的 conime_core.bin mmap 内存布局。
-4. 模型与构建安全：复用 app/src/main/assets/sherpa/ 下现有的模型资产（含新增的 silero_vad.onnx），禁止将大模型文件提交至 Git 仓库外的新增目录，禁止修改未授权的用户持久化数据结构。
+> **AI Agent 执行规范 (Execution Rules)**
+> 1. **原子化推进**：严格按阶段顺序执行，每次只修改当前任务涉及的模块，完成后立即运行对应测试（`cargo test` / `gradlew test` / `windows\build.ps1 -Test`）。
+> 2. **参考设计文档**：在执行阶段三（T04–T07）前，请务必先阅读 `docs/windows-voice-architecture.md` 中的进程隔离规范、前后 300ms 缓冲状态机与 Windows TSF 按键避坑提示。
+> 3. **跨端兼容保护**：修改 `rust/conime-core` 时必须保证 Android JNI 与 Windows TSF 均能正常编译通过，禁止破坏现有的 `conime_core.bin` mmap 内存布局。
+> 4. **模型与构建安全**：复用 `app/src/main/assets/sherpa/` 下现有的模型资产（含新增的 `silero_vad.onnx`），禁止将大模型文件提交至 Git 仓库外的新增目录，禁止修改未授权的用户持久化数据结构。
 
-阶段一：Rust 核心口语顺滑算法（去语气词、冗余标点与口吃折叠）
+---
 
-• [x] T01: 实现 Rust 纯文本口语顺滑模块 (rust/conime-core)
-	• 目标文件：rust/conime-core/src/voice_clean.rs、rust/conime-core/src/lib.rs
-	• 具体要求：
-		• 零外部重型依赖实现 clean_voice_text(raw: &str) -> String。
-		• Token 切片：区分中文单字、完整 ASCII 英文单词/数字、标点符号。
-		• 上下文边界语气词过滤：仅在句首、句尾或紧邻标点处剔除 嗯、恩、额、呃、唉、哎、哦、喔、啊 及短语 那个、就是说、然后呢，严禁误删正常词中字（如“金额”、“额头”、“感恩”）。
-		• 跨停顿滑窗口吃折叠：支持窗口 \(W \in [1..4]\) 穿透中间软停顿逗号的重复词折叠（如 我觉得，额，我觉得 → 我觉得），建立中文合法叠词白名单（如 妈妈、谢谢、刚刚、慢慢）防止误折叠。
-		• 标点拓扑修复：保留句中逗号与句中/句末问号/感叹号；合并连续重复标点（强语气符号优先）；剥离句首残余标点与句末多余句号/逗号；在英文单词间及中英文交界处规范空格。
-	• 验收标准：在 voice_clean.rs 中编写完整的 #[cfg(test)] 单元测试，运行 cargo test -p conime-core 100% 通过。
-• [x] T02: 暴露 JNI 接口供 Android 端调用 (rust/conime-jni)
-	• 目标文件：rust/conime-jni/src/lib.rs、app/src/main/java/com/conime/ime/input/NativeCore.kt
-	• 具体要求：
-		• 新增 JNI 导出函数 Java_com_conime_ime_input_NativeCore_cleanVoiceText，内部调用 conime_core::clean_voice_text。
-		• 在 NativeCore.kt 中声明对应的 external fun cleanVoiceText(text: String): String 包装方法。
-	• 验收标准：Android 工程执行 .\gradlew.bat assembleDebug 编译链接无报错。
+## 阶段一：Rust 核心口语顺滑算法（去语气词、冗余标点与口吃折叠）
 
-阶段二：Android 端中英双语放开、音频防吞字与文本后处理集成
+- [x] **T01: 实现 Rust 纯文本口语顺滑模块 (`rust/conime-core`)**
+  - **目标文件**：`rust/conime-core/src/voice_clean.rs`、`rust/conime-core/src/lib.rs`
+  - **具体要求**：
+    - 零外部重型依赖实现 `clean_voice_text(raw: &str) -> String`。
+    - **Token 切片**：区分中文单字、完整 ASCII 英文单词/数字、标点符号。
+    - **上下文边界语气词过滤**：仅在句首、句尾或紧邻标点处剔除 `嗯、恩、额、呃、唉、哎、哦、喔、啊` 及短语 `那个、就是说、然后呢`，严禁误删正常词中字（如“金额”、“额头”、“感恩”）。
+    - **跨停顿滑窗口吃折叠**：支持窗口 $W \in [1..4]$ 穿透中间软停顿逗号的重复词折叠（如 `我觉得，额，我觉得` -> `我觉得`），建立中文合法叠词白名单（如 `妈妈、谢谢、刚刚、慢慢`）防止误折叠。
+    - **标点拓扑修复**：保留句中逗号与句中/句末问号/感叹号；合并连续重复标点（强语气符号优先）；剥离句首残余标点与句末多余句号/逗号；在英文单词间及中英文交界处规范空格。
+  - **验收标准**：在 `voice_clean.rs` 中编写完整的 `#[cfg(test)]` 单元测试，运行 `cargo test -p conime-core` 100% 通过。
 
-• [x] T03: 解除中英文键盘的语音语种门禁 (VoiceText.kt & LocalSpeechRecognizer.kt)
-	• 目标文件：app/src/main/java/com/conime/ime/voice/VoiceText.kt、app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt、app/src/main/java/com/conime/ime/voice/VoiceS2T.kt
-	• 具体要求：
-		• 检查 LocalSpeechRecognizer.kt，确保 SenseVoice 初始化的 language 参数为自动检测（"" 或 "auto"），不随键盘模式写死单一语言。
-		• 修改 VoiceText.kt 的语言过滤逻辑：无论当前是注音键盘还是英文键盘，均同时放行中文（zh / yue）和英文（en）识别结果（含中英混说），仅继续拦截日文（ja）、韩文（ko）等无关语种。
-		• 在 VoiceText.kt 输出最终上屏文本前调用 NativeCore.cleanVoiceText() 进行顺滑清洗。
-		• 确认 VoiceS2T.kt 在繁体/简繁模式下仅转换汉字码位，对英文单词、数字及标点原样透传。
-	• 验收标准：在英文键盘下长按空格说中文或中英混说可正常上屏；在中文键盘下说英文可正常上屏；语气词与句末句号被正确剔除。
-• [ ] T03-B: Android 端集成 Silero VAD 与前后各 300ms 防吞字环形缓冲区
-	• 目标文件：app/src/main/assets/sherpa/silero_vad.onnx、app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt、app/src/main/java/com/conime/ime/voice/VoiceInputController.kt
-	• 具体要求：
-		• 将 silero_vad.onnx（约 1.8 MB）引入 app/src/main/assets/sherpa/ 并配置 SileroVadModelConfig（16kHz, windowSize = 512, threshold = 0.5f, minSilenceDuration = 0.5f, minSpeechDuration = 0.2f）。
-		• 前 300ms 环形缓冲（Pre-roll）：仅在键盘展开且语音开关开启时维持一个定长 4800 采样点（300ms @ 16kHz）的环形缓冲区；键盘收起时立即停止录音并清空缓冲以保障隐私与功耗；长按空格瞬间导出全部 300ms 音频拼入流式与定稿输入开头。
-		• 后 300ms 尾音补采（Post-roll）：松开空格瞬间 UI 立即切换为「识别中…」，后台录音线程继续采集 300ms 尾音后再停止并触发定稿；若总按住时长低于 250ms（误触轻点），直接丢弃不触发识别。
-		• VAD 有效人声切片：定稿推理前先通过 Vad 提取有效人声片段（SpeechSegment）拼接后送入 SenseVoice；若未检测到有效人声，直接返回空结果触发「没有听清，请再说一次」，杜绝纯噪音幻觉乱码。
-	• 验收标准：快速按下空格即刻说话不吞首字、说完立即松开不吞尾音；纯环境底噪下按住空格不会误上屏幻觉文字。
+- [x] **T02: 暴露 JNI 接口供 Android 端调用 (`rust/conime-jni`)**
+  - **目标文件**：`rust/conime-jni/src/lib.rs`、`app/src/main/java/com/conime/ime/input/NativeCore.kt`
+  - **具体要求**：
+    - 新增 JNI 导出函数 `Java_com_conime_ime_input_NativeCore_cleanVoiceText`，内部调用 `conime_core::clean_voice_text`。
+    - 在 `NativeCore.kt` 中声明对应的 `external fun cleanVoiceText(text: String): String` 包装方法。
+  - **验收标准**：Android 工程执行 `.\gradlew.bat assembleDebug` 编译链接无报错。
 
-阶段三：Windows 端 TSF 离线语音架构与配置扩展
+---
 
-参考设计文档：在执行阶段三（T04–T07）前，请务必先阅读 docs/windows-voice-architecture.md 中的进程隔离规范、前后 300ms 缓冲状态机与 Windows TSF 按键避坑提示。
-• [x] T04: 扩展 Windows 配置结构与原生 Win32 设置界面 (conime-config & conime-settings)
-	• 目标文件：rust/conime-config/src/lib.rs、rust/conime-settings/src/main.rs（及相关 UI 文件）
-	• 具体要求：
-		• 在配置结构体中新增 voice_enabled: bool（默认 false）和 voice_hotkey_vk: u32（默认 0xA5，即 VK_RMENU 右 Alt 键）。
-		• 在 conime-settings 原生 Win32 设置窗口中添加「启用本地离线语音输入」复选框及「按住说话快捷键」下拉选择框（支持右 Alt VK_RMENU、右 Ctrl VK_RCONTROL、F2 等），保存时触发配置广播通知。
-	• 验收标准：设置界面可正常勾选、切换快捷键并持久化保存，重启设置界面后状态保持一致。
-• [ ] T05: 构建 Windows 独立离线语音推理守护模块 (rust/conime-voice & rust/conime-tray)
-	• 目标文件：新建 rust/conime-voice crate（加入 root Cargo.toml workspace），并在 rust/conime-tray 中集成。
-	• 架构约束：严禁在注入宿主进程的 conime_tsf_impl.dll 中直接加载模型；模型推理与录音统一驻留在后台单实例 conime-tray 进程中，通过命名管道（Named Pipe）与 TSF DLL 通信。
-	• 具体要求：
-		• 使用 cpal 实现默认麦克风音频采集并重采样为 16kHz 单声道 f32 PCM。
-		• 绑定 sherpa-onnx C-API，加载流式 Zipformer 模型与 SenseVoice int8 模型：
-			• 收到 StartVoice 指令：开启录音并持续运行流式推理，通过管道推送实时临时文本。
-			• 收到 StopVoice 指令：进入尾音采集与离线精修流水线，依次调用 conime_core::clean_voice_text 和简繁四模式转换函数，返回最终定稿文本。
-		• 实现懒加载与闲置超时释放机制（超过 2 分钟未使用自动释放模型内存）。
-	• 验收标准：编写 conime-voice 集成测试，验证管道指令收发、WAV/模拟流识别及 2 分钟内存自动回收逻辑。
-• [ ] T05-B: Windows 端音频前端实现前后各 300ms 环形缓冲区与 Silero VAD 过滤 (rust/conime-voice)
-	• 目标文件：rust/conime-voice/src/audio_frontend.rs、rust/conime-voice/src/lib.rs
-	• 具体要求：
-		• 实现四阶段捕获状态机 VoiceCapturePipeline（PreRolling → Recording → PostRolling → PreRolling）：
-			• Pre-roll（前 300ms）：输入法激活且 voice_enabled == true 时在后台维护 4800 采样点定长环形缓冲；按下热键瞬间导出全部历史音频作为输入流开头。
-			• Post-roll（后 300ms）：收到 StopVoice 后继续采集 4800 采样点尾音再结束本轮采集；总按住时长 < 250ms 视为误触直接丢弃。
-		• 集成 sherpa-onnx C-API 的 SherpaOnnxVoiceActivityDetector（加载 silero_vad.onnx），定稿前先提取有效人声片段再喂给 SenseVoice，过滤纯底噪幻觉识别。
-	• 验收标准：编写 audio_frontend.rs 单元测试验证 4800 采样点环形溢出、前后拼接完整性与 < 250ms 误触丢弃逻辑，cargo test -p conime-voice 全部通过。
-• [ ] T06: 实现 TSF 按住右 Alt 拦截、Composition 预览与定稿上屏 (conime-tsf-impl & conime-ui)
-	• 目标文件：rust/conime-tsf-impl/src/、rust/conime-ui/src/
-	• 具体要求：
-		• 在 ITfKeyEventSink 的 OnTestKeyDown / OnKeyDown 中精确识别配置的热键（默认 VK_RMENU 且 lParam 扩展键位 bit 24 == 1）：
-			• 过滤长按产生的自动连发事件（lParam bit 30 == 1）。
-			• 吞掉按键（pfEaten = TRUE），防止激活宿主窗口菜单栏焦点，同时妥善处理右 Alt 可能附带的 VK_LCONTROL 状态。
-			• 通知 conime-tray 开始录音，并唤起 conime-ui 录音状态胶囊浮层（显示「正在聆听…」与音量状态）。
-		• 接收流式临时结果时，通过 TSF EditSession 更新当前 ITfComposition 虚线预览文本。
-		• 在 OnTestKeyUp / OnKeyUp 检测到热键松开时，立即将浮层切换为「识别中…」并通知 conime-tray 结束录音（后台自动完成 300ms 尾音补采）；收到定稿文本后替换 Composition 并提交上屏（EndComposition），随后关闭浮层。
-		• 异常兜底：在 ITfThreadMgrEventSink::OnSetFocus 失去窗口焦点时强制中止录音并清理状态，防止焦点切走导致卡死在录音状态。
-	• 验收标准：在记事本、浏览器等桌面应用中按住右 Alt 说话可看到实时流式预览，松开后自动替换为去语气词、去句末句号且符合简繁设置的定稿文本。
-• [ ] T07: 更新 Windows 构建与 MSI 打包脚本 (windows/)
-	• 目标文件：windows/build.ps1、windows/package_msi.ps1
-	• 具体要求：
-		• 在构建与打包流程中自动复制 sherpa-onnx 所需的 Windows x64 运行时 DLL（sherpa-onnx-c-api.dll、onnxruntime.dll）及模型目录（含流式 Zipformer、SenseVoice 与 silero_vad.onnx）到输出目录与 WiX 安装包配置中。
-		• 运行 windows\build.ps1 -Test 确保所有测试套件（engine_tests、com_smoke 及新增语音/音频前端测试）全部通过。
-	• 验收标准：成功生成包含完整离线语音能力的 Conime-<version>-x64.msi 安装包。
+## 阶段二：Android 端中英双语放开、音频防吞字与文本后处理集成
 
-阶段四：语音识别准确率进阶调优与音频前端保护（在 T07 之后追加）
+- [x] **T03: 解除中英文键盘的语音语种门禁 (`VoiceText.kt` & `LocalSpeechRecognizer.kt`)**
+  - **目标文件**：`app/src/main/java/com/conime/ime/voice/VoiceText.kt`、`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`app/src/main/java/com/conime/ime/voice/VoiceS2T.kt`
+  - **具体要求**：
+    - 检查 `LocalSpeechRecognizer.kt`，确保 SenseVoice 初始化的 `language` 参数为自动检测（`""` 或 `"auto"`），不随键盘模式写死单一语言。
+    - 修改 `VoiceText.kt` 的语言过滤逻辑：无论当前是注音键盘还是英文键盘，均同时放行中文（`zh` / `yue`）和英文（`en`）识别结果（含中英混说），仅继续拦截日文（`ja`）、韩文（`ko`）等无关语种。
+    - 在 `VoiceText.kt` 输出最终上屏文本前调用 `NativeCore.cleanVoiceText()` 进行顺滑清洗。
+    - 确认 `VoiceS2T.kt` 在繁体/简繁模式下仅转换汉字码位，对英文单词、数字及标点原样透传。
+  - **验收标准**：在英文键盘下长按空格说中文或中英混说可正常上屏；在中文键盘下说英文可正常上屏；语气词与句末句号被正确剔除。
 
-• [ ] T08: 补充中文语境逆文本标准化（ITN）增强规则 (rust/conime-core)
-	• 目标文件：rust/conime-core/src/voice_clean.rs
-	• 具体要求：
-		• 在 clean_voice_text 管线中接入零外部依赖的中文 ITN 规范化处理（位于语气词/口吃折叠之后、最终标点修复之前）：
-			• 百分比与小数：将“百分之 + 中文数字/小数”（如 百分之二十点五 → 20.5%、百分之百 → 100%）转换为阿拉伯数字与 %。
-			• 时间表达：将中文口语时间（如 三点半 → 3:30、下午两点十五分 → 下午2:15、十点一刻 → 10:15、九点差五分 → 8:55）规范化为标准时间格式，注意避免误伤非时间语境（如“有道理，三点原因”不误转为 3:00）。
-			• 金额与度量单位：将口语金额（如 三块五 / 三元五角 → 3.5元、两百五十块钱 → 250元、五万八 → 5.8万）规范化输出。
-			• 网址与邮箱还原：将口语读出的域名与邮箱符号（如 三W点 / www点 → www.、点com → .com、点cn → .cn、艾特 / at 夹在字母数字间 → @）合并去除中间多余空格，还原合法 URL/Email 字符串。
-	• 验收标准：在 voice_clean.rs 中追加百分比、时间（含歧义保护）、金额、网址邮箱的单元测试，运行 cargo test -p conime-core 100% 通过。
-• [ ] T09: 集成 Silero VAD 与前后各 300ms 防吞字环形缓冲区（Android 端）
-	• 目标文件：app/src/main/assets/sherpa/silero_vad.onnx、app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt、app/src/main/java/com/conime/ime/voice/VoiceInputController.kt
-	• 具体要求：
-		• 引入 silero_vad.onnx（约 1.8 MB）至 app/src/main/assets/sherpa/ 并配置 SileroVadModelConfig（16kHz, windowSize = 512, threshold = 0.5f, minSilenceDuration = 0.5f, minSpeechDuration = 0.2f）。
-		• 前 300ms 环形缓冲（Pre-roll）：仅在键盘展开且语音开关开启时维持定长 4800 采样点（300ms @ 16kHz）的环形缓冲区；键盘收起时立即停止采集并清空缓冲以保障隐私与功耗；按下空格瞬间导出全部 300ms 历史音频拼入流式与定稿输入开头。
-		• 后 300ms 尾音补采（Post-roll）：松开空格瞬间 UI 立即切换为「识别中…」，后台录音线程继续采集 300ms 尾音后再停止并触发定稿；若总按住时长低于 250ms（误触轻点），直接丢弃不触发识别。
-		• VAD 有效人声切片：定稿推理前先通过 Vad 提取有效人声片段（SpeechSegment）拼接后送入 SenseVoice；若未检测到有效人声，直接返回空结果触发「没有听清，请再说一次」，杜绝纯噪音幻觉乱码。
-	• 验收标准：快速按下空格即刻说话不吞首字、说完立即松开不吞尾音；纯环境底噪下按住空格不会误上屏幻觉文字。
-• [ ] T10: 集成 Silero VAD 与前后各 300ms 防吞字环形缓冲区（Windows 端 rust/conime-voice）
-	• 目标文件：rust/conime-voice/src/audio_frontend.rs、rust/conime-voice/src/lib.rs、windows/package_msi.ps1
-	• 具体要求：
-		• 在 conime-voice 中实现四阶段音频捕获状态机 VoiceCapturePipeline（PreRolling → Recording → PostRolling → PreRolling）：
-			• Pre-roll（前 300ms）：输入法处于激活上下文且开启语音时在后台维护 4800 采样点定长环形缓冲；失焦切出立即停止采集并清空缓冲；按下热键瞬间导出全部历史样本拼入开头。
-			• Post-roll（后 300ms）：收到 StopVoice 后继续补采 4800 采样点尾音再结束本轮采集；按住总时长 < 250ms 视为误触直接丢弃。
-		• 绑定 sherpa-onnx C-API 的 SherpaOnnxVoiceActivityDetector 加载 silero_vad.onnx，定稿前过滤纯底噪并同步更新 Windows 打包脚本复制该模型文件。
-	• 验收标准：编写 audio_frontend.rs 单元测试验证 4800 采样点环形溢出、前后拼接完整性与 < 250ms 误触丢弃逻辑，cargo test -p conime-voice 全部通过。
-• [ ] T11: 双端解码参数调优：热词增强、动态语种加权与 15~20s 长音频分段
-	• 目标文件：app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt、rust/conime-voice/src/lib.rs
-	• 具体要求：
-		• 热词增强（Contextual Biasing）：读取本地用户高频学习词（Android 端来自 SharedPreferences，Windows 端来自 conime-core 本地学习词频记录）并融合常见技术专有名词（如 TSF、Rust、Bopomofo、Conime），动态生成 hotwords.txt 注入流式 Zipformer（设置 hotwords_score = 2.0）。
-		• 语种提示动态加权与兜底重解码：SenseVoice 默认使用 auto 自动语种检测；当短促发音（如单字“是/对/好”）返回空、乱码、被拒的日韩语种或极低置信度单音节时，自动以当前键盘主语种（中文键盘传 zh，英文键盘传 en）执行一次兜底重解码。
-		• 对齐 SenseVoice 最佳采样窗口（15~20s 自动分段）：当单次按住说话超过 15~20 秒时，在 Silero VAD 检测到 0.8~1.2 秒静音停顿点处自动切片，将前半段音频提前送入 SenseVoice 定稿上屏并清空该段缓冲，避免超长音频注意力衰减导致吞字或漏字。
-	• 验收标准：用户高频英文词与专有名词流式识别准确率明显提升；短促单字不再误判为日韩语被丢弃；连续长按说话超过 25 秒可自动分段上屏且不漏字。
+- [ ] **T03-B: Android 端集成 Silero VAD 与前后各 300ms 防吞字环形缓冲区**
+  - **目标文件**：`app/src/main/assets/sherpa/silero_vad.onnx`、`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`app/src/main/java/com/conime/ime/voice/VoiceInputController.kt`
+  - **具体要求**：
+    - 将 `silero_vad.onnx`（约 1.8 MB）引入 `app/src/main/assets/sherpa/` 并配置 `SileroVadModelConfig`（16kHz, `windowSize = 512`, `threshold = 0.5f`, `minSilenceDuration = 0.5f`, `minSpeechDuration = 0.2f`）。
+    - **前 300ms 环形缓冲（Pre-roll）**：仅在键盘展开且语音开关开启时维持一个定长 `4800` 采样点（300ms @ 16kHz）的环形缓冲区；键盘收起时立即停止录音并清空缓冲以保障隐私与功耗；长按空格瞬间导出全部 300ms 音频拼入流式与定稿输入开头。
+    - **后 300ms 尾音补采（Post-roll）**：松开空格瞬间 UI 立即切换为「识别中…」，后台录音线程继续采集 `300ms` 尾音后再停止并触发定稿；若总按住时长低于 `250ms`（误触轻点），直接丢弃不触发识别。
+    - **VAD 有效人声切片**：定稿推理前先通过 `Vad` 提取有效人声片段（`SpeechSegment`）拼接后送入 SenseVoice；若未检测到有效人声，直接返回空结果触发「没有听清，请再说一次」，杜绝纯噪音幻觉乱码。
+  - **验收标准**：快速按下空格即刻说话不吞首字、说完立即松开不吞尾音；纯环境底噪下按住空格不会误上屏幻觉文字。
+
+---
+
+## 阶段三：Windows 端 TSF 离线语音架构与配置扩展
+
+> **参考设计文档**：在执行阶段三（T04–T07）前，请务必先阅读 `docs/windows-voice-architecture.md` 中的进程隔离规范、前后 300ms 缓冲状态机与 Windows TSF 按键避坑提示。
+
+- [x] **T04: 扩展 Windows 配置结构与原生 Win32 设置界面 (`conime-config` & `conime-settings`)**
+  - **目标文件**：`rust/conime-config/src/lib.rs`、`rust/conime-settings/src/main.rs`（及相关 UI 文件）
+  - **具体要求**：
+    - 在配置结构体中新增 `voice_enabled: bool`（默认 `false`）和 `voice_hotkey_vk: u32`（默认 `0xA5`，即 `VK_RMENU` 右 Alt 键）。
+    - 在 `conime-settings` 原生 Win32 设置窗口中添加「启用本地离线语音输入」复选框及「按住说话快捷键」下拉选择框（支持右 Alt `VK_RMENU`、右 Ctrl `VK_RCONTROL`、F2 等），保存时触发配置广播通知。
+  - **验收标准**：设置界面可正常勾选、切换快捷键并持久化保存，重启设置界面后状态保持一致。
+
+- [ ] **T05: 构建 Windows 独立离线语音推理守护模块 (`rust/conime-voice` & `rust/conime-tray`)**
+  - **目标文件**：新建 `rust/conime-voice` crate（加入 root `Cargo.toml` workspace），并在 `rust/conime-tray` 中集成。
+  - **架构约束**：严禁在注入宿主进程的 `conime_tsf_impl.dll` 中直接加载模型；模型推理与录音统一驻留在后台单实例 `conime-tray` 进程中，通过命名管道（Named Pipe）与 TSF DLL 通信。
+  - **具体要求**：
+    - 使用 `cpal` 实现默认麦克风音频采集并重采样为 16kHz 单声道 `f32` PCM。
+    - 绑定 `sherpa-onnx` C-API，加载流式 Zipformer 模型与 SenseVoice int8 模型：
+      - 收到 `StartVoice` 指令：开启录音并持续运行流式推理，通过管道推送实时临时文本。
+      - 收到 `StopVoice` 指令：进入尾音采集与离线精修流水线，依次调用 `conime_core::clean_voice_text` 和简繁四模式转换函数，返回最终定稿文本。
+    - 实现懒加载与闲置超时释放机制（超过 2 分钟未使用自动释放模型内存）。
+  - **验收标准**：编写 `conime-voice` 集成测试，验证管道指令收发、WAV/模拟流识别及 2 分钟内存自动回收逻辑。
+
+- [ ] **T05-B: Windows 端音频前端实现前后各 300ms 环形缓冲区与 Silero VAD 过滤 (`rust/conime-voice`)**
+  - **目标文件**：`rust/conime-voice/src/audio_frontend.rs`、`rust/conime-voice/src/lib.rs`
+  - **具体要求**：
+    - 实现四阶段捕获状态机 `VoiceCapturePipeline`（`PreRolling` -> `Recording` -> `PostRolling` -> `PreRolling`）：
+      - **Pre-roll（前 300ms）**：输入法激活且 `voice_enabled == true` 时在后台维护 `4800` 采样点定长环形缓冲；按下热键瞬间导出全部历史音频作为输入流开头。
+      - **Post-roll（后 300ms）**：收到 `StopVoice` 后继续采集 `4800` 采样点尾音再结束本轮采集；总按住时长 `< 250ms` 视为误触直接丢弃。
+    - 集成 `sherpa-onnx` C-API 的 `SherpaOnnxVoiceActivityDetector`（加载 `silero_vad.onnx`），定稿前先提取有效人声片段再喂给 SenseVoice，过滤纯底噪幻觉识别。
+  - **验收标准**：编写 `audio_frontend.rs` 单元测试验证 `4800` 采样点环形溢出、前后拼接完整性与 `< 250ms` 误触丢弃逻辑，`cargo test -p conime-voice` 全部通过。
+
+- [ ] **T06: 实现 TSF 按住右 Alt 拦截、Composition 预览与定稿上屏 (`conime-tsf-impl` & `conime-ui`)**
+  - **目标文件**：`rust/conime-tsf-impl/src/`、`rust/conime-ui/src/`
+  - **具体要求**：
+    - 在 `ITfKeyEventSink` 的 `OnTestKeyDown` / `OnKeyDown` 中精确识别配置的热键（默认 `VK_RMENU` 且 `lParam` 扩展键位 `bit 24 == 1`）：
+      - 过滤长按产生的自动连发事件（`lParam` `bit 30 == 1`）。
+      - 吞掉按键（`pfEaten = TRUE`），防止激活宿主窗口菜单栏焦点，同时妥善处理右 Alt 可能附带的 `VK_LCONTROL` 状态。
+      - 通知 `conime-tray` 开始录音，并唤起 `conime-ui` 录音状态胶囊浮层（显示「正在聆听…」与音量状态）。
+    - 接收流式临时结果时，通过 TSF `EditSession` 更新当前 `ITfComposition` 虚线预览文本。
+    - 在 `OnTestKeyUp` / `OnKeyUp` 检测到热键松开时，立即将浮层切换为「识别中…」并通知 `conime-tray` 结束录音（后台自动完成 300ms 尾音补采）；收到定稿文本后替换 `Composition` 并提交上屏（`EndComposition`），随后关闭浮层。
+    - **异常兜底**：在 `ITfThreadMgrEventSink::OnSetFocus` 失去窗口焦点时强制中止录音并清理状态，防止焦点切走导致卡死在录音状态。
+  - **验收标准**：在记事本、浏览器等桌面应用中按住右 Alt 说话可看到实时流式预览，松开后自动替换为去语气词、去句末句号且符合简繁设置的定稿文本。
+
+- [ ] **T07: 更新 Windows 构建与 MSI 打包脚本 (`windows/`)**
+  - **目标文件**：`windows/build.ps1`、`windows/package_msi.ps1`
+  - **具体要求**：
+    - 在构建与打包流程中自动复制 `sherpa-onnx` 所需的 Windows x64 运行时 DLL（`sherpa-onnx-c-api.dll`、`onnxruntime.dll`）及模型目录（含流式 Zipformer、SenseVoice 与 `silero_vad.onnx`）到输出目录与 WiX 安装包配置中。
+    - 运行 `windows\build.ps1 -Test` 确保所有测试套件（`engine_tests`、`com_smoke` 及新增语音/音频前端测试）全部通过。
+  - **验收标准**：成功生成包含完整离线语音能力的 `Conime-<version>-x64.msi` 安装包。
+
+---
+
+## 阶段四：语音识别准确率进阶调优与音频前端保护（在 T07 之后追加）
+
+- [ ] **T08: 补充中文语境逆文本标准化（ITN）增强规则 (`rust/conime-core`)**
+  - **目标文件**：`rust/conime-core/src/voice_clean.rs`
+  - **具体要求**：
+    - 在 `clean_voice_text` 管线中接入零外部依赖的中文 ITN 规范化处理（位于语气词/口吃折叠之后、最终标点修复之前）：
+      - **百分比与小数**：将“百分之 + 中文数字/小数”（如 `百分之二十点五` -> `20.5%`、`百分之百` -> `100%`）转换为阿拉伯数字与 `%`。
+      - **时间表达**：将中文口语时间（如 `三点半` -> `3:30`、`下午两点十五分` -> `下午2:15`、`十点一刻` -> `10:15`、`九点差五分` -> `8:55`）规范化为标准时间格式，注意避免误伤非时间语境（如“有道理，三点原因”不误转为 `3:00`）。
+      - **金额与度量单位**：将口语金额（如 `三块五` / `三元五角` -> `3.5元`、`两百五十块钱` -> `250元`、`五万八` -> `5.8万`）规范化输出。
+      - **网址与邮箱还原**：将口语读出的域名与邮箱符号（如 `三W点` / `www点` -> `www.`、`点com` -> `.com`、`点cn` -> `.cn`、`艾特` / `at` 夹在字母数字间 -> `@`）合并去除中间多余空格，还原合法 URL/Email 字符串。
+  - **验收标准**：在 `voice_clean.rs` 中追加百分比、时间（含歧义保护）、金额、网址邮箱的单元测试，运行 `cargo test -p conime-core` 100% 通过。
+
+- [ ] **T09: 集成 Silero VAD 与前后各 300ms 防吞字环形缓冲区（Android 端）**
+  - **目标文件**：`app/src/main/assets/sherpa/silero_vad.onnx`、`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`app/src/main/java/com/conime/ime/voice/VoiceInputController.kt`
+  - **具体要求**：
+    - 引入 `silero_vad.onnx`（约 1.8 MB）至 `app/src/main/assets/sherpa/` 并配置 `SileroVadModelConfig`（16kHz, `windowSize = 512`, `threshold = 0.5f`, `minSilenceDuration = 0.5f`, `minSpeechDuration = 0.2f`）。
+    - **前 300ms 环形缓冲（Pre-roll）**：仅在键盘展开且语音开关开启时维持定长 `4800` 采样点（300ms @ 16kHz）的环形缓冲区；键盘收起时立即停止采集并清空缓冲以保障隐私与功耗；按下空格瞬间导出全部 300ms 历史音频拼入流式与定稿输入开头。
+    - **后 300ms 尾音补采（Post-roll）**：松开空格瞬间 UI 立即切换为「识别中…」，后台录音线程继续采集 `300ms` 尾音后再停止并触发定稿；若总按住时长低于 `250ms`（误触轻点），直接丢弃不触发识别。
+    - **VAD 有效人声切片**：定稿推理前先通过 `Vad` 提取有效人声片段（`SpeechSegment`）拼接后送入 SenseVoice；若未检测到有效人声，直接返回空结果触发「没有听清，请再说一次」，杜绝纯噪音幻觉乱码。
+  - **验收标准**：快速按下空格即刻说话不吞首字、说完立即松开不吞尾音；纯环境底噪下按住空格不会误上屏幻觉文字。
+
+- [ ] **T10: 集成 Silero VAD 与前后各 300ms 防吞字环形缓冲区（Windows 端 `rust/conime-voice`）**
+  - **目标文件**：`rust/conime-voice/src/audio_frontend.rs`、`rust/conime-voice/src/lib.rs`、`windows/package_msi.ps1`
+  - **具体要求**：
+    - 在 `conime-voice` 中实现四阶段音频捕获状态机 `VoiceCapturePipeline`（`PreRolling` -> `Recording` -> `PostRolling` -> `PreRolling`）：
+      - **Pre-roll（前 300ms）**：输入法处于激活上下文且开启语音时在后台维护 `4800` 采样点定长环形缓冲；失焦切出立即停止采集并清空缓冲；按下热键瞬间导出全部历史样本拼入开头。
+      - **Post-roll（后 300ms）**：收到 `StopVoice` 后继续补采 `4800` 采样点尾音再结束本轮采集；按住总时长 `< 250ms` 视为误触直接丢弃。
+    - 绑定 `sherpa-onnx` C-API 的 `SherpaOnnxVoiceActivityDetector` 加载 `silero_vad.onnx`，定稿前过滤纯底噪并同步更新 Windows 打包脚本复制该模型文件。
+  - **验收标准**：编写 `audio_frontend.rs` 单元测试验证 `4800` 采样点环形溢出、前后拼接完整性与 `< 250ms` 误触丢弃逻辑，`cargo test -p conime-voice` 全部通过。
+
+- [ ] **T11: 双端解码参数调优：热词增强、动态语种加权与 15~20s 长音频分段**
+  - **目标文件**：`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`rust/conime-voice/src/lib.rs`
+  - **具体要求**：
+    - **热词增强（Contextual Biasing）**：读取本地用户高频学习词（Android 端来自 `SharedPreferences`，Windows 端来自 `conime-core` 本地学习词频记录）并融合常见技术专有名词（如 `TSF`、`Rust`、`Bopomofo`、`Conime`），动态生成 `hotwords.txt` 注入流式 Zipformer（设置 `hotwords_score = 2.0`）。
+    - **语种提示动态加权与兜底重解码**：SenseVoice 默认使用 `auto` 自动语种检测；当短促发音（如单字“是/对/好”）返回空、乱码、被拒的日韩语种或极低置信度单音节时，自动以当前键盘主语种（中文键盘传 `zh`，英文键盘传 `en`）执行一次兜底重解码。
+    - **对齐 SenseVoice 最佳采样窗口（15~20s 自动分段）**：当单次按住说话超过 `15~20` 秒时，在 Silero VAD 检测到 `0.8~1.2` 秒静音停顿点处自动切片，将前半段音频提前送入 SenseVoice 定稿上屏并清空该段缓冲，避免超长音频注意力衰减导致吞字或漏字。
+  - **验收标准**：用户高频英文词与专有名词流式识别准确率明显提升；短促单字不再误判为日韩语被丢弃；连续长按说话超过 25 秒可自动分段上屏且不漏字。
