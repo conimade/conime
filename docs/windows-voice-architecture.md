@@ -1,0 +1,77 @@
+Windows 版（TSF）本地离线语音识别架构设计
+
+• 适用版本：Conime v1.2.4+
+• 关联模块：rust/conime-core、rust/conime-config、rust/conime-voice、rust/conime-tray、rust/conime-tsf-impl、rust/conime-ui、rust/conime-settings、windows/
+• 默认交互：按住右 Alt（VK_RMENU）开始录音，实时展示流式预览，松开结束识别并执行口语顺滑与简繁转换后上屏。
+
+一、 进程隔离与总体架构
+
+Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注入到各个目标宿主应用进程（如记事本、浏览器、微信、编辑器等）中运行。严禁在 TSF DLL 内部直接加载约 270 MB 的 sherpa-onnx 推理模型，否则会导致每个打开的宿主应用都额外占用数百兆内存，并破坏实现 DLL 的热重载机制。
+
+最佳实践：守护进程 + 命名管道（IPC）解耦
+
+• 语音守护进程（conime-tray）：复用项目现有的后台单实例通知区域托盘进程，嵌入 conime-voice 模块，统一负责麦克风采集、模型生命周期管理（懒加载与闲置释放）、流式/离线双阶段推理以及文本后处理。
+• TSF 宿主端（conime-tsf-impl + conime-ui）：仅负责拦截热键（按下/松开）、在输入光标附近绘制轻量级录音状态胶囊浮层，并通过本地命名管道（Named Pipe）与 conime-tray 双向通信，将接收到的临时预览或定稿文本写入 TSF 编辑上下文（ITfContext）。
+
+数据流向
+
+显示安全码
+下载 SVG 格式图表
+
+二、 分模块开发规范
+
+
+1. 配置层（rust/conime-config）与原生设置界面（rust/conime-settings）
+
+• 配置结构扩展：在 conime-config 中新增以下持久化配置字段：
+	• voice_enabled: bool：默认 false（与 Android 端保持一致，关闭时不加载模型、不拦截热键）。
+	• voice_hotkey_vk: u32：默认 0xA5（VK_RMENU，右 Alt 键），支持在设置中切换为右 Ctrl（0xA3，VK_RCONTROL）或功能键（如 VK_F2）等。
+• Win32 设置界面扩展：
+	• 在 rust/conime-settings 的原生 Win32 设置窗口中增加「启用本地离线语音输入」复选框及「按住说话快捷键」下拉选择框。
+	• 用户点击保存后，通过现有的设置广播机制通知所有已加载的 TSF 实例及 conime-tray 进程更新状态。
+
+2. TSF 按键拦截与上屏控制（rust/conime-tsf-impl）
+
+在 TSF 文本服务的 ITfKeyEventSink 接口实现中处理按住与松开逻辑：
+• OnTestKeyDown / OnKeyDown：
+	• 校验 voice_enabled == true 且当前处于空闲状态。
+	• 精确匹配配置的热键（默认 wParam == VK_RMENU 时，必须在 lParam 中校验扩展键标志位 bit 24 == 1，以严格区分左 Alt 与右 Alt）。
+	• 拦截自动连发（Auto-Repeat）：长按按键期间 Windows 会持续触发重复的 WM_KEYDOWN（lParam 的 bit 30 == 1），必须过滤掉重复按下事件，仅在首次按下时触发录音。
+	• 返回 *pfEaten = TRUE 吞掉该按键事件，防止触发宿主窗口菜单栏焦点激活；向 conime-tray 发送 StartVoice 指令并显示录音状态浮层。
+• 流式预览更新：
+	• 收到 PartialText 后，通过 TSF EditSession 创建或更新当前 ITfComposition 范围，在光标处展示正在组字的虚线预览文本。
+• OnTestKeyUp / OnKeyUp：
+	• 检测到目标热键抬起时，向 conime-tray 发送 StopVoice 指令，并将浮层状态更新为「识别中…」。
+	• 收到 FinalText 后，通过 EditSession 将定稿文本替换当前 Composition 内容并调用 EndComposition 完成正式上屏（若无激活的 Composition，则通过 ITfInsertAtSelection 直接插入光标处），随后隐藏录音浮层。
+
+3. 音频采集与 sherpa-onnx 推理（rust/conime-voice & rust/conime-tray）
+
+在 Rust workspace 中新增 rust/conime-voice crate，并集成进 rust/conime-tray：
+• 麦克风音频采集：引入 cpal crate 采集系统默认输入设备音频流，实时重采样并归一化为 16kHz、单声道、f32 PCM 格式。
+• 模型复用与 C-API 绑定：
+	• 复用 app/src/main/assets/sherpa/ 目录下现有的两套模型：流式双语模型（zipformer-small-bilingual-zh-en int8）与定稿模型（sense-voice-zh-en-ja-ko-yue int8）。
+	• 通过 bindgen 绑定 sherpa-onnx C-API（c-api.h）或使用兼容封装执行推理。
+	• SenseVoice 初始化 language 参数保持自动检测（"" / "auto"），支持纯中文、纯英文及中英混说。
+• 文本后处理管线：
+	1. 定稿结果首先传入 conime_core::clean_voice_text() 执行口语顺滑（剔除停顿处的“嗯、额”等语气词、折叠口吃重复词、保留句中逗号与问号、剥离句末多余句号）。
+	2. 随后调用 conime-core 的简繁转换接口，确保上屏字形与 Windows 设置中的「简繁四模式」完全一致。
+• 内存按需回收：参照 Android 端生命周期策略，语音引擎在首次按下热键时懒加载；若连续 2 分钟无语音请求，自动销毁推理实例并释放内存。
+
+4. 录音状态浮层 UI（rust/conime-ui）
+
+• 复用 conime-ui 中已有的自绘窗口与渲染管线，在输入光标或候选窗附近绘制一个紧凑的状态胶囊浮层（适配深色/浅色主题）。
+• 浮层需清晰反馈三种状态：「正在聆听…」（附带基于实时 PCM 振幅计算的音量条）、「识别中…」、以及无有效语音输入时的「没有听清，请再说一次」（短暂提示后自动隐藏）。
+
+5. 构建与安装包打包（windows/）
+
+• 更新 windows/build.ps1 与 WiX 打包脚本 windows/package_msi.ps1。
+• 构建与打包时自动将 sherpa-onnx 所需的 Windows x64 动态库（sherpa-onnx-c-api.dll、onnxruntime.dll）及 sherpa 模型目录输出至目标文件夹并纳入 MSI 安装包（可配置为可选安装组件，保持基础安装包轻量化）。
+
+三、 Windows TSF 关键避坑指南
+
+1. 右 Alt（VK_RMENU）的 AltGr 伴随按键干扰
+	• 在部分 Windows 键盘布局下，按下右 Alt 键时系统会同时合成发送一个左 Ctrl（VK_LCONTROL，无扩展键标志位）按下事件，再发送 VK_RMENU（有扩展键标志位 bit 24 == 1）。
+	• 在 ITfKeyEventSink 处理热键时，必须同时识别并清理该伴随的 VK_LCONTROL 状态，避免将其误判为 Ctrl 组合快捷键，从而污染后续的输入状态机。
+2. 窗口失焦（Focus Loss）时的录音状态兜底
+	• 若用户在按住右 Alt 录音过程中使用鼠标点击了其他应用窗口，或通过 Alt+Tab 切换焦点，当前宿主进程将无法收到对应的 OnKeyUp 事件。
+	• 必须在 ITfThreadMgrEventSink::OnSetFocus 失去焦点回调以及 ITfCompositionSink::OnCompositionTerminated 回调中增加兜底逻辑：一旦检测到正在录音时发生失焦或组合被外部终止，立即向 conime-tray 发送取消指令、清理 Composition 并关闭浮层，防止界面卡死在录音状态。

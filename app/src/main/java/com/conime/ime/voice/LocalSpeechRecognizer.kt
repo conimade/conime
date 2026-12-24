@@ -87,7 +87,7 @@ class LocalSpeechRecognizer(private val context: Context) {
     }
 
     @Synchronized
-    fun start(languageTag: String, callback: Callback): Boolean {
+    fun start(languageTag: String, traditionalScript: Boolean, callback: Callback): Boolean {
         if (running) return false
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -109,7 +109,7 @@ class LocalSpeechRecognizer(private val context: Context) {
         running = true
         cancelled = false
         stopRequested = false
-        worker = Thread({ runSession(languageTag, callback) }, "conime-asr").apply {
+        worker = Thread({ runSession(languageTag, traditionalScript, callback) }, "conime-asr").apply {
             isDaemon = true
             start()
         }
@@ -211,7 +211,7 @@ class LocalSpeechRecognizer(private val context: Context) {
                         senseVoice = OfflineSenseVoiceModelConfig().apply {
                             model = "$SENSE_DIR/model.int8.onnx"
                             // Auto-detect, then VoiceText.languageAccepted()
-                            // keeps only the language of the current keyboard.
+                            // accepts Chinese, English and mixed speech.
                             language = "auto"
                             useInverseTextNormalization = true
                         }
@@ -234,9 +234,11 @@ class LocalSpeechRecognizer(private val context: Context) {
         }
     }
 
-    private fun runSession(languageTag: String, callback: Callback) {
+    private fun runSession(languageTag: String, traditionalScript: Boolean, callback: Callback) {
+        // Keyboard language only selects punctuation style; content may mix
+        // Chinese and English on either keyboard.
         val chinese = languageTag.startsWith("zh")
-        val traditional = chinese && languageTag.contains("TW", ignoreCase = true)
+        val traditional = traditionalScript
         val engine = ensureOnline()
         if (engine == null) {
             running = false
@@ -356,7 +358,7 @@ class LocalSpeechRecognizer(private val context: Context) {
                     }
                     val filteredLast = VoiceText.filter(lastText, chinese)
                     val accepted = refined == null ||
-                        VoiceText.languageAccepted(refined.lang, chinese)
+                        VoiceText.languageAccepted(refined.lang)
                     val text = when {
                         refined == null -> filteredLast
                         !accepted -> ""
@@ -406,7 +408,7 @@ class LocalSpeechRecognizer(private val context: Context) {
                 null
             }
             if (refined != null) {
-                if (!VoiceText.languageAccepted(refined.lang, chinese)) {
+                if (!VoiceText.languageAccepted(refined.lang)) {
                     rejected = true
                     text = ""
                 } else {
@@ -465,7 +467,7 @@ class LocalSpeechRecognizer(private val context: Context) {
 
     /**
      * Run the multilingual model over one utterance. The caller applies the
-     * language gate: Chinese mode accepts zh/yue, English mode accepts en.
+     * language gate: zh/yue/en are accepted (mixed speech may be tagged either).
      */
     private fun refine(samples: FloatArray): Refined? {
         if (samples.size < SAMPLE_RATE / 3) return null

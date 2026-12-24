@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+pub mod voice_clean;
+pub use voice_clean::clean_voice_text;
+
 pub const FORMAT_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 16;
 pub const SECTION_ENTRY_SIZE: usize = 16;

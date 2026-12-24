@@ -1,40 +1,44 @@
 package com.conime.ime.voice
 
+import com.conime.ime.input.NativeCore
+
 /**
- * Language gate for dictation.
+ * Language handling for local dictation.
  *
- * The Chinese keyboard must only produce Chinese text: SenseVoice may return
- * English, Japanese or Korean for short/noisy clips, and the streaming model is
- * bilingual. Everything that is not Chinese is dropped before it reaches the
- * editor, and the same rule is applied to English mode in the other direction.
+ * Both keyboards accept Chinese, English and mixed Chinese/English speech:
+ * the streaming and final models are bilingual/multilingual, so the keyboard
+ * language only selects punctuation style, never which language may be kept.
+ * Japanese kana, Korean hangul and other unsupported scripts are still
+ * dropped because SenseVoice can hallucinate them for short/noisy clips.
  */
 internal object VoiceText {
 
     private val LANGUAGE_TAG = Regex("<\\|([^|]+)\\|>")
 
-    fun filter(text: String, chinese: Boolean): String =
-        if (chinese) chineseOnly(text) else englishOnly(text)
+    fun filter(text: String, chinese: Boolean): String {
+        val gated = supportedOnly(text)
+        if (gated.isEmpty()) return ""
+        return NativeCore.cleanVoiceText(gated, chinese)
+    }
 
     /**
-     * SenseVoice reports the recognised language. Reject anything that clearly
-     * belongs to another language; an empty/unknown value falls back to the
-     * character filter below.
+     * SenseVoice reports the recognised language.  Chinese and English are
+     * always accepted regardless of the active keyboard (mixed speech may be
+     * tagged as either); Japanese, Korean and no-speech results are rejected.
      */
-    fun languageAccepted(lang: String, chinese: Boolean): Boolean {
+    fun languageAccepted(lang: String): Boolean {
         // SenseVoice reports tokens such as "<|zh|>"; normalise both forms.
         val token = LANGUAGE_TAG.find(lang)?.groupValues?.get(1)
         val value = (token ?: lang).trim().lowercase()
         if (value.isEmpty() || value == "auto" || value == "unknown") return true
         if (value == "nospeech" || value == "no_speech") return false
-        return if (chinese) {
-            value == "zh" || value == "yue" ||
-                value.startsWith("zh-") || value.startsWith("yue-")
-        } else {
+        return value == "zh" || value == "yue" ||
+            value.startsWith("zh-") || value.startsWith("yue-") ||
             value == "en" || value.startsWith("en-")
-        }
     }
 
-    private fun chineseOnly(text: String): String {
+    /** Keep Han/Latin letters, digits and punctuation; drop kana/hangul. */
+    private fun supportedOnly(text: String): String {
         val out = StringBuilder(text.length)
         var hasContent = false
         var lastSpace = false
@@ -43,17 +47,13 @@ internal object VoiceText {
             val cp = text.codePointAt(i)
             i += Character.charCount(cp)
             when {
-                isCjk(cp) -> {
+                isKana(cp) || isHangul(cp) -> Unit
+                isCjk(cp) || isLatinOrDigit(cp) -> {
                     out.appendCodePoint(cp)
                     hasContent = true
                     lastSpace = false
                 }
-                isDigit(cp) -> {
-                    out.appendCodePoint(cp)
-                    hasContent = true
-                    lastSpace = false
-                }
-                isChinesePunctuation(cp) -> {
+                isPunctuation(cp) -> {
                     out.appendCodePoint(cp)
                     lastSpace = false
                 }
@@ -68,46 +68,10 @@ internal object VoiceText {
         return if (hasContent) out.toString().trim() else ""
     }
 
-    private fun englishOnly(text: String): String {
-        val out = StringBuilder(text.length)
-        var hasContent = false
-        var lastSpace = false
-        var i = 0
-        while (i < text.length) {
-            val cp = text.codePointAt(i)
-            i += Character.charCount(cp)
-            when {
-                isCjk(cp) || isKana(cp) || isHangul(cp) -> Unit
-                isLatinOrDigit(cp) -> {
-                    out.appendCodePoint(cp)
-                    hasContent = true
-                    lastSpace = false
-                }
-                cp in 0x20..0x7E -> {
-                    if (cp == ' '.code) {
-                        if (!lastSpace && out.isNotEmpty()) {
-                            out.append(' ')
-                            lastSpace = true
-                        }
-                    } else {
-                        out.appendCodePoint(cp)
-                        lastSpace = false
-                    }
-                }
-                cp == '\n'.code || cp == '\t'.code -> {
-                    if (!lastSpace && out.isNotEmpty()) {
-                        out.append(' ')
-                        lastSpace = true
-                    }
-                }
-            }
-        }
-        return if (hasContent) out.toString().trim() else ""
-    }
-
     private fun isCjk(cp: Int): Boolean =
         cp in 0x4E00..0x9FFF ||
             cp in 0x3400..0x4DBF ||
+            cp in 0xF900..0xFAFF ||
             cp in 0x20000..0x2FA1F ||
             cp == 0x3007 || // 〇
             cp == 0x3005 // 々
@@ -128,7 +92,7 @@ internal object VoiceText {
         return false
     }
 
-    private fun isChinesePunctuation(cp: Int): Boolean = when (cp) {
+    private fun isPunctuation(cp: Int): Boolean = when (cp) {
         '，'.code, '。'.code, '！'.code, '？'.code, '、'.code, '；'.code, '：'.code,
         '“'.code, '”'.code, '‘'.code, '’'.code, '（'.code, '）'.code,
         '《'.code, '》'.code, '〈'.code, '〉'.code, '【'.code, '】'.code,
@@ -137,7 +101,7 @@ internal object VoiceText {
         ','.code, '.'.code, '!'.code, '?'.code, ';'.code, ':'.code,
         '\''.code, '"'.code, '('.code, ')'.code, '['.code, ']'.code,
         '-'.code, '_'.code, '/'.code, '%'.code, '$'.code, '#'.code,
-        '@'.code, '&'.code, '*'.code, '+'.code, '='.code -> true
+        '@'.code, '&'.code, '*'.code, '+'.code, '='.code, '~'.code -> true
         else -> false
     }
 }

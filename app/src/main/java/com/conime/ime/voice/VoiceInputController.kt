@@ -65,7 +65,7 @@ class VoiceInputController(
         local.release()
     }
 
-    fun start(languageTag: String): Boolean {
+    fun start(languageTag: String, traditionalScript: Boolean = false): Boolean {
         if (running) return false
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -80,7 +80,7 @@ class VoiceInputController(
         anySegment = false
         listener.onListeningStarted()
 
-        if (!local.start(languageTag, this)) {
+        if (!local.start(languageTag, traditionalScript, this)) {
             running = false
             return false
         }

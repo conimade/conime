@@ -27,12 +27,27 @@ internal object NativeCore {
     @Volatile
     private var state = STATE_UNLOADED
 
+    @Volatile
+    private var libraryLoaded = false
+
+    @Synchronized
+    private fun loadLibrary(): Boolean {
+        if (libraryLoaded) return true
+        return try {
+            System.loadLibrary("conime_core")
+            libraryLoaded = true
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     @Synchronized
     fun ensure(context: Context): Boolean {
         if (state != STATE_UNLOADED) return state == STATE_READY
         state = STATE_FAILED
         try {
-            System.loadLibrary("conime_core")
+            if (!loadLibrary()) return false
             val descriptor = context.assets.openFd(ASSET)
             val buffer = try {
                 // Duplicate the descriptor so closing our stream cannot close
@@ -108,6 +123,16 @@ internal object NativeCore {
         if (current != 0L) nativeSetLearningEnabled(current, enabled)
     }
 
+    /** Clean dictation text; works even when the dictionary failed to load. */
+    fun cleanVoiceText(text: String, chinese: Boolean): String {
+        if (text.isEmpty() || !loadLibrary()) return text
+        return try {
+            nativeCleanVoiceText(text, chinese) ?: text
+        } catch (_: Throwable) {
+            text
+        }
+    }
+
     private external fun nativeCreate(buffer: ByteBuffer): Long
     private external fun nativeDestroy(handle: Long)
     private external fun nativeCandidates(handle: Long, prefix: String, traditional: Boolean): IntArray?
@@ -119,6 +144,7 @@ internal object NativeCore {
     private external fun nativeClearLearned(handle: Long)
     private external fun nativeLearn(handle: Long, buffer: String, codePoint: Int)
     private external fun nativeSetLearningEnabled(handle: Long, enabled: Boolean)
+    private external fun nativeCleanVoiceText(text: String, chinese: Boolean): String?
 
     private val EMPTY = IntArray(0)
 

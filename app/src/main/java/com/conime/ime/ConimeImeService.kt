@@ -775,7 +775,7 @@ class ConimeImeService : InputMethodService(),
         voiceLevel = 0f
         voicePartial = ""
         host.setVoiceState(VoiceUiState.Listening(0f, ""))
-        if (!ensureVoice().start(tag)) {
+        if (!ensureVoice().start(tag, scriptMode.outputTraditional)) {
             voiceBusy = false
             voiceListening = false
         }
@@ -898,8 +898,12 @@ class ConimeImeService : InputMethodService(),
         voiceListening = false
         val trimmed = text.trim()
         if (trimmed.isEmpty()) {
+            // Empty final text after at least one committed segment is a
+            // successful dictation; only uncommitted silence is an error and
+            // arrives through onError instead.
             clearVoiceComposing()
-            showVoiceMessage(getString(R.string.voice_no_match))
+            if (::host.isInitialized) host.setVoiceState(VoiceUiState.Idle)
+            refreshCandidateBar()
             return
         }
         commitVoiceText(trimmed)
