@@ -52,8 +52,9 @@ class ConimeImeService : InputMethodService(),
             PREF_VOICE_INPUT -> handler.post {
                 readVoicePreference()
                 if (voiceEnabled) {
-                    // Turning voice on only marks it enabled; the model is loaded
-                    // when the keyboard is shown or the space bar is held.
+                    // Turning voice on starts loading and pre-roll only when the
+                    // keyboard is already visible; otherwise onStartInputView does.
+                    if (isInputViewShown) ensureVoice().warmUp()
                     if (::host.isInitialized) host.setHint(hintForMode())
                 } else {
                     cancelVoiceSession()
@@ -146,6 +147,7 @@ class ConimeImeService : InputMethodService(),
 
     override fun onFinishInputView(finishingInput: Boolean) {
         cancelVoiceSession()
+        voice?.stopPreRoll()
         resetComposingState()
         handler.postDelayed(releaseVoiceEngines, VOICE_IDLE_RELEASE_MS)
         super.onFinishInputView(finishingInput)
@@ -153,8 +155,15 @@ class ConimeImeService : InputMethodService(),
 
     override fun onFinishInput() {
         cancelVoiceSession()
+        voice?.stopPreRoll()
         resetComposingState()
         super.onFinishInput()
+    }
+
+    override fun onWindowHidden() {
+        cancelVoiceSession()
+        voice?.stopPreRoll()
+        super.onWindowHidden()
     }
 
     override fun onDestroy() {
@@ -785,7 +794,7 @@ class ConimeImeService : InputMethodService(),
         if (!voiceListening) return
         voiceListening = false
         val held = SystemClock.elapsedRealtime() - voiceStartTime
-        if (held < 300L) {
+        if (held < VOICE_MIN_HOLD_MS) {
             voice?.cancel()
             voiceBusy = false
             showVoiceMessage(getString(R.string.voice_too_short))
@@ -950,5 +959,6 @@ class ConimeImeService : InputMethodService(),
     private companion object {
         const val PREF_VOICE_INPUT = "voice_input"
         const val VOICE_IDLE_RELEASE_MS = 120_000L
+        const val VOICE_MIN_HOLD_MS = 250L
     }
 }

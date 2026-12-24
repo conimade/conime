@@ -56,8 +56,17 @@ class VoiceInputController(
         }
     }
 
-    /** Preload the models when the keyboard appears so the first hold is snappy. */
-    fun warmUp() = local.prepare()
+    /**
+     * Preload the models and start the 300 ms pre-roll ring buffer when the
+     * keyboard appears and voice input is enabled.
+     */
+    fun warmUp() {
+        local.prepare()
+        local.startPreRoll()
+    }
+
+    /** Stop microphone capture and wipe the pre-roll buffer when the keyboard hides. */
+    fun stopPreRoll() = local.stopPreRoll()
 
     /** Give the model memory back after the keyboard has been hidden for a while. */
     fun releaseEngines() {
@@ -108,6 +117,7 @@ class VoiceInputController(
 
     fun destroy() {
         cancel()
+        local.stopPreRoll()
         local.release()
     }
 

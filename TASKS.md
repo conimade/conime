@@ -40,7 +40,7 @@
     - 确认 `VoiceS2T.kt` 在繁体/简繁模式下仅转换汉字码位，对英文单词、数字及标点原样透传。
   - **验收标准**：在英文键盘下长按空格说中文或中英混说可正常上屏；在中文键盘下说英文可正常上屏；语气词与句末句号被正确剔除。
 
-- [ ] **T03-B: Android 端集成 Silero VAD 与前后各 300ms 防吞字环形缓冲区**
+- [x] **T03-B: Android 端集成 Silero VAD 与前后各 300ms 防吞字环形缓冲区**
   - **目标文件**：`app/src/main/assets/sherpa/silero_vad.onnx`、`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`app/src/main/java/com/conime/ime/voice/VoiceInputController.kt`
   - **具体要求**：
     - 将 `silero_vad.onnx`（约 1.8 MB）引入 `app/src/main/assets/sherpa/` 并配置 `SileroVadModelConfig`（16kHz, `windowSize = 512`, `threshold = 0.5f`, `minSilenceDuration = 0.5f`, `minSpeechDuration = 0.2f`）。

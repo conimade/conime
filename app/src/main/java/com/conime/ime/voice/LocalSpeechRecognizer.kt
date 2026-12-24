@@ -23,6 +23,10 @@ import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.Vad
+import com.k2fsa.sherpa.onnx.VadModelConfig
+import java.util.concurrent.LinkedBlockingQueue
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -35,6 +39,13 @@ import kotlin.math.sqrt
  * buffered audio to the SenseVoice model, which re-recognises the whole
  * utterance with punctuation and replaces the composing text. Both models are
  * loaded straight from assets; nothing ever leaves the device.
+ *
+ * While the keyboard is visible and voice input is enabled the capture thread
+ * also keeps the most recent 300 ms in a ring buffer. When a hold starts that
+ * pre-roll is prepended to the stream so the first syllable is not clipped;
+ * after release the capture thread keeps recording for another 300 ms so the
+ * tail is not clipped either. Before final recognition Silero VAD extracts
+ * only real speech segments, so pure background noise cannot hallucinate.
  */
 class LocalSpeechRecognizer(private val context: Context) {
 
@@ -54,35 +65,100 @@ class LocalSpeechRecognizer(private val context: Context) {
     @Volatile
     private var offline: OfflineRecognizer? = null
     @Volatile
+    private var vad: Vad? = null
+    @Volatile
     private var initFailed = false
+    @Volatile
+    private var vadFailed = false
     @Volatile
     private var preparing = false
     private val initLock = Any()
+    private val vadLock = Any()
 
-    @Volatile
-    private var cancelled = false
-    @Volatile
-    private var stopRequested = false
     @Volatile
     private var running = false
     private var worker: Thread? = null
     @Volatile
-    private var record: AudioRecord? = null
-    @Volatile
     private var stream: OnlineStream? = null
 
-    /** Start loading both models in the background so the first hold is quick. */
+    // Continuous capture / pre-roll state. Only held while the keyboard is
+    // expanded and voice input is enabled, or while a hold-to-talk session is
+    // active.
+    private val captureLock = Any()
+    private val preRoll = AudioRingBuffer(PREROLL_SAMPLES)
+    @Volatile
+    private var captureRunning = false
+    @Volatile
+    private var preRollWanted = false
+    private var captureThread: Thread? = null
+    @Volatile
+    private var captureRecord: AudioRecord? = null
+    private var activeSession: Session? = null
+    @Volatile
+    private var currentSession: Session? = null
+
+    /** Start loading models in the background so the first hold is quick. */
     fun prepare() {
         if (initFailed || preparing) return
-        if (online != null && offline != null) return
+        if (online != null && offline != null && (vad != null || vadFailed)) return
         preparing = true
         Thread({
             ensureOnline()
             ensureOffline()
+            ensureVad()
             preparing = false
         }, "conime-asr-init").apply {
             isDaemon = true
             start()
+        }
+    }
+
+    /**
+     * Begin maintaining the 300 ms pre-roll ring buffer. Called only while the
+     * keyboard is shown and voice input is enabled.
+     */
+    fun startPreRoll() {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        synchronized(captureLock) {
+            preRollWanted = true
+            if (captureRunning && captureThread?.isAlive == true) return
+            if (!startCaptureLocked()) Log.w(TAG, "Unable to start pre-roll capture")
+        }
+    }
+
+    /**
+     * Keyboard hidden / voice disabled / destroyed: stop microphone capture
+     * immediately and wipe the pre-roll history for privacy and battery life.
+     */
+    fun stopPreRoll() {
+        val thread: Thread?
+        val audio: AudioRecord?
+        synchronized(captureLock) {
+            preRollWanted = false
+            cancelSessionLocked()
+            captureRunning = false
+            thread = captureThread
+            audio = captureRecord
+        }
+        try {
+            audio?.stop()
+        } catch (_: Exception) {
+            // Already stopped.
+        }
+        if (thread != null && thread !== Thread.currentThread()) {
+            try {
+                thread.join(CAPTURE_STOP_JOIN_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        synchronized(captureLock) {
+            preRoll.clear()
+            if (captureThread?.isAlive != true) captureThread = null
         }
     }
 
@@ -99,43 +175,74 @@ class LocalSpeechRecognizer(private val context: Context) {
         // A cancelled session may still be draining its last audio frame.
         val previous = worker
         if (previous != null && previous.isAlive) {
-            previous.join(400L)
+            try {
+                previous.join(400L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
         if (previous != null && previous.isAlive) {
             callback.onError(context.getString(R.string.voice_busy))
             return false
         }
 
+        val session = Session(SystemClock.elapsedRealtime())
+        var started = false
+        synchronized(captureLock) {
+            val captureOk = if (captureRunning && captureThread?.isAlive == true) {
+                true
+            } else {
+                startCaptureLocked()
+            }
+            if (captureOk) {
+                // Atomic handoff: snapshot the entire pre-roll history first,
+                // then route every following frame to this session.
+                val pre = preRoll.snapshot()
+                if (pre.isNotEmpty()) {
+                    session.queue.offer(SessionEvent.Audio(pre, 0f, 0.0, true))
+                }
+                activeSession = session
+                currentSession = session
+                started = true
+            }
+        }
+        if (!started) {
+            callback.onError(context.getString(R.string.voice_error_generic))
+            return false
+        }
+
         running = true
-        cancelled = false
-        stopRequested = false
-        worker = Thread({ runSession(languageTag, traditionalScript, callback) }, "conime-asr").apply {
+        worker = Thread({ runSession(session, languageTag, traditionalScript, callback) }, "conime-asr").apply {
             isDaemon = true
             start()
         }
         return true
     }
 
-    /** Ask the worker to finish and deliver the final transcript. */
+    /** Ask the worker to finish after the 300 ms post-roll and deliver the transcript. */
     fun stop() {
-        Log.i(TAG, "stop requested")
-        stopRequested = true
+        val session = synchronized(captureLock) { activeSession ?: currentSession }
+        if (session == null) {
+            Log.i(TAG, "stop requested with no active session")
+            return
+        }
+        if (session.stopRequested) return
+        session.heldMs = SystemClock.elapsedRealtime() - session.startedAt
+        session.stopRequested = true
+        Log.i(TAG, "stop requested held=${session.heldMs}ms")
     }
 
-    /** Abort without delivering any transcript. */
+    /** Abort without delivering any transcript. Pre-roll capture keeps running. */
     fun cancel() {
-        cancelled = true
-        stopRequested = true
-        try {
-            record?.stop()
-        } catch (_: Exception) {
-            // Already stopped / never started.
+        synchronized(captureLock) {
+            cancelSessionLocked()
         }
     }
 
-    /** Drop both models to give the memory back while the keyboard is hidden. */
+    /** Drop models to give the memory back while the keyboard is hidden. */
     fun release() {
         cancel()
+        stopPreRoll()
         if (worker?.isAlive == true) return
         running = false
         synchronized(initLock) {
@@ -149,10 +256,144 @@ class LocalSpeechRecognizer(private val context: Context) {
             } catch (_: Throwable) {
                 // Native release is best effort.
             }
+            try {
+                vad?.release()
+            } catch (_: Throwable) {
+                // Native release is best effort.
+            }
             online = null
             offline = null
+            vad = null
             initFailed = false
+            vadFailed = false
             preparing = false
+        }
+    }
+
+    private fun cancelSessionLocked(): Session? {
+        val session = activeSession ?: currentSession ?: return null
+        activeSession = null
+        session.cancelRequested = true
+        session.queue.offer(SessionEvent.Discarded)
+        return session
+    }
+
+    private fun startCaptureLocked(): Boolean {
+        if (captureRunning && captureThread?.isAlive == true) return true
+        val audio = try {
+            createRecorder()
+        } catch (t: Throwable) {
+            Log.e(TAG, "Unable to open microphone", t)
+            null
+        }
+        if (audio == null) return false
+        preRoll.clear()
+        captureRunning = true
+        captureRecord = audio
+        val thread = Thread({ captureLoop(audio) }, "conime-asr-capture").apply {
+            isDaemon = true
+        }
+        captureThread = thread
+        try {
+            thread.start()
+        } catch (t: Throwable) {
+            Log.e(TAG, "Unable to start capture thread", t)
+            captureRunning = false
+            captureThread = null
+            captureRecord = null
+            try {
+                audio.release()
+            } catch (_: Exception) {
+                // Ignore.
+            }
+            return false
+        }
+        return true
+    }
+
+    private fun captureLoop(audio: AudioRecord) {
+        val pcm = ShortArray(CAPTURE_CHUNK)
+        try {
+            audio.startRecording()
+            if (audio.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                throw IllegalStateException("AudioRecord failed to start")
+            }
+            while (captureRunning) {
+                val read = audio.read(pcm, 0, pcm.size)
+                if (read <= 0) {
+                    if (read == AudioRecord.ERROR_INVALID_OPERATION ||
+                        read == AudioRecord.ERROR_BAD_VALUE
+                    ) {
+                        break
+                    }
+                    continue
+                }
+                val samples = FloatArray(read)
+                var energy = 0.0
+                for (i in 0 until read) {
+                    val value = pcm[i].toInt()
+                    samples[i] = value / 32768.0f
+                    energy += value.toDouble() * value
+                }
+                val rms = sqrt(energy / read)
+                val db = if (rms < 1.0) -90.0 else 20.0 * log10(rms / 32768.0)
+                val level = ((db + 60.0) / 60.0).toFloat().coerceIn(0f, 1f)
+                deliverCapture(samples, level, db)
+            }
+        } catch (t: Throwable) {
+            if (captureRunning) Log.e(TAG, "Audio capture failed", t)
+        } finally {
+            try {
+                audio.stop()
+            } catch (_: Exception) {
+                // Ignore.
+            }
+            try {
+                audio.release()
+            } catch (_: Exception) {
+                // Ignore.
+            }
+            synchronized(captureLock) {
+                if (captureRecord === audio) captureRecord = null
+                if (captureThread === Thread.currentThread()) {
+                    captureThread = null
+                    captureRunning = false
+                    preRoll.clear()
+                    val session = activeSession
+                    if (session != null) {
+                        activeSession = null
+                        session.queue.offer(SessionEvent.Discarded)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun deliverCapture(samples: FloatArray, level: Float, db: Double) {
+        synchronized(captureLock) {
+            preRoll.append(samples, samples.size)
+            val session = activeSession ?: return
+            if (session.cancelRequested) return
+            if (!session.stopRequested) {
+                session.queue.offer(SessionEvent.Audio(samples, level, db, false))
+                return
+            }
+            if (!session.postRollStarted) {
+                session.postRollStarted = true
+                session.postRollSamples = 0
+                if (session.heldMs < MIN_HOLD_MS) {
+                    activeSession = null
+                    session.queue.offer(SessionEvent.Discarded)
+                    Log.i(TAG, "discarded short hold ${session.heldMs}ms")
+                    return
+                }
+            }
+            session.postRollSamples += samples.size
+            session.queue.offer(SessionEvent.Audio(samples, level, db, false))
+            if (session.postRollSamples >= POSTROLL_SAMPLES) {
+                activeSession = null
+                session.queue.offer(SessionEvent.Ended)
+            }
         }
     }
 
@@ -196,6 +437,7 @@ class LocalSpeechRecognizer(private val context: Context) {
             }
         }
     }
+
     private fun ensureOffline(): OfflineRecognizer? {
         offline?.let { return it }
         synchronized(initLock) {
@@ -234,21 +476,57 @@ class LocalSpeechRecognizer(private val context: Context) {
         }
     }
 
-    private fun runSession(languageTag: String, traditionalScript: Boolean, callback: Callback) {
+    private fun ensureVad(): Vad? {
+        vad?.let { return it }
+        synchronized(initLock) {
+            vad?.let { return it }
+            if (vadFailed) return null
+            return try {
+                val config = VadModelConfig().apply {
+                    sileroVadModelConfig = SileroVadModelConfig().apply {
+                        model = "$MODEL_DIR/silero_vad.onnx"
+                        threshold = 0.5f
+                        minSilenceDuration = 0.5f
+                        minSpeechDuration = 0.2f
+                        windowSize = VAD_WINDOW_SIZE
+                    }
+                    sampleRate = SAMPLE_RATE
+                    numThreads = 1
+                    provider = "cpu"
+                    debug = false
+                }
+                Vad(context.assets, config).also {
+                    vad = it
+                    Log.i(TAG, "Silero VAD ready")
+                }
+            } catch (t: Throwable) {
+                vadFailed = true
+                Log.e(TAG, "Unable to load Silero VAD model", t)
+                null
+            }
+        }
+    }
+
+    private fun runSession(
+        session: Session,
+        languageTag: String,
+        traditionalScript: Boolean,
+        callback: Callback
+    ) {
         // Keyboard language only selects punctuation style; content may mix
         // Chinese and English on either keyboard.
         val chinese = languageTag.startsWith("zh")
         val traditional = traditionalScript
         val engine = ensureOnline()
         if (engine == null) {
-            running = false
-            if (!cancelled) {
-                main.post { callback.onError(context.getString(R.string.voice_local_failed)) }
+            finishWorker(session)
+            postIfActive(session) {
+                callback.onError(context.getString(R.string.voice_local_failed))
             }
             return
         }
-        if (cancelled || stopRequested) {
-            running = false
+        if (session.cancelRequested) {
+            finishWorker(session)
             return
         }
 
@@ -256,136 +534,138 @@ class LocalSpeechRecognizer(private val context: Context) {
             engine.createStream()
         } catch (t: Throwable) {
             Log.e(TAG, "Unable to create ASR stream", t)
-            running = false
-            if (!cancelled) {
-                main.post { callback.onError(context.getString(R.string.voice_error_generic)) }
+            finishWorker(session)
+            postIfActive(session) {
+                callback.onError(context.getString(R.string.voice_error_generic))
             }
             return
         }
         stream = onlineStream
 
-        val audio = try {
-            createRecorder()
-        } catch (t: Throwable) {
-            Log.e(TAG, "Unable to open microphone", t)
-            null
-        }
-        if (audio == null) {
-            stream = null
-            onlineStream.release()
-            running = false
-            if (!cancelled) {
-                main.post { callback.onError(context.getString(R.string.voice_error_generic)) }
-            }
-            return
-        }
-        record = audio
-
-        val pcm = ShortArray(FRAME_SAMPLES)
-        val samples = FloatArray(FRAME_SAMPLES)
         val segment = SampleBuffer(SAMPLE_RATE * 60)
         var lastText = ""
         var lastShown = ""
         var lastPartialAt = 0L
-        var sampleCount = 0L
+        var lastLevelAt = 0L
         var committed = false
         // End of the most recent frame that contained speech, relative to the
         // start of [segment]. Used to drop the trailing pause that triggered an
         // endpoint so the offline model never sees a second of silence.
         var lastVoiceAt = 0
+        var discarded = false
+        var sessionEnded = false
 
         try {
-            audio.startRecording()
-            while (!stopRequested && !cancelled) {
-                val read = audio.read(pcm, 0, pcm.size)
-                if (read <= 0) {
-                    if (read == AudioRecord.ERROR_INVALID_OPERATION ||
-                        read == AudioRecord.ERROR_BAD_VALUE
-                    ) {
-                        break
-                    }
-                    continue
+            while (!sessionEnded) {
+                val event = try {
+                    session.queue.take()
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
                 }
-                sampleCount += read
+                when (event) {
+                    is SessionEvent.Audio -> {
+                        if (session.cancelRequested) break
+                        val samples = event.samples
+                        if (samples.isEmpty()) continue
+                        if (!event.preRoll) {
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastLevelAt >= LEVEL_INTERVAL_MS) {
+                                lastLevelAt = now
+                                postIfActive(session) { callback.onLevel(event.level) }
+                            }
+                        }
+                        segment.append(samples, samples.size)
+                        if (!event.preRoll && event.db >= SPEECH_DB) lastVoiceAt = segment.size
+                        onlineStream.acceptWaveform(samples, SAMPLE_RATE)
+                        while (engine.isReady(onlineStream)) engine.decode(onlineStream)
 
-                var energy = 0.0
-                for (i in 0 until read) {
-                    val value = pcm[i].toInt()
-                    samples[i] = value / 32768.0f
-                    energy += value.toDouble() * value
-                }
-                val rms = sqrt(energy / read)
-                val db = if (rms < 1.0) -90.0 else 20.0 * log10(rms / 32768.0)
-                val level = ((db + 60.0) / 60.0).toFloat().coerceIn(0f, 1f)
-                main.post { callback.onLevel(level) }
-                val now = SystemClock.elapsedRealtime()
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastPartialAt >= 180L) {
+                            lastPartialAt = now
+                            val text = engine.getResult(onlineStream).text.trim()
+                            if (text.isNotEmpty() && text != lastText) {
+                                lastText = text
+                                val filtered = VoiceText.filter(text, chinese)
+                                val shown = if (traditional) s2t.convert(filtered) else filtered
+                                if (shown != lastShown) {
+                                    lastShown = shown
+                                    postIfActive(session) { callback.onPartial(shown) }
+                                }
+                            }
+                        }
 
-                segment.append(samples, read)
-                if (db >= SPEECH_DB) lastVoiceAt = segment.size
-                onlineStream.acceptWaveform(samples.copyOf(read), SAMPLE_RATE)
-                while (engine.isReady(onlineStream)) engine.decode(onlineStream)
-
-                if (now - lastPartialAt >= 180L) {
-                    lastPartialAt = now
-                    val text = engine.getResult(onlineStream).text.trim()
-                    if (text.isNotEmpty() && text != lastText) {
-                        lastText = text
-                        val filtered = VoiceText.filter(text, chinese)
-                        val shown = if (traditional) s2t.convert(filtered) else filtered
-                        if (shown != lastShown) {
-                            lastShown = shown
-                            main.post { callback.onPartial(shown) }
+                        if (engine.isEndpoint(onlineStream)) {
+                            // Keep at most 200 ms after the last speech frame.
+                            // The endpoint rule itself waits ~1.2 s, and feeding
+                            // that silence to SenseVoice makes it invent words.
+                            val speechEnd = if (lastVoiceAt > 0) {
+                                minOf(segment.size, lastVoiceAt + SAMPLE_RATE / 5)
+                            } else {
+                                segment.size
+                            }
+                            val audioSegment = segment.toArray(speechEnd)
+                            segment.clear()
+                            lastVoiceAt = 0
+                            val speech = if (audioSegment.isNotEmpty()) {
+                                extractSpeech(audioSegment)
+                            } else {
+                                FloatArray(0)
+                            }
+                            val noSpeech = speech != null && speech.isEmpty()
+                            val refined = when {
+                                speech != null && speech.isNotEmpty() -> refine(speech)
+                                speech == null && audioSegment.isNotEmpty() -> refine(audioSegment)
+                                else -> null
+                            }
+                            val filteredLast = VoiceText.filter(lastText, chinese)
+                            val accepted = refined == null ||
+                                VoiceText.languageAccepted(refined.lang)
+                            val text = when {
+                                noSpeech -> ""
+                                refined == null -> filteredLast
+                                !accepted -> ""
+                                else -> VoiceText.filter(refined.text, chinese)
+                                    .ifEmpty { filteredLast }
+                            }
+                            Log.i(
+                                TAG,
+                                "endpoint speech=${audioSegment.size / (SAMPLE_RATE / 1000)}ms " +
+                                    "vad=${speech?.size ?: -1} lang=${refined?.lang ?: "-"} " +
+                                    "accepted=$accepted refined=${refined?.text?.length ?: -1} " +
+                                    "streaming=${lastText.length} -> ${text.length}"
+                            )
+                            val hadShown = lastShown.isNotEmpty()
+                            lastText = ""
+                            lastShown = ""
+                            lastPartialAt = 0L
+                            engine.reset(onlineStream)
+                            if (text.isNotEmpty()) {
+                                committed = true
+                                val shown = if (traditional) s2t.convert(text) else text
+                                postIfActive(session) { callback.onSegmentFinal(shown) }
+                            } else if (hadShown) {
+                                // The VAD or language gate rejected the live text.
+                                postIfActive(session) { callback.onPartial("") }
+                            }
                         }
                     }
-                }
 
-                if (engine.isEndpoint(onlineStream)) {
-                    // Keep at most 200 ms after the last speech frame. The
-                    // endpoint rule itself waits ~1.2 s, and feeding that
-                    // silence to SenseVoice makes it invent words.
-                    val speechEnd = if (lastVoiceAt > 0) {
-                        minOf(segment.size, lastVoiceAt + SAMPLE_RATE / 5)
-                    } else {
-                        0
-                    }
-                    val audioSegment = segment.toArray(speechEnd)
-                    segment.clear()
-                    lastVoiceAt = 0
-                    val refined = if (audioSegment.isNotEmpty()) {
-                        refine(audioSegment)
-                    } else {
-                        null
-                    }
-                    val filteredLast = VoiceText.filter(lastText, chinese)
-                    val accepted = refined == null ||
-                        VoiceText.languageAccepted(refined.lang)
-                    val text = when {
-                        refined == null -> filteredLast
-                        !accepted -> ""
-                        else -> VoiceText.filter(refined.text, chinese)
-                            .ifEmpty { filteredLast }
-                    }
-                    Log.i(
-                        TAG,
-                        "endpoint speech=${audioSegment.size / (SAMPLE_RATE / 1000)}ms " +
-                            "lang=${refined?.lang ?: "-"} accepted=$accepted " +
-                            "refined=${refined?.text?.length ?: -1} " +
-                            "streaming=${lastText.length} -> ${text.length}"
-                    )
-                    val hadShown = lastShown.isNotEmpty()
-                    lastText = ""
-                    lastShown = ""
-                    lastPartialAt = 0L
-                    engine.reset(onlineStream)
-                    if (text.isNotEmpty()) {
-                        committed = true
-                        val shown = if (traditional) s2t.convert(text) else text
-                        main.post { callback.onSegmentFinal(shown) }
-                    } else if (hadShown) {
-                        // The final language check rejected the live text.
-                        main.post { callback.onPartial("") }
+                    SessionEvent.Ended -> sessionEnded = true
+                    SessionEvent.Discarded -> {
+                        discarded = true
+                        sessionEnded = true
                     }
                 }
+            }
+
+            if (session.cancelRequested) return
+            if (discarded) {
+                finishWorker(session)
+                postIfActive(session) {
+                    callback.onError(context.getString(R.string.voice_no_match))
+                }
+                return
             }
 
             onlineStream.inputFinished()
@@ -394,26 +674,27 @@ class LocalSpeechRecognizer(private val context: Context) {
                 engine.getResult(onlineStream).text.trim(), chinese
             )
             var rejected = false
-            val speechEnd = if (lastVoiceAt > 0) {
-                minOf(segment.size, lastVoiceAt + SAMPLE_RATE / 5)
-            } else {
-                0
-            }
-            val remaining = segment.toArray(speechEnd)
+            val remaining = segment.toArray()
             segment.clear()
             lastVoiceAt = 0
-            val refined = if (remaining.isNotEmpty()) {
-                refine(remaining)
-            } else {
-                null
-            }
-            if (refined != null) {
-                if (!VoiceText.languageAccepted(refined.lang)) {
+            if (remaining.isNotEmpty()) {
+                val speech = extractSpeech(remaining)
+                if (speech != null && speech.isEmpty()) {
+                    // No real speech (silence / background noise): never fall
+                    // back to the streaming hallucination.
                     rejected = true
                     text = ""
                 } else {
-                    val filtered = VoiceText.filter(refined.text, chinese)
-                    if (filtered.isNotEmpty()) text = filtered
+                    val refined = refine(speech ?: remaining)
+                    if (refined != null) {
+                        if (!VoiceText.languageAccepted(refined.lang)) {
+                            rejected = true
+                            text = ""
+                        } else {
+                            val filtered = VoiceText.filter(refined.text, chinese)
+                            if (filtered.isNotEmpty()) text = filtered
+                        }
+                    }
                 }
             }
             if (text.isEmpty() && !rejected) {
@@ -422,19 +703,17 @@ class LocalSpeechRecognizer(private val context: Context) {
             Log.i(
                 TAG,
                 "final speech=${remaining.size / (SAMPLE_RATE / 1000)}ms " +
-                    "lang=${refined?.lang ?: "-"} rejected=$rejected " +
+                    "held=${session.heldMs}ms rejected=$rejected " +
                     "committed=$committed chars=${text.length}: $text"
             )
             if (traditional) text = s2t.convert(text)
             val finalText = text
 
-            running = false
-            val tooShort = sampleCount < SAMPLE_RATE / 4
-            if (!cancelled) {
+            finishWorker(session)
+            if (!session.cancelRequested) {
                 main.post {
+                    if (session.cancelRequested) return@post
                     when {
-                        tooShort && !committed ->
-                            callback.onError(context.getString(R.string.voice_no_match))
                         finalText.isEmpty() && !committed ->
                             callback.onError(context.getString(R.string.voice_no_match))
                         else -> callback.onFinal(finalText)
@@ -443,18 +722,13 @@ class LocalSpeechRecognizer(private val context: Context) {
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Local ASR session failed", t)
-            running = false
-            if (!cancelled) {
-                main.post { callback.onError(context.getString(R.string.voice_error_generic)) }
+            finishWorker(session)
+            postIfActive(session) {
+                callback.onError(context.getString(R.string.voice_error_generic))
             }
         } finally {
-            record = null
+            finishWorker(session)
             stream = null
-            try {
-                audio.release()
-            } catch (_: Exception) {
-                // Ignore.
-            }
             try {
                 onlineStream.release()
             } catch (_: Throwable) {
@@ -463,7 +737,74 @@ class LocalSpeechRecognizer(private val context: Context) {
         }
     }
 
+    private fun postIfActive(session: Session, block: () -> Unit) {
+        if (session.cancelRequested) return
+        main.post {
+            if (!session.cancelRequested) block()
+        }
+    }
+
+    private fun finishWorker(session: Session) {
+        synchronized(captureLock) {
+            if (activeSession === session) activeSession = null
+            if (currentSession === session) {
+                currentSession = null
+                running = false
+            }
+        }
+    }
+
     private class Refined(val text: String, val lang: String)
+
+    /**
+     * Run Silero VAD over one utterance and concatenate its speech segments.
+     * Returns null when the VAD engine itself is unavailable; an empty array
+     * means the utterance contained no valid speech.
+     */
+    private fun extractSpeech(samples: FloatArray): FloatArray? {
+        if (samples.isEmpty()) return FloatArray(0)
+        val engine = ensureVad() ?: return null
+        synchronized(vadLock) {
+            return try {
+                engine.reset()
+                engine.clear()
+                // Feed fixed 512-sample windows; the detector keeps its state.
+                var offset = 0
+                while (offset < samples.size) {
+                    val end = minOf(offset + VAD_WINDOW_SIZE, samples.size)
+                    engine.acceptWaveform(samples.copyOfRange(offset, end))
+                    offset = end
+                }
+                engine.flush()
+                val parts = ArrayList<FloatArray>()
+                var total = 0
+                while (!engine.empty()) {
+                    val part = engine.front().samples
+                    if (part.isNotEmpty()) {
+                        parts.add(part)
+                        total += part.size
+                    }
+                    engine.pop()
+                }
+                engine.clear()
+                engine.reset()
+                if (total == 0) {
+                    FloatArray(0)
+                } else {
+                    val out = FloatArray(total)
+                    var offset = 0
+                    for (part in parts) {
+                        System.arraycopy(part, 0, out, offset, part.size)
+                        offset += part.size
+                    }
+                    out
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Silero VAD failed", t)
+                null
+            }
+        }
+    }
 
     /**
      * Run the multilingual model over one utterance. The caller applies the
@@ -517,6 +858,70 @@ class LocalSpeechRecognizer(private val context: Context) {
         return audio
     }
 
+    private class Session(val startedAt: Long) {
+        val queue = LinkedBlockingQueue<SessionEvent>()
+        @Volatile
+        var stopRequested = false
+        @Volatile
+        var cancelRequested = false
+        @Volatile
+        var heldMs = 0L
+        var postRollStarted = false
+        var postRollSamples = 0
+    }
+
+    private sealed interface SessionEvent {
+        class Audio(
+            val samples: FloatArray,
+            val level: Float,
+            val db: Double,
+            val preRoll: Boolean
+        ) : SessionEvent
+
+        data object Ended : SessionEvent
+        data object Discarded : SessionEvent
+    }
+
+    /** Fixed-length ring buffer holding the last 300 ms of 16 kHz audio. */
+    private class AudioRingBuffer(private val capacity: Int) {
+        private val data = FloatArray(capacity)
+        private var writeIndex = 0
+        private var size = 0
+
+        fun append(source: FloatArray, count: Int) {
+            var offset = 0
+            var remaining = minOf(count, source.size)
+            while (remaining > 0) {
+                val chunk = minOf(remaining, capacity)
+                val first = minOf(chunk, capacity - writeIndex)
+                System.arraycopy(source, offset, data, writeIndex, first)
+                if (first < chunk) {
+                    System.arraycopy(source, offset + first, data, 0, chunk - first)
+                }
+                writeIndex = (writeIndex + chunk) % capacity
+                size = minOf(capacity, size + chunk)
+                offset += chunk
+                remaining -= chunk
+            }
+        }
+
+        /** Oldest to newest, at most [capacity] samples. */
+        fun snapshot(): FloatArray {
+            if (size == 0) return FloatArray(0)
+            val out = FloatArray(size)
+            val start = (writeIndex - size + capacity) % capacity
+            val first = minOf(size, capacity - start)
+            System.arraycopy(data, start, out, 0, first)
+            if (first < size) System.arraycopy(data, 0, out, first, size - first)
+            return out
+        }
+
+        fun clear() {
+            writeIndex = 0
+            size = 0
+        }
+    }
+
     /** Small growable float buffer, avoids boxing on the audio path. */
     private class SampleBuffer(capacity: Int) {
         private var data = FloatArray(capacity.coerceAtLeast(1024))
@@ -548,7 +953,16 @@ class LocalSpeechRecognizer(private val context: Context) {
         private const val MODEL_DIR = "sherpa"
         private const val SENSE_DIR = "sherpa/sensevoice"
         private const val SAMPLE_RATE = 16000
-        private const val FRAME_SAMPLES = 1600 // 100 ms
+        private const val PRE_ROLL_MS = 300
+        private const val POST_ROLL_MS = 300
+        private const val MIN_HOLD_MS = 250L
+        private const val PREROLL_SAMPLES = SAMPLE_RATE * PRE_ROLL_MS / 1000
+        private const val POSTROLL_SAMPLES = SAMPLE_RATE * POST_ROLL_MS / 1000
+        /** 20 ms capture chunks: 15 chunks make up one 300 ms window. */
+        private const val CAPTURE_CHUNK = SAMPLE_RATE / 50
+        private const val CAPTURE_STOP_JOIN_MS = 800L
+        private const val LEVEL_INTERVAL_MS = 80L
+        private const val VAD_WINDOW_SIZE = 512
         private const val PAUSE_SECONDS = 1.2f
         private const val SPEECH_DB = -50.0
     }
