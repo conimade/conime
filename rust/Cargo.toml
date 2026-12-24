@@ -10,6 +10,8 @@ members = [
     "conime-tsf",
     "conime-settings",
     "conime-tray",
+    "conime-voice",
+    "conime-voice-protocol",
     "conime-win-tests",
 ]
 resolver = "2"

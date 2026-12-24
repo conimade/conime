@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 conime-config = { path = "../conime-config" }
+conime-voice = { path = "../conime-voice" }
 windows-sys = { version = "=0.59.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

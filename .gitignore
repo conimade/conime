@@ -19,3 +19,11 @@ captures/
 __pycache__/
 tools/data/
 /rust/target/
+
+# 模型、语音样本等大文件统一由构建脚本按需下载，禁止提交到仓库
+*.onnx
+*.wav
+*.pcm
+*.flac
+*.mp3
+*.m4a

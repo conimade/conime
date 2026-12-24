@@ -324,6 +324,11 @@ fn main() {
         }
         add_tray_icon(hwnd);
 
+        // The voice engine lives inside this tray process (never inside the
+        // injected TSF DLL); it talks to the TSF through a named pipe.
+        let _voice_host = conime_voice::resolve_assets_root()
+            .and_then(|root| conime_voice::start_voice_host(&root));
+
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);

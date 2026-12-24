@@ -1,0 +1,18 @@
+[package]
+name = "conime-voice-protocol"
+version = "1.2.4"
+edition = "2021"
+
+[lib]
+name = "conime_voice_protocol"
+path = "src/lib.rs"
+
+[dependencies]
+windows-sys = { version = "=0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

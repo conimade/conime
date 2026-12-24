@@ -62,7 +62,7 @@
     - 在 `conime-settings` 原生 Win32 设置窗口中添加「启用本地离线语音输入」复选框及「按住说话快捷键」下拉选择框（支持右 Alt `VK_RMENU`、右 Ctrl `VK_RCONTROL`、F2 等），保存时触发配置广播通知。
   - **验收标准**：设置界面可正常勾选、切换快捷键并持久化保存，重启设置界面后状态保持一致。
 
-- [ ] **T05: 构建 Windows 独立离线语音推理守护模块 (`rust/conime-voice` & `rust/conime-tray`)**
+- [x] **T05: 构建 Windows 独立离线语音推理守护模块 (`rust/conime-voice` & `rust/conime-tray`)**
   - **目标文件**：新建 `rust/conime-voice` crate（加入 root `Cargo.toml` workspace），并在 `rust/conime-tray` 中集成。
   - **架构约束**：严禁在注入宿主进程的 `conime_tsf_impl.dll` 中直接加载模型；模型推理与录音统一驻留在后台单实例 `conime-tray` 进程中，通过命名管道（Named Pipe）与 TSF DLL 通信。
   - **具体要求**：
