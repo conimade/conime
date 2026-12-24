@@ -22,5 +22,25 @@
 3. 编写涉及批量更新（`UPDATE`）或批量删除（`DELETE` / 文件清理）的逻辑。
 
 
+## 版本发布与文档同步规范
+每次将项目版本升级到新版本（例如 `v1.2.5` -> `v1.2.6`）时，必须同步更新所有版本号与相关文档，保持仓库信息一致，禁止只改代码或只改单一文档：
+
+1. **版本号来源统一**
+   - Android：`app/build.gradle` 的 `versionCode` / `versionName`。
+   - Rust：`rust/*/Cargo.toml` 各 crate 版本及 `rust/Cargo.lock`。
+   - Windows 脚本：`windows/package_msi.ps1` 的默认回退版本、`tools/build_gui.ps1` 的 `ConimeBuild/<version>` UserAgent。
+   - 设置页版本号应读取运行时/包版本（Android `versionName`、Windows `CARGO_PKG_VERSION`），显示格式为 `vX.Y.Z`。
+2. **文档同步更新**
+   - `CHANGELOG.md`：在顶部新增当前版本章节，记录功能变更、修复与验证结果。
+   - `README.md`：更新“当前版本 / versionCode”、功能说明、设置页说明、架构与性能标题及版本演进摘要。
+   - `windows/README.md`：更新当前版本、安装/卸载示例版本号、构建/打包说明、功能与验证状态。
+   - `docs/windows-voice-architecture.md` 等架构/技术文档：更新适用版本及受本次版本影响的流程、模块或配置说明。
+   - `docs/build-cmd-technical-manual.md` 等工具文档：同步脚本行为、UserAgent 与命令示例。
+   - `TASKS.md`：按完成情况更新任务复选框。
+   - 历史版本的 `CHANGELOG.md` 条目与既有验证记录保留，不要回改历史事实。
+3. **提交前检查**
+   - 用 `git grep` 检查所有文档/脚本中是否仍残留旧版本号需要更新的位置（历史章节除外）。
+   - 完成对应构建与测试后再提交，提交信息标明版本与文档同步。
+
 ## 当前开发任务
 开发与重构任务清单见根目录 `TASKS.md`，请按顺序推进并在验证通过后更新复选框状态, 每个TASK 记得git commit。

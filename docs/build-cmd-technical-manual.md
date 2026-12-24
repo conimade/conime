@@ -125,7 +125,7 @@ exit /b %EXIT_CODE%
 
 ### 4.5 下载：`Invoke-DownloadWithProgress`
 
-- 使用 `.NET HttpWebRequest`（兼容 PS 5.1）：`UserAgent = ConimeBuild/1.2.4`、自动重定向、`Timeout = 60s`、`ReadWriteTimeout = 300s`。
+- 使用 `.NET HttpWebRequest`（兼容 PS 5.1）：`UserAgent = ConimeBuild/1.2.5`、自动重定向、`Timeout = 60s`、`ReadWriteTimeout = 300s`。
 - 64 KB 缓冲流式写文件；每 120ms 刷新一次进度：已知总长时显示 MB 与百分比，未知总长显示已下载 MB 并保持跑马灯。
 - `try/finally` 保证关闭流与响应。
 - 脚本顶部设置 `ServicePointManager.SecurityProtocol = Tls12` 以兼容旧系统默认值。

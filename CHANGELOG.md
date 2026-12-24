@@ -1,5 +1,32 @@
 # 更新日志
 
+## v1.2.5 — 2026-12-24
+
+### 新增
+
+- Windows 离线语音输入完整接入 TSF：`conime-tray` 维护单实例离线语音守护进程（音频前端、Silero VAD、流式 Zipformer 与 SenseVoice 定稿推理、前后各 300ms 环形缓冲与 2 分钟空闲释放），通过命名管道与输入法通信；管道安全描述符同时允许当前用户与 AppContainer（`S-1-15-2-1`）。
+- Windows 全局低级键盘钩子（`WH_KEYBOARD_LL`）接管右 Alt / 右 Ctrl / F2 / F3 语音热键，过滤自动连发与右 Alt 伴随的 `VK_LCONTROL`；TSF 通过管道同步焦点状态，仅在 Conime 拥有焦点时触发录音。
+- TSF 流式组合预览：后台线程接收临时识别文本，经 UI 线程编辑 `ITfComposition` 展示虚线预览，松开热键后替换并提交定稿，失焦或取消时清理组合与录音状态。
+- Windows 语音状态胶囊浮层：显示「正在聆听…」「识别中…」及无结果/失败提示，实时跟随当前输入光标位置，失焦立即取消。
+- Android 端集成 Silero VAD 与前后各 300ms 防吞字环形缓冲，过滤纯底噪幻觉并改善首尾字被吞问题。
+- Windows 构建与 MSI 打包复制 `sherpa-onnx` 运行库 DLL 及全部离线语音模型（Zipformer、SenseVoice、`silero_vad.onnx`）。
+
+### 改进
+
+- Windows 与 Android 设置页显示版本号 `v1.2.5`；版本升至 `1.2.5`（Android `versionCode 16`）。
+- `build.cmd` 修复仓库根路径末尾反斜杠导致的 PowerShell 参数解析失败，并修正错误分支退出码。
+
+### 其他
+
+- 新增 MIT `LICENSE`。
+- 更新 `docs/windows-voice-architecture.md`，记录托盘低级键盘钩子、TSF 焦点同步与光标追踪方案。
+
+### 验证
+
+- `windows\build.ps1 -Test`：完整构建与全部 Rust/Windows 测试通过（`engine_tests`、`com_smoke` 及语音管道、音频前端、模型推理等测试）。
+- `build.cmd 2`：Windows Release、测试与 MSI 打包全流程通过，生成 `Conime-1.2.5-x64.msi`。
+- Android `gradlew :app:processDebugResources` 通过；设置页版本显示与 Windows 11 记事本语音输入已实测。
+
 ## v1.2.4 — 2026-12-24
 
 ### 性能改进（Windows）

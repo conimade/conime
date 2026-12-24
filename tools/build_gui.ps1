@@ -577,7 +577,7 @@ function Invoke-DownloadWithProgress {
     $outputStream = $null
     try {
         $request = [System.Net.HttpWebRequest]::Create($Url)
-        $request.UserAgent = 'ConimeBuild/1.2.4'
+        $request.UserAgent = 'ConimeBuild/1.2.5'
         $request.AllowAutoRedirect = $true
         $request.Timeout = 60000
         $request.ReadWriteTimeout = 300000

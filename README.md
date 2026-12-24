@@ -10,13 +10,13 @@
 <p align="center"><sub>注音输入 · 全部候选分页 · 本地离线语音</sub></p>
 
 - 包名：`com.conime.ime`
-- 当前版本：`1.2.4`（`versionCode 15`）
+- 当前版本：`1.2.5`（`versionCode 16`）
 - 最低系统：Android 8.0（API 26），目标 API 36
 - 仅打包 `arm64-v8a`；除内嵌的 sherpa-onnx 本地语音识别外，不依赖第三方输入法或云服务
 
 ## Windows 版（TSF）
 
-`windows/` 目录提供原生 Rust TSF 输入法 DLL，复用同一 Rust 字典核心（`rust/conime-core`）与 `conime_core.bin`，候选窗为 8×8 网格（每格右上角显示可配置颜色的经纬角标，横向经线 1–8、竖向纬线 1–8，支持 `Shift+数字` 按经纬角标选字，如 `Shift+16`；`Tab` / 方向键选择、`Space` 上屏、`-` / `=` 翻页、`Shift+Tab` 符号面板），并附带原生 Win32 设置界面（简繁四模式、候选字体选择、候选字大小 14–30 px、角标高亮色调节与可选紧贴候选窗同宽无缝拼接的虚拟键盘，按键循环高亮、`Backspace` 移除对应高亮与连线、候选窗隐藏或上屏后清空重置）和通知区域托盘图标（右键或候选窗右键打开设置），候选窗支持鼠标左键点字直接上屏；常用候选按使用次数自动排到前面。`conime_tsf.dll` 为稳定加载壳，输入逻辑位于版本化实现 DLL（`conime_tsf_impl_<hash>.dll`），更新实现并广播设置后可被已启动的宿主热重载；首次从旧单体 DLL 升级仍需重启旧宿主。TSF 注册只保留一个简体中文 Conime 语言配置（简繁输出在设置中切换，旧版繁体 0404 配置会自动清理）。运行 `windows\package_msi.ps1` 可生成 `Conime-<version>-x64.msi`（x64，支持静默安装、升级与卸载，默认保留用户设置与学习数据）。构建、安装、MSI 打包与按键说明见 [windows/README.md](windows/README.md)。
+`windows/` 目录提供原生 Rust TSF 输入法 DLL，复用同一 Rust 字典核心（`rust/conime-core`）与 `conime_core.bin`，候选窗为 8×8 网格（每格右上角显示可配置颜色的经纬角标，横向经线 1–8、竖向纬线 1–8，支持 `Shift+数字` 按经纬角标选字，如 `Shift+16`；`Tab` / 方向键选择、`Space` 上屏、`-` / `=` 翻页、`Shift+Tab` 符号面板），并附带原生 Win32 设置界面（简繁四模式、候选字体选择、候选字大小 14–30 px、角标高亮色调节与可选紧贴候选窗同宽无缝拼接的虚拟键盘，按键循环高亮、`Backspace` 移除对应高亮与连线、候选窗隐藏或上屏后清空重置）和通知区域托盘图标（右键或候选窗右键打开设置），候选窗支持鼠标左键点字直接上屏；常用候选按使用次数自动排到前面。`conime_tsf.dll` 为稳定加载壳，输入逻辑位于版本化实现 DLL（`conime_tsf_impl_<hash>.dll`），更新实现并广播设置后可被已启动的宿主热重载；首次从旧单体 DLL 升级仍需重启旧宿主。TSF 注册只保留一个简体中文 Conime 语言配置（简繁输出在设置中切换，旧版繁体 0404 配置会自动清理）。运行 `windows\package_msi.ps1` 可生成 `Conime-<version>-x64.msi`（x64，支持静默安装、升级与卸载，默认保留用户设置与学习数据）。v1.2.5 起内置本地离线语音输入：默认按住右 Alt（可在设置中改为右 Ctrl / F2 / F3）说话，录音、VAD 与模型推理均在 `conime_tray.exe` 中运行，TSF 通过命名管道接收流式预览并写入 `ITfComposition`，松开后提交定稿；录音/识别胶囊浮层跟随光标，失焦自动取消，设置页提供语音开关与快捷键选择并显示版本号 `v1.2.5`。构建、安装、MSI 打包与按键说明见 [windows/README.md](windows/README.md)，语音架构见 [docs/windows-voice-architecture.md](docs/windows-voice-architecture.md)。
 
 ## 功能
 
@@ -87,12 +87,13 @@
 
 在设置页打开「启用语音输入」后：
 
-- 长按空格开始录音，松开结束。录音期间流式模型把临时结果作为 composing 文本实时上屏。
-- 检测到约 1.2 秒停顿或松开时，用内嵌 SenseVoice 模型重新识别整段、自动补标点，并用定稿结果覆盖临时文本。
-- 中文键盘只接受中文，英文键盘只接受英文；日文、韩文等不符合当前键盘语言的结果会被丢弃，不会上屏。
+- 长按空格开始录音，松开结束；开始时会补入最近 300 ms 的预卷音频，松开后再补采 300 ms 尾音，过快轻点（低于 250 ms）视为误触丢弃，避免吞首字或截断句尾。
+- 录音期间流式模型把临时结果作为 composing 文本实时上屏；检测到约 1.2 秒停顿或松开时，用内嵌 SenseVoice 模型重新识别整段、自动补标点，并用定稿结果覆盖临时文本。
+- 定稿前先由 Silero VAD 提取有效人声片段，纯底噪不会触发误上屏；若没有有效语音则提示「没有听清，请再说一次」。
+- 中文与英文键盘都接受中文、英文及中英混说结果（日文假名、韩文等不支持的文字会被丢弃），键盘语言只影响标点与简繁风格；定稿后还会清理语气词、口吃重复词和多余句末标点。
 - 中文上屏字形跟随设置的简繁模式：简体 / 繁简输出简体，繁体 / 简繁输出繁体；流式临时结果与定稿结果同步转换。
-- 语音识别完全离线，模型内嵌在 `assets/sherpa/`；开启语音后键盘展开时异步预热，键盘收起 2 分钟后释放推理内存；关闭开关会立即取消会话、销毁控制器并释放模型。
-- 录音时显示「正在聆听…」与实时音量；识别中显示「识别中…」；无结果时提示「没有听清，请再说一次」。
+- 语音识别完全离线，模型内嵌在 `assets/sherpa/`（含 `silero_vad.onnx`）；开启语音后键盘展开时异步预热，键盘收起 2 分钟后释放推理内存；关闭开关会立即取消会话、销毁控制器并释放模型。
+- 录音时显示「正在聆听…」与实时音量；识别中显示「识别中…」；无结果或失败时显示对应提示。
 
 ### 输入类型自适应
 
@@ -107,12 +108,13 @@
 | :---: | :---: |
 | <img src="docs/screenshots/settings.png" width="300" alt="设置首页：启用输入法、切换输入法、麦克风权限、中文简繁模式"> | <img src="docs/screenshots/voice-settings.png" width="300" alt="语音识别开关默认关闭，试用键盘"> |
 
-启用状态、切换输入法、麦克风权限、中文简繁模式四选一、键盘高度调节（70%–140%）、常用字自动提前、语音输入开关（默认关闭）、试用输入框。
+启用状态、切换输入法、麦克风权限、中文简繁模式四选一、键盘高度调节（70%–140%）、常用字自动提前、语音输入开关（默认关闭）、语音快捷键（右 Alt / 右 Ctrl / F2 / F3）、试用输入框与页面底部版本号 `v1.2.5`。
 
-## 架构与性能（v1.2.4）
+## 架构与性能（v1.2.5）
 
 - 注音候选、英文联想、简繁过滤与转换都在 Rust native 核心（`rust/conime-core` + JNI 桥 `rust/conime-jni`）中完成；字典从 APK 内的 `conime_core.bin` 直接 mmap，冷启动不再解析文本或构建 Kotlin HashMap。
-- Windows 版与 Android 共用 `rust/conime-core`，其余 TSF 稳定壳、可热重载实现 DLL、设置界面、托盘与测试位于同一 Rust workspace（`rust/conime-com` / `conime-config` / `conime-engine` / `conime-ui` / `conime-tsf-impl` / `conime-tsf` / `conime-settings` / `conime-tray` / `conime-win-tests`）；旧 C++ 源码已全部移除。
+- Windows 版与 Android 共用 `rust/conime-core`，其余 TSF 稳定壳、可热重载实现 DLL、设置界面、托盘与测试位于同一 Rust workspace（`rust/conime-com` / `conime-config` / `conime-engine` / `conime-ui` / `conime-tsf-impl` / `conime-tsf` / `conime-settings` / `conime-tray` / `conime-voice` / `conime-voice-protocol` / `conime-win-tests`）；旧 C++ 源码已全部移除。
+- v1.2.5 新增双端本地离线语音输入：Android 端加入 Silero VAD 与前后各 300 ms 环形缓冲；Windows 端由 `conime-tray` 运行全局低级键盘钩子与语音守护进程，通过命名管道与 TSF 通信，在宿主组合文本中流式预览并提交定稿，状态胶囊实时跟随输入光标。
 - 系统字形检查结果保存在本机 `files/glyph_cache_v2.bin`，首次使用后由低优先级后台线程预热；之后按键到候选不再受 `Paint.hasGlyph` 影响，同时仍会隐藏设备字体缺少字形的候选。
 - 键盘、候选条与展开候选面板都由单个自定义 View 直接 Canvas 绘制，移除了每键 `KeyView` 子 View 以及每次输入重建的候选 `TextView`。
 

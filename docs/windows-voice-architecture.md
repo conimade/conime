@@ -1,6 +1,6 @@
 Windows 版（TSF）本地离线语音识别架构设计
 
-• 适用版本：Conime v1.2.4+
+• 适用版本：Conime v1.2.5+
 • 关联模块：rust/conime-core、rust/conime-config、rust/conime-voice、rust/conime-tray、rust/conime-tsf-impl、rust/conime-ui、rust/conime-settings、windows/
 • 默认交互：按住右 Alt（VK_RMENU）开始录音，实时展示流式预览，松开结束识别并执行口语顺滑与简繁转换后上屏。
 
@@ -11,7 +11,7 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 最佳实践：守护进程 + 命名管道（IPC）解耦
 
 • 语音守护进程（conime-tray）：复用项目现有的后台单实例通知区域托盘进程，嵌入 conime-voice 模块，统一负责麦克风采集、前后 300ms 环形缓冲管理、Silero VAD 有效人声检测、模型生命周期管理（懒加载与闲置释放）、流式/离线双阶段推理以及文本后处理。
-• TSF 宿主端（conime-tsf-impl + conime-ui）：仅负责拦截热键（按下/松开）、在输入光标附近绘制轻量级录音状态胶囊浮层，并通过本地命名管道（Named Pipe）与 conime-tray 双向通信，将接收到的临时预览或定稿文本写入 TSF 编辑上下文（ITfContext）。
+• TSF 宿主端（conime-tsf-impl + conime-ui）：负责通过命名管道同步焦点、保留热键兜底判定、在输入光标附近绘制轻量级录音状态胶囊浮层，并将接收到的临时预览或定稿文本写入 TSF 编辑上下文（ITfContext）；全局热键钩子（WH_KEYBOARD_LL）由 conime-tray 统一持有。
 
 数据流向
 
@@ -75,7 +75,7 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 5. 构建与安装包打包（windows/）
 
 • 更新 windows/build.ps1 与 WiX 打包脚本 windows/package_msi.ps1。
-• 构建与打包时自动将 sherpa-onnx 所需的 Windows x64 动态库（sherpa-onnx-c-api.dll、onnxruntime.dll）及 sherpa 模型目录（含流式 Zipformer、SenseVoice 与 silero_vad.onnx）输出至目标文件夹并纳入 MSI 安装包（可配置为可选安装组件，保持基础安装包轻量化）。
+• 构建与打包时自动将 sherpa-onnx 所需的 Windows x64 动态库（sherpa-onnx-c-api.dll、onnxruntime.dll 等）及 sherpa 模型目录（含流式 Zipformer、SenseVoice 与 silero_vad.onnx）输出至 windows/build/bin，并一并纳入 MSI 安装包随安装部署到安装目录。
 
 三、 Windows TSF 关键避坑指南
 

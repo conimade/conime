@@ -2,7 +2,7 @@
 
 基于与 Android 共用的 Rust 字典核心（`rust/conime-core`）与 mmap 数据（`conime_core.bin`），以原生 **TSF（Text Services Framework）文本服务 DLL** 实现的 Windows 注音输入法。Windows 侧同样全部使用 Rust（`windows-sys` + 手写 COM/TSF 原始 vtable），没有 Electron、.NET 或 WebView 运行时；候选窗使用原生 Win32/GDI 双缓冲自绘，按键路径直接调用 mmap 字典核心。
 
-> 当前状态：Windows 工程、引擎测试与 DLL COM 冒烟测试已通过；真实 TSF 注册与各软件兼容性需要管理员安装后在目标应用（记事本、Edge、Chrome、Office、终端等）中逐一手动验证。详见文末“验证状态”。下一阶段性能优化计划见 [NEXT_OPTIMIZATION.md](NEXT_OPTIMIZATION.md)。
+> 当前版本：`v1.2.5`。Windows 工程、引擎测试、DLL COM 冒烟测试、MSI 打包及 Windows 11 记事本离线语音输入已完成实测；其他宿主与多 DPI 场景仍可按文末“验证状态”继续补充。下一阶段性能优化计划见 [NEXT_OPTIMIZATION.md](NEXT_OPTIMIZATION.md)。
 
 ### 稳定加载壳与可热重载实现 DLL
 
@@ -113,12 +113,19 @@
 
 使用“Conime 设置”或 `windows\set-script-mode.ps1 -Mode tc|sc|tc_sc|sc_tc` 写入 `HKCU\Software\Conime\IME\ScriptMode`。设置界面保存后会广播刷新消息并立即生效；输入法也会在按键/获得焦点时重新读取设置。学习记录按显示候选保存，跨模式保留。
 
+### 本地离线语音输入
+
+- 在“Conime 设置”中勾选“启用本地离线语音输入”并选择快捷键后生效（默认右 Alt，可选右 Ctrl / F2 / F3）；关闭时不会拦截热键，也不会启动录音或加载语音模型。
+- 热键与语音守护逻辑位于 `conime_tray.exe`：托盘通过全局低级键盘钩子（`WH_KEYBOARD_LL`）识别并吞掉热键按下、自动连发与松开事件，仅当语音开关开启且存在已聚焦的 Conime TSF 客户端时触发；Tray 在独立进程中维护 300 ms 预卷/尾音缓冲、Silero VAD、流式 Zipformer 与 SenseVoice 推理以及 2 分钟空闲释放，TSF 宿主 DLL 内不加载模型。
+- 按住热键开始录音时，输入光标附近显示胶囊浮层并切换为「正在聆听…」，松手后立即切换为「识别中…」；流式结果通过 TSF `ITfComposition` 以虚线组合文本实时预览，定稿后替换并提交上屏；无有效语音或失败时显示提示并自动隐藏。浮层会随当前输入光标移动，失焦、取消或切换设置时立即取消录音并清理组合。
+- 现有右 Ctrl、F2/F3 及普通 Alt / AltGr / 菜单操作不受影响；语音管道安全描述符同时允许当前用户与 AppContainer（`S-1-15-2-1`）。详细架构见 [../docs/windows-voice-architecture.md](../docs/windows-voice-architecture.md)。
+
 ### 托盘图标与鼠标右键
 
 - 安装后在当前用户通知区域显示 Conime 托盘图标（`conime_tray.exe`）；登录时通过 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ConimeTray` 值自动启动。
 - 鼠标右键（或左键）点击托盘图标直接打开“Conime 设置”；若设置窗口已经打开，则将其带到前台而不会重复启动。
 - 在候选窗或符号面板上鼠标右键同样直接打开“Conime 设置”。
-- 托盘程序只维护隐藏消息窗口和图标，不加载字典，不参与输入路径。
+- 托盘程序不加载字典，也不参与注音键盘输入路径；它同时托管本地离线语音守护进程与全局语音热键钩子，通过命名管道与 TSF 实现 DLL 通信。
 
 ### 虚拟键盘（可选）
 
@@ -138,9 +145,11 @@
 - **候选角标颜色**：点击“选择颜色…”打开系统调色板设置 8×8 候选格经纬角标的颜色（默认 `#E53935`），右侧色块实时预览。
 - **展示虚拟键盘**：复选框，开启后在候选窗上方显示虚拟键盘并按色表高亮按键（默认关闭）。
 - **符号宽度**：全角符号（默认）/ 半角符号二选一，控制 `Shift` 标点与长按符号输入中的标点/符号宽度。
+- **本地离线语音输入**：复选框控制是否启用（默认关闭），下拉框选择按住说话快捷键（右 Alt 默认 / 右 Ctrl / F2 / F3），保存后立即通知托盘与输入法生效。
+- **版本号**：窗口右下角显示当前版本（如 `版本 v1.2.5`）。
 - **选字动效**：右侧分组可启用/关闭动效，设置列填充颜色与时长、行填充颜色与时长、选中蓝底颜色。
 - **上屏抛射动效**：右侧分组可设置 SHIFT 选字后上屏延迟（默认 350 ms）、放大时长与比例、抛物线最低/最高高度、抛射基础时长、打字速度影响比例。
-- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode`、`CandidateFontSize`、`CandidateFontFamily`、`CandidateBadgeColor`、`ShowVirtualKeyboard`、`FullWidthSymbols` 以及上列动效参数），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
+- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode`、`CandidateFontSize`、`CandidateFontFamily`、`CandidateBadgeColor`、`ShowVirtualKeyboard`、`FullWidthSymbols`、`VoiceEnabled`、`VoiceHotkeyVk` 以及上列动效参数），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
 - 支持高 DPI 系统缩放；可用 `Tab` 在控件间切换，`Enter` 保存，`Esc` 关闭。
 
 ## 构建
@@ -184,6 +193,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\build.ps1 -Test
   - `conime_tray.exe`：通知区域托盘图标程序
   - `conime_core.bin`：mmap 字典数据（从 `app/src/main/assets/conime_core.bin` 复制）
   - `symbols.txt`：477 个符号（从 Android `KeyLayouts.kt` 提取）
+  - `sherpa\` 与 `sherpa-onnx-c-api.dll` / `onnxruntime.dll` 等运行库：Windows x64 离线语音模型与推理运行时（随 MSI 一并安装）
   - `engine_tests.exe`、`com_smoke.exe`：自动化测试
 - `-Clean` 可删除 `windows\build` 后重新构建（会同时清掉本地 WiX 缓存，下次打包时自动重新下载）。
 - `-Test` 会在构建后依次运行 `engine_tests.exe` 与 `com_smoke.exe`；也可单独运行：
@@ -210,20 +220,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -NoB
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -Proxy http://127.0.0.1:7897
 ```
 
-- 产物：`windows\build\dist\Conime-<version>-x64.msi`。未指定 `-Version` 时使用最近一个 `vX.Y.Z` git tag 的版本号（尚无标签时回退为 `1.2.4`）。
+- 产物：`windows\build\dist\Conime-<version>-x64.msi`。未指定 `-Version` 时使用最近一个 `vX.Y.Z` git tag 的版本号（尚无标签时回退为 `1.2.5`）。
 - WiX 下载文件会校验 SHA256；下载失败时可用 `-Proxy` 指定本地 HTTP 代理。
 - 安装（需要管理员权限，会触发 UAC；也可直接双击 MSI）：
 
 ```powershell
-msiexec /i windows\build\dist\Conime-1.2.4-x64.msi
+msiexec /i windows\build\dist\Conime-1.2.5-x64.msi
 # 静默安装 / 卸载
-msiexec /i windows\build\dist\Conime-1.2.4-x64.msi /qn
-msiexec /x windows\build\dist\Conime-1.2.4-x64.msi /qn
+msiexec /i windows\build\dist\Conime-1.2.5-x64.msi /qn
+msiexec /x windows\build\dist\Conime-1.2.5-x64.msi /qn
 ```
 
 MSI 行为：
 
-1. 将 `conime_tsf.dll`、版本化实现 DLL（`conime_tsf_impl_<hash>.dll`）、`conime_core.bin`、`symbols.txt`、`conime_settings.exe`、`conime_tray.exe` 安装到 `C:\Program Files\Conime`（64 位 per-machine，CAB 内嵌），写入 `HKLM\Software\Conime\IME\ImplementationDll` 指向当前实现，并注册到“应用和功能”。
+1. 将 `conime_tsf.dll`、版本化实现 DLL（`conime_tsf_impl_<hash>.dll`）、`conime_core.bin`、`symbols.txt`、`conime_settings.exe`、`conime_tray.exe`、`sherpa-onnx` 运行库 DLL 及 `sherpa\` 离线语音模型安装到 `C:\Program Files\Conime`（64 位 per-machine，CAB 内嵌），写入 `HKLM\Software\Conime\IME\ImplementationDll` 指向当前实现，并注册到“应用和功能”。
 2. 安装/升级前停止正在运行的 `conime_tray.exe`；安装后以提权方式（`Impersonate="no"`）调用 64 位 `regsvr32 /s` 注册机器级 COM 与简体中文 TSF 语言配置（`0x0804`，并清理旧版 `0x0404` 配置），再以安装用户身份调用 `regsvr32 /n /i:user /s` 把它加入当前用户输入法列表（列表中只保留一个 Conime 布局）；卸载前停止托盘，先以用户身份移除当前用户配置，再以提权方式反注册机器级配置。这样双击 MSI 经 UAC 提权（MSI_LUA）安装、修复或升级时，机器级注册不会因模拟普通权限用户而失败。
 3. 在“所有用户”开始菜单创建“Conime 设置”快捷方式，写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ConimeTray` 自启动项。
 4. 不在提权安装过程中直接启动托盘，避免托盘以管理员权限运行；下次登录时会由 `Run` 项启动，打开“Conime 设置”时也会自动拉起托盘（也可手动运行 `conime_tray.exe`）。
@@ -279,19 +289,26 @@ rust/
   conime-jni/                 Android JNI 动态库（libconime_core.so）
   conime-com/                 COM/TSF 原始 vtable、接口与 HRESULT/IID 辅助
   conime-config/              设置注册表读写（ScriptMode、CandidateFontSize、CandidateFontFamily、CandidateBadgeColor、
-                              ShowVirtualKeyboard、FullWidthSymbols 及选字/上屏动效参数）、规范化、变更广播、打开设置与托盘助手
+                              ShowVirtualKeyboard、FullWidthSymbols、VoiceEnabled、VoiceHotkeyVk 及选字/上屏动效参数）、
+                              规范化、变更广播、打开设置与托盘助手
   conime-engine/              可移植注音输入状态机：缓冲、声调替换、自动上屏、
                               8×8 分页、Tab/方向键导航、鼠标点击直上屏、符号面板、标点、长按符号选择、学习、简繁模式
   conime-ui/                  原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、左键点字上屏、右键打开设置、
-                              行列填充/放大/抛物线抛射动效及透明分层抛射浮窗）与虚拟键盘窗口
+                              行列填充/放大/抛物线抛射动效及透明分层抛射浮窗）、虚拟键盘窗口
                               （完整 QWERTY + 注音标注、紧贴候选窗上方同宽无缝拼接、按键赤橙黄绿青蓝紫循环高亮、依次连线箭头与上屏重置）
+                              以及语音状态胶囊浮层（正在聆听/识别中/提示，跟随输入光标）
   conime-tsf-impl/            可热重载实现 DLL：IConimeImpl、ITfCompositionSink、ITfEditSession、
-                              引擎/候选窗/虚拟键盘衔接，DllMain 与 ConimeImplAbiVersion/Create/CanUnloadNow 导出
+                              引擎/候选窗/虚拟键盘衔接、语音管道收发、焦点同步与兜底热键、ITfComposition 流式预览、
+                              光标追踪胶囊，DllMain 与 ConimeImplAbiVersion/Create/CanUnloadNow 导出
   conime-tsf/                 稳定壳 DLL：ShellTextService、TSF/COM 接收端、TSF sink 注册、IConimeImpl 转发、
                               设置广播监听窗口、热重载/延迟切换与退休 DLL 回收、DllRegisterServer/DllUnregisterServer/DllInstall
   conime-settings/            原生 Win32 设置界面（简繁模式、候选字体下拉、候选字大小滑块与预览、角标高亮色选择、
-                              虚拟键盘开关、全角/半角符号、选字与上屏动效参数，单实例）
-  conime-tray/                通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）
+                              虚拟键盘开关、全角/半角符号、选字与上屏动效参数、离线语音开关与快捷键、版本号显示，单实例）
+  conime-tray/                通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）、全局 WH_KEYBOARD_LL 语音热键钩子、
+                              离线语音守护进程宿主（命名管道服务端）
+  conime-voice/               离线语音引擎：cpal 采集、16kHz 重采样、前后 300ms 环形缓冲、Silero VAD、
+                              Zipformer 流式预览、SenseVoice 定稿与文本后处理、懒加载/空闲释放
+  conime-voice-protocol/      命名管道协议：Command/Event 编解码、服务端/客户端、AppContainer 允许的安全描述符
   conime-win-tests/           自动化测试二进制：engine_tests（引擎/设置/UI 行为）与 com_smoke（COM/ABI 冒烟）
 windows/
   assets/symbols.txt          全部符号（477 行，UTF-8）
@@ -314,6 +331,7 @@ windows/
 - 壳与实现 DLL 之间的私有版本化 ABI（`IConimeImpl`、`ConimeImplAbiVersion`/`ConimeImplCreate`/`ConimeImplCanUnloadNow`，ABI 版本 1）与 C++ 版本保持兼容；COM/TSF 接口通过 `windows-sys` + 手写原始 vtable 实现。
 - `conime_tsf.dll` 壳保持 TSF 注册与 COM 身份不变；实现 DLL 以版本化文件名加载，因此升级时不会覆盖已加载文件。壳通过隐藏顶层窗口接收设置广播并检查 `HKLM\Software\Conime\IME\ImplementationDll`；切换前先创建并激活新实现，失败则保留旧实现并在 5 秒内不重复尝试同一失败文件。候选窗/虚拟键盘窗口类名带模块路径哈希后缀，避免新旧实现 DLL 在同一进程内同时注册同名窗口类冲突。
 - 组合文本使用原生 TSF composition（`ITfContextComposition::StartComposition` + `ITfInsertAtSelection` 的 `TF_IAS_QUERYONLY` 定位），按键后通过同步 `ITfEditSession` 替换组合文本或结束组合并上屏；宿主拒绝同步会话时退回异步会话。
+- 语音输入采用进程隔离：`conime_tray.exe` 负责全局低级热键钩子、麦克风采集/缓冲、Silero VAD 与 sherpa-onnx 推理，TSF 实现 DLL 仅通过命名管道交换焦点、流式预览与定稿事件；管道事件经 `PostMessageW` 投递到 UI 线程后再在只读/读写 `ITfEditSession` 中更新组合与光标锚点。
 - 候选窗为 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED` 弹出窗口，不抢焦点；使用缓存的 32 位 DIB 内存 DC 双缓冲、字体、画刷与画笔，仅在状态变化或动画帧时重绘，并通过 `UpdateLayeredWindow(ULW_ALPHA)` 原子提交位置、尺寸、像素与透明度，定位到组合文本/光标矩形附近；显示与隐藏通过整窗透明度关键帧缓动，淡出期间忽略鼠标操作。
 - 通过 `GetDpiForWindow` 与 `WM_DPICHANGED` 适配高 DPI，窗口尺寸和字体随 DPI 缩放。
 - 候选窗不抢占宿主焦点；鼠标右键可打开设置（`WM_NCHITTEST` 返回 `HTCLIENT`，左键不会穿透到下方窗口）。
@@ -323,7 +341,8 @@ windows/
 
 已在本机（Windows 10/11 内核 10.0.26300，非管理员会话）完成：
 
-- `windows\build.ps1 -Test`：Cargo/Rust x64 Release 构建通过，无编译警告；`engine_tests` 与 `com_smoke` 全部通过，产物不依赖 `VCRUNTIME140.dll` / `MSVCP*.dll`。
+- **v1.2.5**：`build.cmd 2` / `windows\package_msi.ps1 -Test` 构建与全部 Rust 单元/集成测试、`engine_tests`、`com_smoke` 通过，生成 `Conime-1.2.5-x64.msi`；Windows 11 记事本实测右 Alt 开始录音、胶囊切换「正在聆听…」→「识别中…」、流式组合预览、定稿提交、失焦取消与胶囊跟随输入光标正常；F2 / 右 Ctrl / 普通 Alt 与 AltGr 未受影响；设置页显示 `版本 v1.2.5`。
+- **v1.2.4**：`windows\build.ps1 -Test`：Cargo/Rust x64 Release 构建通过，无编译警告；`engine_tests` 与 `com_smoke` 全部通过，产物不依赖 `VCRUNTIME140.dll` / `MSVCP*.dll`。
 - MSI 验证：`windows\package_msi.ps1 -NoBuild -Version 1.2.4` 生成 `Conime-1.2.4-x64.msi`，MSI 元数据 `ProductVersion=1.2.4`、内嵌文件与版本化实现 DLL 哈希名一致，`msiexec /a` 管理安装解包内容完整；相同 WiX 定义的 `1.2.0` 包已在管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中仅 `zh-Hans-CN` 出现一个 Conime 简体配置（旧版 `zh-Hant-TW`/`0x0404` 残留会被自动清理），开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
 - `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、Shift 单选第一列后松开提交第 1 行、长按符号循环/提交/组字时追加、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式/字体名归一化检查；同时验证符号宽度默认全角与半角切换下 `Shift` 标点和长按符号列表/提交的转换。
 - `com_smoke`：壳 DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过；并加载实现 DLL 校验 `ConimeImplAbiVersion == 1`、`ConimeImplCreate`、`IConimeImpl` 的 `IUnknown`/`IsComposing`、引用计数与 `ConimeImplCanUnloadNow`。
