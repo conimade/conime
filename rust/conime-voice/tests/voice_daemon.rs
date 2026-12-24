@@ -4,12 +4,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use conime_voice::audio_capture::{AudioBackend, LinearResampler, SimulatedAudio};
-use conime_voice::audio_frontend::{POST_ROLL_SAMPLES, VOICE_SAMPLE_RATE};
+use conime_voice::audio_frontend::{
+    extract_speech_segments, POST_ROLL_SAMPLES, VOICE_SAMPLE_RATE,
+};
 use conime_voice::protocol::{
     send_command, Command, PipeServer, PipeStream, PollResult, ScriptMode, StartOptions,
     VoiceError, VoiceEvent, VoiceState,
 };
 use conime_voice::{DaemonConfig, VoiceDaemon};
+use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -590,4 +593,52 @@ fn pipe_roundtrip_finalizes_and_idle_release_reloads_models() {
     );
     drop(listener);
     let _ = &log;
+}
+
+#[test]
+fn vad_extracts_only_speech_segments() {
+    let vad_path = assets_root()
+        .join("sherpa")
+        .join("silero_vad.onnx");
+    let config = VadModelConfig {
+        silero_vad: SileroVadModelConfig {
+            model: Some(vad_path.to_string_lossy().into_owned()),
+            threshold: 0.5,
+            min_silence_duration: 0.5,
+            min_speech_duration: 0.2,
+            window_size: 512,
+            max_speech_duration: 20.0,
+        },
+        sample_rate: VOICE_SAMPLE_RATE as i32,
+        num_threads: 1,
+        provider: Some("cpu".into()),
+        ..Default::default()
+    };
+    let vad = VoiceActivityDetector::create(&config, 30.0).expect("create silero vad");
+
+    assert!(extract_speech_segments(&vad, &[]).is_none());
+    assert!(extract_speech_segments(&vad, &vec![0.0f32; 48_000]).is_none());
+
+    // Deterministic low-level background noise must not hallucinate speech.
+    let mut state = 0x1234_5678u32;
+    let noise: Vec<f32> = (0..48_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            ((state & 0xFFFF) as f32 / 32768.0 - 1.0) * 0.002
+        })
+        .collect();
+    assert!(extract_speech_segments(&vad, &noise).is_none());
+
+    let speech = test_wav("zh_filler.wav");
+    let extracted = extract_speech_segments(&vad, &speech).expect("speech detected");
+    assert!(extracted.len() > 8_000, "extracted {}", extracted.len());
+
+    let mut padded = vec![0.0f32; 8_000];
+    padded.extend_from_slice(&speech);
+    padded.extend(std::iter::repeat(0.0f32).take(8_000));
+    let trimmed = extract_speech_segments(&vad, &padded).expect("padded speech detected");
+    assert!(trimmed.len() < padded.len(), "silence should be trimmed");
+    assert!(trimmed.len() > 8_000);
 }

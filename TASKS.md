@@ -73,7 +73,7 @@
     - 实现懒加载与闲置超时释放机制（超过 2 分钟未使用自动释放模型内存）。
   - **验收标准**：编写 `conime-voice` 集成测试，验证管道指令收发、WAV/模拟流识别及 2 分钟内存自动回收逻辑。
 
-- [ ] **T05-B: Windows 端音频前端实现前后各 300ms 环形缓冲区与 Silero VAD 过滤 (`rust/conime-voice`)**
+- [x] **T05-B: Windows 端音频前端实现前后各 300ms 环形缓冲区与 Silero VAD 过滤 (`rust/conime-voice`)**
   - **目标文件**：`rust/conime-voice/src/audio_frontend.rs`、`rust/conime-voice/src/lib.rs`
   - **具体要求**：
     - 实现四阶段捕获状态机 `VoiceCapturePipeline`（`PreRolling` -> `Recording` -> `PostRolling` -> `PreRolling`）：
