@@ -1,6 +1,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::missing_safety_doc)]
 
+mod voice;
+
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -16,9 +18,13 @@ use conime_engine::{
     local_index_for_badge, CandidateStreamBatch, Engine, EngineOutcome, KeyInput, WindowState,
 };
 use conime_ui::{
-    prewarm_candidate_font, Attachment, CandidateWindow, VirtualKeyboard, WindowJoinEdge,
-    CANDIDATE_STREAM_MESSAGE,
+    prewarm_candidate_font, Attachment, CandidateWindow, VirtualKeyboard, VoiceCapsule,
+    WindowJoinEdge, CANDIDATE_STREAM_MESSAGE,
 };
+use conime_voice_protocol::{
+    Command, ScriptMode, StartOptions, VoiceError, VoiceEvent, VoiceState,
+};
+use voice::VoiceClient;
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
@@ -44,7 +50,15 @@ const VK_RIGHT: u32 = 0x27;
 const VK_DOWN: u32 = 0x28;
 const VK_LSHIFT: u32 = 0xA0;
 const VK_RSHIFT: u32 = 0xA1;
+const VK_LCONTROL: u32 = 0xA2;
+const VK_RMENU: u32 = 0xA5;
 const VK_OEM_MINUS: u32 = 0xBD;
+
+const VOICE_NOTICE_EMPTY: &str = "没有听清，请再说一次";
+const VOICE_NOTICE_UNAVAILABLE: &str = "语音输入不可用";
+const VOICE_NOTICE_MICROPHONE: &str = "无法访问麦克风";
+const VOICE_NOTICE_MODEL: &str = "语音模型不可用";
+const VOICE_NOTICE_DISABLED: &str = "语音输入已关闭";
 
 const LONG_PRESS_START_TIMER_ID: i32 = 2;
 const LONG_PRESS_CYCLE_TIMER_ID: i32 = 3;
@@ -193,6 +207,14 @@ unsafe fn object_from_sink(sink: RawCom) -> *mut ServiceObject {
     (sink as *mut u8).sub(SINK_OFFSET) as *mut ServiceObject
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoicePhase {
+    Idle,
+    Listening,
+    Recognizing,
+    Notice,
+}
+
 struct Inner {
     owner: *mut ServiceObject,
     thread_mgr: RawCom,
@@ -219,6 +241,17 @@ struct Inner {
     stream_queue: Arc<Mutex<VecDeque<CandidateStreamBatch>>>,
     tray_thread: Option<JoinHandle<()>>,
     prewarm_thread: Option<JoinHandle<()>>,
+    voice_phase: VoicePhase,
+    voice_enabled: bool,
+    voice_hotkey_vk: u32,
+    voice_foreground: bool,
+    voice_hotkey_held: bool,
+    voice_hotkey_wparam: u32,
+    voice_companion_ctrl: bool,
+    voice_partial: String,
+    voice_composition: bool,
+    voice_client: Option<VoiceClient>,
+    capsule: VoiceCapsule,
 }
 
 impl Inner {
@@ -254,6 +287,17 @@ impl Inner {
             stream_queue: Arc::new(Mutex::new(VecDeque::new())),
             tray_thread: None,
             prewarm_thread: None,
+            voice_phase: VoicePhase::Idle,
+            voice_enabled: false,
+            voice_hotkey_vk: config::DEFAULT_VOICE_HOTKEY_VK,
+            voice_foreground: false,
+            voice_hotkey_held: false,
+            voice_hotkey_wparam: 0,
+            voice_companion_ctrl: false,
+            voice_partial: String::new(),
+            voice_composition: false,
+            voice_client: None,
+            capsule: VoiceCapsule::new(),
         }
     }
 
@@ -276,6 +320,288 @@ impl Inner {
                 alt: (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0,
             }
         }
+    }
+
+    fn script_mode_from_config() -> ScriptMode {
+        let settings = config::load_settings();
+        ScriptMode::parse(&settings.script_mode).unwrap_or(ScriptMode::Traditional)
+    }
+
+    fn voice_anchor(&self) -> Option<RECT> {
+        if self.has_anchor {
+            Some(self.anchor)
+        } else {
+            None
+        }
+    }
+
+    fn voice_active(&self) -> bool {
+        matches!(self.voice_phase, VoicePhase::Listening | VoicePhase::Recognizing)
+    }
+
+    fn hotkey_vk_matches(&self, vk: u32, lparam: LPARAM) -> bool {
+        let extended = (lparam & (1isize << 24)) != 0;
+        match self.voice_hotkey_vk {
+            config::VOICE_HOTKEY_RMENU => {
+                (vk == config::VOICE_HOTKEY_RMENU || vk == VK_MENU) && extended
+            }
+            config::VOICE_HOTKEY_RCONTROL => {
+                (vk == config::VOICE_HOTKEY_RCONTROL || vk == VK_CONTROL) && extended
+            }
+            configured => vk == configured,
+        }
+    }
+
+    fn is_voice_hotkey(&self, vk: u32, lparam: LPARAM) -> bool {
+        self.voice_enabled && self.hotkey_vk_matches(vk, lparam)
+    }
+
+    fn hotkey_matches_release(&self, vk: u32, lparam: LPARAM) -> bool {
+        vk == self.voice_hotkey_wparam || self.hotkey_vk_matches(vk, lparam)
+    }
+
+    fn is_companion_ctrl(&self, vk: u32, lparam: LPARAM, repeated: bool) -> bool {
+        if repeated
+            || !self.voice_enabled
+            || self.voice_hotkey_vk != config::VOICE_HOTKEY_RMENU
+        {
+            return false;
+        }
+        if vk != VK_LCONTROL || (lparam & (1isize << 24)) != 0 {
+            return false;
+        }
+        // Some layouts synthesize LCtrl immediately before right Alt (AltGr).
+        // Swallow only that companion event, never ordinary Ctrl shortcuts.
+        if self.voice_companion_ctrl || self.voice_hotkey_held || self.voice_active() {
+            return true;
+        }
+        unsafe {
+            (GetAsyncKeyState(VK_RMENU as i32) as u16 & 0x8000) != 0
+                || (GetKeyState(VK_RMENU as i32) as u16 & 0x8000) != 0
+        }
+    }
+
+    fn sync_voice_focus(&self) {
+        if let Some(client) = &self.voice_client {
+            let focused = self.active
+                && self.voice_foreground
+                && self.voice_enabled
+                && !self.context.is_null()
+                && !self.thread_mgr.is_null();
+            client.set_focus(focused);
+        }
+    }
+
+    fn reload_voice_settings(&mut self) {
+        let enabled = config::load_voice_enabled();
+        let hotkey = config::load_voice_hotkey_vk();
+        let hotkey_changed = hotkey != self.voice_hotkey_vk;
+        self.voice_enabled = enabled;
+        self.voice_hotkey_vk = hotkey;
+        if !enabled || (hotkey_changed && self.voice_active()) {
+            self.cancel_voice_session(true);
+        }
+        self.capsule.reload_settings();
+        self.sync_voice_focus();
+    }
+
+    fn start_voice_session(&mut self, wparam_vk: u32) {
+        self.cancel_pending_long_press();
+        self.commit_pending_edit();
+        if self.engine.is_composing() {
+            let buffer = self.engine.buffer().to_vec();
+            if !buffer.is_empty() {
+                self.request_edit(&buffer, &[], false);
+            } else if !self.composition.is_null() {
+                self.request_edit(&[], &[], false);
+            }
+            self.engine.reset();
+            self.update_candidate_window();
+        }
+
+        self.capsule.hide();
+        self.voice_phase = VoicePhase::Listening;
+        self.voice_hotkey_held = true;
+        self.voice_hotkey_wparam = wparam_vk;
+        self.voice_companion_ctrl = false;
+        self.voice_partial.clear();
+        self.voice_composition = false;
+
+        if self.voice_client.is_none() && !self.window.hwnd().is_null() {
+            self.voice_client = VoiceClient::start(self.window.hwnd());
+        }
+        if self.voice_client.is_none() {
+            self.voice_phase = VoicePhase::Notice;
+            self.voice_hotkey_held = false;
+            let anchor = self.voice_anchor();
+            self.capsule.show_notice(anchor.as_ref(), VOICE_NOTICE_UNAVAILABLE);
+            return;
+        }
+        self.sync_voice_focus();
+        let anchor = self.voice_anchor();
+        self.capsule.show_listening(anchor.as_ref());
+        let options = StartOptions {
+            chinese: true,
+            script_mode: Self::script_mode_from_config(),
+        };
+        if let Some(client) = &self.voice_client {
+            client.send(Command::Start(options));
+        }
+    }
+
+    fn release_voice_hotkey(&mut self) {
+        if !self.voice_hotkey_held && self.voice_phase != VoicePhase::Listening {
+            return;
+        }
+        self.voice_hotkey_held = false;
+        if self.voice_phase == VoicePhase::Listening {
+            self.voice_phase = VoicePhase::Recognizing;
+            let anchor = self.voice_anchor();
+            self.capsule.show_recognizing(anchor.as_ref());
+            if let Some(client) = &self.voice_client {
+                client.send(Command::Stop);
+            }
+        }
+    }
+
+    fn cancel_voice_session(&mut self, clear_composition: bool) {
+        let was_active = self.voice_active();
+        self.voice_phase = VoicePhase::Idle;
+        self.voice_hotkey_held = false;
+        self.voice_companion_ctrl = false;
+        self.voice_partial.clear();
+        self.capsule.hide();
+        if was_active {
+            if let Some(client) = &self.voice_client {
+                client.send(Command::Cancel);
+            }
+        }
+        if self.voice_composition {
+            if clear_composition
+                && !self.composition.is_null()
+                && !self.context.is_null()
+                && self.client_id != TF_CLIENTID_NULL
+            {
+                self.request_edit(&[], &[], false);
+            }
+            self.voice_composition = false;
+        }
+    }
+
+    fn drain_voice_events(&mut self) {
+        if !self.active {
+            return;
+        }
+        let events = match self.voice_client.as_ref() {
+            Some(client) => client.drain_events(),
+            None => return,
+        };
+        for event in events {
+            self.handle_voice_event(event);
+        }
+    }
+
+    fn handle_voice_event(&mut self, event: VoiceEvent) {
+        match event {
+            VoiceEvent::State(state) => match state {
+                VoiceState::Listening => {
+                    if self.voice_phase == VoicePhase::Listening {
+                        let anchor = self.voice_anchor();
+                        self.capsule.show_listening(anchor.as_ref());
+                    }
+                }
+                VoiceState::Recognizing => {
+                    if self.voice_phase == VoicePhase::Listening {
+                        self.voice_hotkey_held = false;
+                        self.voice_phase = VoicePhase::Recognizing;
+                        let anchor = self.voice_anchor();
+                        self.capsule.show_recognizing(anchor.as_ref());
+                    }
+                }
+                VoiceState::Idle => {}
+            },
+            VoiceEvent::Level(level) => {
+                if self.voice_phase == VoicePhase::Listening {
+                    self.capsule.set_level(level);
+                }
+            }
+            VoiceEvent::Partial(text) => {
+                if self.voice_active() {
+                    self.apply_voice_partial(&text);
+                }
+            }
+            VoiceEvent::Final(text) => {
+                if self.voice_active() {
+                    self.finish_voice_final(text);
+                }
+            }
+            VoiceEvent::Error(error) => {
+                if self.voice_active() {
+                    self.fail_voice_session(error);
+                }
+            }
+        }
+    }
+
+    fn apply_voice_partial(&mut self, text: &str) {
+        if text == self.voice_partial {
+            return;
+        }
+        self.voice_partial = text.to_string();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        if units.is_empty() {
+            if self.voice_composition && !self.composition.is_null() {
+                self.request_edit(&[], &[], false);
+                self.voice_composition = false;
+            }
+            return;
+        }
+        if self.context.is_null() || self.client_id == TF_CLIENTID_NULL {
+            return;
+        }
+        self.voice_composition = true;
+        self.request_edit(&[], &units, true);
+    }
+
+    fn finish_voice_final(&mut self, text: String) {
+        self.voice_hotkey_held = false;
+        self.voice_partial.clear();
+        if text.is_empty() {
+            if self.voice_composition && !self.composition.is_null() {
+                self.request_edit(&[], &[], false);
+            }
+            self.voice_composition = false;
+            self.voice_phase = VoicePhase::Notice;
+            let anchor = self.voice_anchor();
+            self.capsule.show_notice(anchor.as_ref(), VOICE_NOTICE_EMPTY);
+            return;
+        }
+        if !self.context.is_null() && self.client_id != TF_CLIENTID_NULL {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            self.request_edit(&units, &[], false);
+        }
+        self.voice_composition = false;
+        self.voice_phase = VoicePhase::Idle;
+        self.capsule.hide();
+    }
+
+    fn fail_voice_session(&mut self, error: VoiceError) {
+        self.voice_hotkey_held = false;
+        self.voice_partial.clear();
+        if self.voice_composition && !self.composition.is_null() {
+            self.request_edit(&[], &[], false);
+        }
+        self.voice_composition = false;
+        self.voice_phase = VoicePhase::Notice;
+        let message = match error {
+            VoiceError::Microphone => VOICE_NOTICE_MICROPHONE,
+            VoiceError::ModelUnavailable => VOICE_NOTICE_MODEL,
+            VoiceError::Disabled => VOICE_NOTICE_DISABLED,
+            VoiceError::NoMatch => VOICE_NOTICE_EMPTY,
+            VoiceError::Busy | VoiceError::Internal => VOICE_NOTICE_UNAVAILABLE,
+        };
+        let anchor = self.voice_anchor();
+        self.capsule.show_notice(anchor.as_ref(), message);
     }
 
     fn refresh_context_from_focus(&mut self) {
@@ -354,6 +680,10 @@ impl Inner {
             self.deactivate();
             return E_FAIL;
         }
+        if self.capsule.hwnd().is_null() {
+            let _ = self.capsule.create(module as *mut c_void);
+        }
+        self.voice_client = VoiceClient::start(self.window.hwnd());
 
         let owner = self.owner as usize;
         self.window.set_settings_changed_callback(Box::new(move || unsafe {
@@ -364,6 +694,7 @@ impl Inner {
             let inner = &mut *(*object).inner.get();
             inner.engine.reload_script_mode();
             inner.engine.reload_symbol_width();
+            inner.reload_voice_settings();
             inner.update_candidate_window();
         }));
         self.window.set_commit_delay_callback(Box::new(move || unsafe {
@@ -448,7 +779,9 @@ impl Inner {
         }
 
         self.active = true;
+        self.voice_foreground = true;
         self.refresh_context_from_focus();
+        self.reload_voice_settings();
         S_OK
     }
 
@@ -465,6 +798,7 @@ impl Inner {
             return S_OK;
         }
         self.active = false;
+        self.cancel_voice_session(false);
         self.commit_pending_edit();
 
         if !self.composition.is_null()
@@ -489,6 +823,12 @@ impl Inner {
         self.keyboard.reset_highlights();
         self.window.set_join_edge(WindowJoinEdge::None);
         self.engine.shutdown();
+        if let Some(mut client) = self.voice_client.take() {
+            client.set_focus(false);
+            client.shutdown();
+        }
+        self.capsule.hide();
+        self.capsule.destroy();
         if let Ok(mut queue) = self.stream_queue.lock() {
             queue.clear();
         }
@@ -519,11 +859,22 @@ impl Inner {
         }
         self.last_typing_key_ms = 0;
         self.average_key_interval_ms = 300.0;
+        self.voice_phase = VoicePhase::Idle;
+        self.voice_enabled = false;
+        self.voice_foreground = false;
+        self.voice_hotkey_held = false;
+        self.voice_hotkey_wparam = 0;
+        self.voice_companion_ctrl = false;
+        self.voice_partial.clear();
+        self.voice_composition = false;
         S_OK
     }
 
     fn on_set_focus(&mut self, foreground: BOOL) -> HRESULT {
+        self.voice_foreground = foreground != 0;
         if foreground == 0 {
+            self.cancel_voice_session(true);
+            self.sync_voice_focus();
             self.commit_pending_edit();
             self.cancel_pending_long_press();
             self.badge_held_vk = 0;
@@ -534,12 +885,18 @@ impl Inner {
         } else {
             self.engine.reload_script_mode();
             self.engine.reload_symbol_width();
+            self.reload_voice_settings();
             self.update_candidate_window();
         }
         S_OK
     }
 
-    fn on_test_key_down(&mut self, wparam: WPARAM, eaten: *mut BOOL) -> HRESULT {
+    fn on_test_key_down(
+        &mut self,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        eaten: *mut BOOL,
+    ) -> HRESULT {
         if eaten.is_null() {
             return E_POINTER;
         }
@@ -547,28 +904,59 @@ impl Inner {
         if !self.active || !self.engine.is_initialized() {
             return S_OK;
         }
-        let input = Self::build_key_input(wparam as u32);
+        let vk = wparam as u32;
+        let repeated = (lparam & (1isize << 30)) != 0;
+        if self.is_voice_hotkey(vk, lparam) {
+            if repeated
+                || self.voice_hotkey_held
+                || self.voice_active()
+                || matches!(self.voice_phase, VoicePhase::Idle | VoicePhase::Notice)
+            {
+                unsafe { *eaten = 1 };
+            }
+            return S_OK;
+        }
+        if self.is_companion_ctrl(vk, lparam, repeated) {
+            unsafe { *eaten = 1 };
+            return S_OK;
+        }
+        if self.voice_active() {
+            return S_OK;
+        }
+        let input = Self::build_key_input(vk);
         unsafe {
             *eaten = if self.engine.can_handle(&input) { 1 } else { 0 };
         }
         S_OK
     }
 
-    fn on_test_key_up(&mut self, wparam: WPARAM, eaten: *mut BOOL) -> HRESULT {
+    fn on_test_key_up(
+        &mut self,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        eaten: *mut BOOL,
+    ) -> HRESULT {
         if eaten.is_null() {
             return E_POINTER;
         }
+        let vk_num = wparam as u32;
         let vk = wparam as usize;
+        let matched = vk < 256 && self.eaten_keys[vk];
+        let mut released = false;
+        if self.active && self.voice_hotkey_held && self.hotkey_matches_release(vk_num, lparam) {
+            self.release_voice_hotkey();
+            released = true;
+        }
         unsafe {
-            let matched = vk < 256 && self.eaten_keys[vk];
-            *eaten = if matched { 1 } else { 0 };
+            *eaten = if matched || released { 1 } else { 0 };
         }
         if self.active
+            && !self.voice_active()
             && self.engine.is_initialized()
             && self.engine.has_pending_badge()
-            && is_shift_key(wparam as u32)
+            && is_shift_key(vk_num)
         {
-            self.commit_pending_badge_on_shift_release(wparam as u32);
+            self.commit_pending_badge_on_shift_release(vk_num);
         }
         S_OK
     }
@@ -801,8 +1189,32 @@ impl Inner {
         if !self.active || !self.engine.is_initialized() {
             return S_OK;
         }
-        let input = Self::build_key_input(wparam as u32);
+        let vk_num = wparam as u32;
         let repeated = (lparam & (1isize << 30)) != 0;
+        if self.is_voice_hotkey(vk_num, lparam) {
+            if !repeated
+                && matches!(self.voice_phase, VoicePhase::Idle | VoicePhase::Notice)
+            {
+                self.start_voice_session(vk_num);
+            }
+            if (vk_num as usize) < 256 {
+                self.eaten_keys[vk_num as usize] = true;
+            }
+            unsafe { *eaten = 1 };
+            return S_OK;
+        }
+        if self.is_companion_ctrl(vk_num, lparam, repeated) {
+            self.voice_companion_ctrl = true;
+            if (vk_num as usize) < 256 {
+                self.eaten_keys[vk_num as usize] = true;
+            }
+            unsafe { *eaten = 1 };
+            return S_OK;
+        }
+        if self.voice_active() {
+            return S_OK;
+        }
+        let input = Self::build_key_input(vk_num);
 
         if (self.long_press_pending || self.engine.is_long_press_open())
             && input.vk == self.long_press_vk
@@ -875,17 +1287,34 @@ impl Inner {
         S_OK
     }
 
-    fn on_key_up(&mut self, wparam: WPARAM, eaten: *mut BOOL) -> HRESULT {
+    fn on_key_up(
+        &mut self,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        eaten: *mut BOOL,
+    ) -> HRESULT {
         if eaten.is_null() {
             return E_POINTER;
         }
+        let vk_num = wparam as u32;
         let vk = wparam as usize;
         let matched = vk < 256 && self.eaten_keys[vk];
         if matched {
             self.eaten_keys[vk] = false;
         }
-        unsafe { *eaten = if matched { 1 } else { 0 } };
+        let mut released = false;
+        if self.active && self.voice_hotkey_held && self.hotkey_matches_release(vk_num, lparam) {
+            self.release_voice_hotkey();
+            released = true;
+        }
+        if vk_num == VK_LCONTROL && self.voice_companion_ctrl {
+            self.voice_companion_ctrl = false;
+        }
+        unsafe { *eaten = if matched || released { 1 } else { 0 } };
         if !self.active {
+            return S_OK;
+        }
+        if released || self.voice_active() {
             return S_OK;
         }
 
@@ -951,6 +1380,7 @@ impl Inner {
             }
         }
         if context != self.context {
+            self.cancel_voice_session(true);
             self.commit_pending_edit();
             self.cancel_pending_long_press();
             self.badge_held_vk = 0;
@@ -970,9 +1400,11 @@ impl Inner {
             for key in self.eaten_keys.iter_mut() {
                 *key = false;
             }
+            self.sync_voice_focus();
             self.update_candidate_window();
         } else if !context.is_null() {
             unsafe { com_release(context) };
+            self.sync_voice_focus();
         }
         S_OK
     }
@@ -981,10 +1413,12 @@ impl Inner {
         if !context.is_null() {
             let changed = context != self.context;
             if changed {
+                self.cancel_voice_session(true);
                 self.commit_pending_edit();
             }
             self.set_active_context(context);
             if changed {
+                self.sync_voice_focus();
                 self.update_candidate_window();
             }
         }
@@ -993,6 +1427,7 @@ impl Inner {
 
     fn on_pop_context(&mut self, context: RawCom) -> HRESULT {
         if !context.is_null() && context == self.context {
+            self.cancel_voice_session(true);
             self.commit_pending_edit();
             self.cancel_pending_long_press();
             self.badge_held_vk = 0;
@@ -1012,12 +1447,19 @@ impl Inner {
             for key in self.eaten_keys.iter_mut() {
                 *key = false;
             }
+            self.sync_voice_focus();
             self.update_candidate_window();
         }
         S_OK
     }
 
     fn on_composition_terminated(&mut self, composition: RawCom) -> HRESULT {
+        if self.voice_active() {
+            self.cancel_voice_session(false);
+            if let Some(client) = &self.voice_client {
+                client.set_focus(false);
+            }
+        }
         if !composition.is_null() && composition == self.composition {
             unsafe {
                 release_slot(&mut self.composition);
@@ -1447,6 +1889,7 @@ impl Inner {
         if changed {
             self.update_candidate_window();
         }
+        self.drain_voice_events();
     }
 
     fn update_virtual_keyboard(&mut self, state: &WindowState) {
@@ -1745,24 +2188,24 @@ unsafe extern "system" fn impl_on_test_key_down(
     this: RawCom,
     _context: RawCom,
     wparam: WPARAM,
-    _lparam: LPARAM,
+    lparam: LPARAM,
     eaten: *mut BOOL,
 ) -> HRESULT {
     let object = this as *mut ServiceObject;
     let inner = &mut *(*object).inner.get();
-    inner.on_test_key_down(wparam, eaten)
+    inner.on_test_key_down(wparam, lparam, eaten)
 }
 
 unsafe extern "system" fn impl_on_test_key_up(
     this: RawCom,
     _context: RawCom,
     wparam: WPARAM,
-    _lparam: LPARAM,
+    lparam: LPARAM,
     eaten: *mut BOOL,
 ) -> HRESULT {
     let object = this as *mut ServiceObject;
     let inner = &mut *(*object).inner.get();
-    inner.on_test_key_up(wparam, eaten)
+    inner.on_test_key_up(wparam, lparam, eaten)
 }
 
 unsafe extern "system" fn impl_on_key_down(
@@ -1781,12 +2224,12 @@ unsafe extern "system" fn impl_on_key_up(
     this: RawCom,
     _context: RawCom,
     wparam: WPARAM,
-    _lparam: LPARAM,
+    lparam: LPARAM,
     eaten: *mut BOOL,
 ) -> HRESULT {
     let object = this as *mut ServiceObject;
     let inner = &mut *(*object).inner.get();
-    inner.on_key_up(wparam, eaten)
+    inner.on_key_up(wparam, lparam, eaten)
 }
 
 unsafe extern "system" fn impl_on_preserved_key(

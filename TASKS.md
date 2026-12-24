@@ -82,7 +82,7 @@
     - 集成 `sherpa-onnx` C-API 的 `SherpaOnnxVoiceActivityDetector`（加载 `silero_vad.onnx`），定稿前先提取有效人声片段再喂给 SenseVoice，过滤纯底噪幻觉识别。
   - **验收标准**：编写 `audio_frontend.rs` 单元测试验证 `4800` 采样点环形溢出、前后拼接完整性与 `< 250ms` 误触丢弃逻辑，`cargo test -p conime-voice` 全部通过。
 
-- [ ] **T06: 实现 TSF 按住右 Alt 拦截、Composition 预览与定稿上屏 (`conime-tsf-impl` & `conime-ui`)**
+- [x] **T06: 实现 TSF 按住右 Alt 拦截、Composition 预览与定稿上屏 (`conime-tsf-impl` & `conime-ui`)**
   - **目标文件**：`rust/conime-tsf-impl/src/`、`rust/conime-ui/src/`
   - **具体要求**：
     - 在 `ITfKeyEventSink` 的 `OnTestKeyDown` / `OnKeyDown` 中精确识别配置的热键（默认 `VK_RMENU` 且 `lParam` 扩展键位 `bit 24 == 1`）：

@@ -1,0 +1,758 @@
+//! Compact recording-status capsule shown near the caret while voice input is active.
+//!
+//! The capsule is a layered tool window painted into a 32-bpp DIB and committed
+//! atomically with `UpdateLayeredWindow`, matching the candidate popup's
+//! flicker-free presentation. It never activates or takes mouse input.
+
+use std::ffi::c_void;
+use std::ptr;
+
+use conime_config as config;
+use crate::layered::{apply_rounded_alpha, create_dib, present_layered};
+
+use windows_sys::Win32::Foundation::{
+    GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
+    FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, MonitorFromRect, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
+    FW_NORMAL, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows_sys::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, RegisterClassExW, SetTimer, SetWindowLongPtrW,
+    ShowWindow, UnregisterClassW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    HTTRANSPARENT, IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SW_HIDE,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+const ANIMATION_TIMER_ID: usize = 1;
+const NOTICE_TIMER_ID: usize = 2;
+const ANIMATION_INTERVAL_MS: u32 = 33;
+const NOTICE_DURATION_MS: u32 = 1900;
+
+const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+
+const LISTENING_TEXT: &str = "正在聆听…";
+const RECOGNIZING_TEXT: &str = "识别中…";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapsuleState {
+    Hidden,
+    Listening,
+    Recognizing,
+    Notice,
+}
+
+struct Palette {
+    background: u32,
+    text: u32,
+    accent: u32,
+    bar_track: u32,
+    notice: u32,
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+fn scale(value: i32, dpi: i32) -> i32 {
+    (((value as i64 * dpi as i64) + 48) / 96) as i32
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+fn wide_nul(text: &str) -> Vec<u16> {
+    let mut out = wide(text);
+    out.push(0);
+    out
+}
+
+fn make_window_class(base: &str, instance: *mut c_void) -> Vec<u16> {
+    let mut buffer = vec![0u16; 1024];
+    let length = unsafe { GetModuleFileNameW(instance, buffer.as_mut_ptr(), buffer.len() as u32) };
+    let mut result: Vec<u16> = base.encode_utf16().collect();
+    if length == 0 || length as usize >= buffer.len() {
+        return result;
+    }
+    let mut hash: u64 = 1469598103934665603;
+    for &unit in &buffer[..length as usize] {
+        let lower = char::from_u32(unit as u32)
+            .map(|c| c.to_lowercase().next().unwrap_or(c))
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+        hash ^= lower as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    result.extend(format!("_{:016X}", hash).encode_utf16());
+    result
+}
+
+fn read_u32_registry(subkey: &str, value: &str) -> Option<u32> {
+    let subkey = wide_nul(subkey);
+    let value = wide_nul(value);
+    let mut result: u32 = 1;
+    let mut bytes: u32 = std::mem::size_of::<u32>() as u32;
+    let mut value_type: u32 = 0;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            &mut value_type,
+            &mut result as *mut u32 as *mut c_void,
+            &mut bytes,
+        )
+    };
+    if status == 0 {
+        Some(result)
+    } else {
+        None
+    }
+}
+
+fn palette() -> Palette {
+    // Respect the Windows app theme (AppsUseLightTheme, default light).
+    let light = read_u32_registry(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        "AppsUseLightTheme",
+    )
+    .map(|value| value != 0)
+    .unwrap_or(true);
+    if light {
+        Palette {
+            background: rgb(250, 251, 253),
+            text: rgb(24, 28, 35),
+            accent: rgb(47, 107, 255),
+            bar_track: rgb(209, 219, 235),
+            notice: rgb(214, 69, 69),
+        }
+    } else {
+        Palette {
+            background: rgb(31, 34, 40),
+            text: rgb(240, 244, 250),
+            accent: rgb(96, 152, 255),
+            bar_track: rgb(72, 79, 92),
+            notice: rgb(255, 112, 104),
+        }
+    }
+}
+
+pub struct VoiceCapsule {
+    hwnd: HWND,
+    class_name: Vec<u16>,
+    instance: *mut c_void,
+    mem_dc: HDC,
+    mem_bitmap: *mut c_void,
+    mem_bits: *mut c_void,
+    old_bitmap: *mut c_void,
+    mem_width: i32,
+    mem_height: i32,
+    dpi: i32,
+    state: CapsuleState,
+    anchor: Option<RECT>,
+    visible: bool,
+    font: HFONT,
+    font_px: i32,
+    font_family: String,
+    target_level: f32,
+    display_level: f32,
+    phase: f32,
+    notice_text: String,
+}
+
+impl VoiceCapsule {
+    pub fn new() -> Self {
+        Self {
+            hwnd: ptr::null_mut(),
+            class_name: Vec::new(),
+            instance: ptr::null_mut(),
+            mem_dc: ptr::null_mut(),
+            mem_bitmap: ptr::null_mut(),
+            mem_bits: ptr::null_mut(),
+            old_bitmap: ptr::null_mut(),
+            mem_width: 0,
+            mem_height: 0,
+            dpi: 96,
+            state: CapsuleState::Hidden,
+            anchor: None,
+            visible: false,
+            font: ptr::null_mut(),
+            font_px: 0,
+            font_family: String::new(),
+            target_level: 0.0,
+            display_level: 0.0,
+            phase: 0.0,
+            notice_text: String::new(),
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn create(&mut self, instance: *mut c_void) -> bool {
+        if !self.hwnd.is_null() {
+            return true;
+        }
+        self.instance = instance;
+        unsafe {
+            let mut wc: WNDCLASSEXW = std::mem::zeroed();
+            wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+            wc.style = CS_HREDRAW | CS_VREDRAW;
+            wc.lpfnWndProc = Some(Self::static_wnd_proc);
+            wc.hInstance = instance;
+            wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
+            self.class_name = make_window_class("ConimeVoiceCapsuleWindowClass", instance);
+            let class_w = wide_nul(&String::from_utf16_lossy(&self.class_name));
+            wc.lpszClassName = class_w.as_ptr();
+            let registered = RegisterClassExW(&wc);
+            if registered == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                self.class_name.clear();
+                return false;
+            }
+            let empty = wide_nul("");
+            self.hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
+                class_w.as_ptr(),
+                empty.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                instance,
+                self as *mut Self as *mut c_void,
+            );
+            if self.hwnd.is_null() {
+                let class_w = wide_nul(&String::from_utf16_lossy(&self.class_name));
+                UnregisterClassW(class_w.as_ptr(), instance);
+                self.class_name.clear();
+                return false;
+            }
+            let dpi = GetDpiForWindow(self.hwnd) as i32;
+            self.dpi = if dpi > 0 { dpi } else { 96 };
+            true
+        }
+    }
+
+    pub fn destroy(&mut self) {
+        unsafe {
+            if !self.hwnd.is_null() {
+                KillTimer(self.hwnd, ANIMATION_TIMER_ID);
+                KillTimer(self.hwnd, NOTICE_TIMER_ID);
+            }
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+                self.font = ptr::null_mut();
+            }
+            self.release_buffer();
+            if !self.mem_dc.is_null() {
+                DeleteDC(self.mem_dc);
+                self.mem_dc = ptr::null_mut();
+            }
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+                self.hwnd = ptr::null_mut();
+            }
+            if !self.class_name.is_empty() && !self.instance.is_null() {
+                let class_w = wide_nul(&String::from_utf16_lossy(&self.class_name));
+                UnregisterClassW(class_w.as_ptr(), self.instance);
+                self.class_name.clear();
+            }
+        }
+        self.state = CapsuleState::Hidden;
+        self.visible = false;
+        self.anchor = None;
+    }
+
+    fn release_buffer(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_null() && !self.old_bitmap.is_null() {
+                SelectObject(self.mem_dc, self.old_bitmap);
+            }
+            if !self.mem_bitmap.is_null() {
+                DeleteObject(self.mem_bitmap);
+            }
+        }
+        self.mem_bitmap = ptr::null_mut();
+        self.mem_bits = ptr::null_mut();
+        self.old_bitmap = ptr::null_mut();
+        self.mem_width = 0;
+        self.mem_height = 0;
+    }
+
+    pub fn show_listening(&mut self, anchor: Option<&RECT>) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        self.state = CapsuleState::Listening;
+        self.anchor = anchor.copied();
+        self.target_level = 0.0;
+        self.display_level = 0.0;
+        self.phase = 0.0;
+        unsafe {
+            KillTimer(self.hwnd, NOTICE_TIMER_ID);
+            SetTimer(self.hwnd, ANIMATION_TIMER_ID, ANIMATION_INTERVAL_MS, None);
+        }
+        self.render_present();
+    }
+
+    pub fn set_level(&mut self, level: u32) {
+        if self.state != CapsuleState::Listening {
+            return;
+        }
+        self.target_level = (level.min(1000) as f32 / 1000.0).clamp(0.0, 1.0);
+    }
+
+    pub fn show_recognizing(&mut self, anchor: Option<&RECT>) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        self.state = CapsuleState::Recognizing;
+        if anchor.is_some() {
+            self.anchor = anchor.copied();
+        }
+        unsafe {
+            KillTimer(self.hwnd, ANIMATION_TIMER_ID);
+            KillTimer(self.hwnd, NOTICE_TIMER_ID);
+        }
+        self.render_present();
+    }
+
+    pub fn show_notice(&mut self, anchor: Option<&RECT>, text: &str) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        self.state = CapsuleState::Notice;
+        if anchor.is_some() {
+            self.anchor = anchor.copied();
+        }
+        self.notice_text = text.to_string();
+        unsafe {
+            KillTimer(self.hwnd, ANIMATION_TIMER_ID);
+            KillTimer(self.hwnd, NOTICE_TIMER_ID);
+            SetTimer(self.hwnd, NOTICE_TIMER_ID, NOTICE_DURATION_MS, None);
+        }
+        self.render_present();
+    }
+
+    pub fn hide(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            KillTimer(self.hwnd, ANIMATION_TIMER_ID);
+            KillTimer(self.hwnd, NOTICE_TIMER_ID);
+            if self.visible {
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        self.visible = false;
+        self.state = CapsuleState::Hidden;
+        self.target_level = 0.0;
+        self.display_level = 0.0;
+    }
+
+    pub fn reload_settings(&mut self) {
+        // Font family is resolved on the next frame; refresh the DPI too.
+        if !self.hwnd.is_null() {
+            let dpi = unsafe { GetDpiForWindow(self.hwnd) } as i32;
+            self.dpi = if dpi > 0 { dpi } else { 96 };
+        }
+        self.font_family.clear();
+        if self.visible {
+            self.render_present();
+        }
+    }
+
+    fn ensure_font(&mut self) -> bool {
+        let family = config::load_candidate_font_family();
+        let family = if family.is_empty() {
+            config::DEFAULT_CANDIDATE_FONT_FAMILY.to_string()
+        } else {
+            family
+        };
+        let font_px = scale(14, self.dpi).max(10);
+        if !self.font.is_null() && self.font_px == font_px && self.font_family == family {
+            return true;
+        }
+        unsafe {
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+                self.font = ptr::null_mut();
+            }
+            let face = wide_nul(&family);
+            self.font = CreateFontW(
+                -font_px,
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                ANTIALIASED_QUALITY as u32,
+                (DEFAULT_PITCH | FF_DONTCARE) as u32,
+                face.as_ptr(),
+            );
+        }
+        self.font_px = font_px;
+        self.font_family = family;
+        !self.font.is_null()
+    }
+
+    fn measure_text(&self, text: &[u16]) -> (i32, i32) {
+        if text.is_empty() || self.font.is_null() {
+            return (0, self.font_px.max(10));
+        }
+        unsafe {
+            let screen = GetDC(ptr::null_mut());
+            if screen.is_null() {
+                return (self.font_px.max(10) * text.len() as i32, self.font_px.max(10));
+            }
+            let old = SelectObject(screen, self.font);
+            let mut size = SIZE { cx: 0, cy: 0 };
+            let ok = GetTextExtentPoint32W(screen, text.as_ptr(), text.len() as i32, &mut size);
+            SelectObject(screen, old);
+            ReleaseDC(ptr::null_mut(), screen);
+            if ok != 0 {
+                (size.cx, size.cy)
+            } else {
+                (self.font_px.max(10) * text.len() as i32, self.font_px.max(10))
+            }
+        }
+    }
+
+    fn ensure_buffer(&mut self, screen: HDC, width: i32, height: i32) -> bool {
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        unsafe {
+            if self.mem_dc.is_null() {
+                self.mem_dc = CreateCompatibleDC(screen);
+                if self.mem_dc.is_null() {
+                    return false;
+                }
+            }
+            if self.mem_bitmap.is_null() || self.mem_width != width || self.mem_height != height {
+                self.release_buffer();
+                let (bitmap, bits) = create_dib(screen, width, height);
+                if bitmap.is_null() || bits.is_null() {
+                    if !bitmap.is_null() {
+                        DeleteObject(bitmap);
+                    }
+                    return false;
+                }
+                self.mem_bitmap = bitmap;
+                self.mem_bits = bits;
+                self.old_bitmap = SelectObject(self.mem_dc, bitmap);
+                self.mem_width = width;
+                self.mem_height = height;
+            }
+        }
+        true
+    }
+
+    fn placement(&self, width: i32, height: i32) -> (i32, i32) {
+        let anchor = match self.anchor {
+            Some(rect) => rect,
+            None => unsafe {
+                let mut cursor = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut cursor);
+                RECT {
+                    left: cursor.x,
+                    top: cursor.y,
+                    right: cursor.x,
+                    bottom: cursor.y,
+                }
+            },
+        };
+        unsafe {
+            let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let mut work = RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            };
+            if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+                work = info.rcWork;
+            }
+            let offset = scale(18, self.dpi);
+            let mut x = anchor.left;
+            let mut y = anchor.bottom + offset;
+            if y + height > work.bottom {
+                y = anchor.top - height - offset;
+            }
+            if y < work.top {
+                y = work.top;
+            }
+            if y + height > work.bottom {
+                y = work.bottom - height;
+            }
+            if x + width > work.right {
+                x = work.right - width;
+            }
+            if x < work.left {
+                x = work.left;
+            }
+            (x, y)
+        }
+    }
+
+    fn render_present(&mut self) {
+        if self.hwnd.is_null() || self.state == CapsuleState::Hidden {
+            return;
+        }
+        let dpi = unsafe {
+            let value = GetDpiForWindow(self.hwnd) as i32;
+            if value > 0 { value } else { self.dpi }
+        };
+        self.dpi = dpi;
+        if !self.ensure_font() {
+            return;
+        }
+        let text = match self.state {
+            CapsuleState::Listening => LISTENING_TEXT,
+            CapsuleState::Recognizing => RECOGNIZING_TEXT,
+            CapsuleState::Notice => self.notice_text.as_str(),
+            CapsuleState::Hidden => return,
+        };
+        let text_u16 = wide(text);
+        let (text_w, text_h) = self.measure_text(&text_u16);
+
+        let pad_x = scale(14, dpi);
+        let pad_y = scale(8, dpi);
+        let gap = scale(8, dpi);
+        let accent_w = scale(3, dpi).max(2);
+        let bar_w = scale(3, dpi).max(2);
+        let bar_gap = scale(3, dpi).max(2);
+        let bar_count = 5i32;
+        let bars_w = bar_count * bar_w + (bar_count - 1) * bar_gap;
+
+        let height = (text_h + pad_y * 2).max(scale(36, dpi));
+        let width = match self.state {
+            CapsuleState::Listening => pad_x * 2 + text_w + gap + bars_w,
+            CapsuleState::Recognizing => pad_x * 2 + text_w,
+            CapsuleState::Notice => pad_x * 2 + accent_w + gap + text_w,
+            CapsuleState::Hidden => return,
+        }
+        .max(scale(48, dpi));
+
+        unsafe {
+            let screen = GetDC(ptr::null_mut());
+            if screen.is_null() {
+                return;
+            }
+            if !self.ensure_buffer(screen, width, height) {
+                ReleaseDC(ptr::null_mut(), screen);
+                return;
+            }
+            let colors = palette();
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            let bg = CreateSolidBrush(colors.background);
+            FillRect(self.mem_dc, &full, bg);
+            if !bg.is_null() {
+                DeleteObject(bg);
+            }
+
+            let mut text_left = pad_x;
+            match self.state {
+                CapsuleState::Listening => {
+                    let bars_left = pad_x + text_w + gap;
+                    let max_bar = (height - pad_y * 2).max(1);
+                    let min_bar = scale(4, dpi).max(2);
+                    let track = CreateSolidBrush(colors.bar_track);
+                    let accent = CreateSolidBrush(colors.accent);
+                    let level = self.display_level.clamp(0.0, 1.0);
+                    for index in 0..bar_count {
+                        let left = bars_left + index * (bar_w + bar_gap);
+                        let track_rect = RECT {
+                            left,
+                            top: (height - max_bar) / 2,
+                            right: left + bar_w,
+                            bottom: (height - max_bar) / 2 + max_bar,
+                        };
+                        FillRect(self.mem_dc, &track_rect, track);
+                        let wave = 0.55
+                            + 0.45 * (self.phase + index as f32 * 0.9).sin().abs();
+                        let bar_h = (min_bar as f32
+                            + (max_bar - min_bar) as f32 * level * wave)
+                            .round()
+                            .clamp(min_bar as f32, max_bar as f32) as i32;
+                        let bar_rect = RECT {
+                            left,
+                            top: (height - bar_h) / 2,
+                            right: left + bar_w,
+                            bottom: (height - bar_h) / 2 + bar_h,
+                        };
+                        FillRect(self.mem_dc, &bar_rect, accent);
+                    }
+                    if !track.is_null() {
+                        DeleteObject(track);
+                    }
+                    if !accent.is_null() {
+                        DeleteObject(accent);
+                    }
+                }
+                CapsuleState::Notice => {
+                    let accent = CreateSolidBrush(colors.notice);
+                    let bar_h = (height - pad_y * 2 - scale(4, dpi)).max(scale(6, dpi));
+                    let bar_rect = RECT {
+                        left: pad_x,
+                        top: (height - bar_h) / 2,
+                        right: pad_x + accent_w,
+                        bottom: (height - bar_h) / 2 + bar_h,
+                    };
+                    FillRect(self.mem_dc, &bar_rect, accent);
+                    if !accent.is_null() {
+                        DeleteObject(accent);
+                    }
+                    text_left = pad_x + accent_w + gap;
+                }
+                _ => {}
+            }
+
+            let old_font = SelectObject(self.mem_dc, self.font);
+            SetBkMode(self.mem_dc, TRANSPARENT as i32);
+            let color = if self.state == CapsuleState::Notice {
+                colors.text
+            } else {
+                colors.text
+            };
+            SetTextColor(self.mem_dc, color);
+            let mut text_rect = RECT {
+                left: text_left,
+                top: 0,
+                right: width - pad_x,
+                bottom: height,
+            };
+            DrawTextW(
+                self.mem_dc,
+                text_u16.as_ptr(),
+                text_u16.len() as i32,
+                &mut text_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(self.mem_dc, old_font);
+
+            let radius = height / 2;
+            apply_rounded_alpha(self.mem_bits, width, height, radius, true, true);
+            let (x, y) = self.placement(width, height);
+            let presented = present_layered(self.hwnd, self.mem_dc, width, height, x, y, 255.0);
+            ReleaseDC(ptr::null_mut(), screen);
+            if presented && !self.visible {
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.visible = true;
+            }
+        }
+    }
+
+    unsafe extern "system" fn static_wnd_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == WM_NCCREATE {
+            let create = &*(lparam as *const CREATESTRUCTW);
+            let self_ptr = create.lpCreateParams as *mut VoiceCapsule;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, self_ptr as isize);
+            if !self_ptr.is_null() {
+                (*self_ptr).hwnd = hwnd;
+            }
+        }
+        let self_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut VoiceCapsule;
+        if !self_ptr.is_null() {
+            return (*self_ptr).wnd_proc(message, wparam, lparam);
+        }
+        DefWindowProcW(hwnd, message, wparam, lparam)
+    }
+
+    unsafe fn wnd_proc(&mut self, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match message {
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                let mut ps = std::mem::zeroed();
+                let _dc = windows_sys::Win32::Graphics::Gdi::BeginPaint(self.hwnd, &mut ps);
+                windows_sys::Win32::Graphics::Gdi::EndPaint(self.hwnd, &ps);
+                0
+            }
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+            WM_TIMER => {
+                if wparam == ANIMATION_TIMER_ID {
+                    if self.state == CapsuleState::Listening {
+                        let delta = self.target_level - self.display_level;
+                        self.display_level += delta * 0.38;
+                        if delta.abs() < 0.005 {
+                            self.display_level = self.target_level;
+                        }
+                        self.phase += 0.42;
+                        if self.phase > 1000.0 {
+                            self.phase -= 1000.0;
+                        }
+                        self.render_present();
+                    } else {
+                        KillTimer(self.hwnd, ANIMATION_TIMER_ID);
+                    }
+                    return 0;
+                }
+                if wparam == NOTICE_TIMER_ID {
+                    KillTimer(self.hwnd, NOTICE_TIMER_ID);
+                    self.hide();
+                    return 0;
+                }
+                0
+            }
+            _ => DefWindowProcW(self.hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+impl Default for VoiceCapsule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for VoiceCapsule {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_tracks_dpi() {
+        assert_eq!(scale(14, 96), 14);
+        assert_eq!(scale(14, 144), 21);
+    }
+}

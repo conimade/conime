@@ -11,6 +11,7 @@ conime-com = { path = "../conime-com" }
 conime-config = { path = "../conime-config" }
 conime-engine = { path = "../conime-engine" }
 conime-ui = { path = "../conime-ui" }
+conime-voice-protocol = { path = "../conime-voice-protocol" }
 windows-sys = { version = "=0.59.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
