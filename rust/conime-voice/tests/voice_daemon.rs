@@ -263,7 +263,7 @@ fn dictation_cleans_fillers_mixed_scripts_and_four_script_modes() {
     let log_sink = log.clone();
     let config = DaemonConfig {
         assets_root: assets_root(),
-        idle_timeout: Duration::from_secs(60),
+        unload_after_idle: None,
         audio: AudioBackend::Simulated(audio.clone()),
         enabled: Arc::new(|| true),
     };
@@ -377,7 +377,7 @@ fn english_dictation_keeps_period_and_silence_is_rejected() {
     let log_sink = log.clone();
     let config = DaemonConfig {
         assets_root: assets_root(),
-        idle_timeout: Duration::from_secs(60),
+        unload_after_idle: None,
         audio: AudioBackend::Simulated(audio.clone()),
         enabled: Arc::new(|| true),
     };
@@ -436,7 +436,7 @@ fn pipe_roundtrip_finalizes_and_idle_release_reloads_models() {
     let log_sink = log.clone();
     let config = DaemonConfig {
         assets_root: assets_root(),
-        idle_timeout: Duration::from_millis(400),
+        unload_after_idle: Some(Duration::from_millis(400)),
         audio: AudioBackend::Simulated(audio.clone()),
         enabled: Arc::new(|| true),
     };
@@ -593,6 +593,61 @@ fn pipe_roundtrip_finalizes_and_idle_release_reloads_models() {
     );
     drop(listener);
     let _ = &log;
+}
+
+#[test]
+fn preload_keeps_models_resident_and_first_start_reuses_them() {
+    let _lock = guard();
+    let audio = SimulatedAudio::new();
+    let log = EventLog::new();
+    let log_sink = log.clone();
+    let config = DaemonConfig {
+        assets_root: assets_root(),
+        unload_after_idle: None,
+        audio: AudioBackend::Simulated(audio.clone()),
+        enabled: Arc::new(|| true),
+    };
+    let daemon = VoiceDaemon::spawn(config, move |event| log_sink.push(event));
+    let stats = daemon.stats();
+    let sender = daemon.sender();
+
+    assert!(sender.preload());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !stats.loaded() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stats.loaded(), "preload should load models before first use");
+    assert_eq!(stats.load_count(), 1);
+
+    // No idle timeout: already loaded models are never dropped between uses.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(stats.loaded());
+    assert_eq!(stats.unload_count(), 0);
+
+    let zh = test_wav("zh_filler.wav");
+    let outcome = run_dictation(
+        &sender,
+        &audio,
+        &log,
+        &zh,
+        StartOptions {
+            chinese: true,
+            script_mode: ScriptMode::Simplified,
+        },
+        false,
+    );
+    assert!(matches!(outcome, Outcome::Final(ref text) if !text.is_empty()));
+    assert_eq!(stats.load_count(), 1, "first start must reuse preloaded models");
+    assert!(stats.loaded());
+
+    // Disabling voice input releases the resident models promptly.
+    assert!(sender.release_models());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stats.loaded() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!stats.loaded());
+    assert_eq!(stats.unload_count(), 1);
 }
 
 #[test]

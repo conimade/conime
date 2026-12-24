@@ -157,3 +157,22 @@
     - **升级双语流式预览模型**：将流式模型从 `small` 版（`2023-02-16`）升级为标准版 `sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20`（int8 量化版），提升流式预览跟手准确率并完整支持 `hotwords_file` 热词增强。
     - **更新构建下载清单一并校验**：在 `build.cmd` 的自动检测下载逻辑中更新上述两套主力模型与 `silero_vad.onnx` 的下载 URL、文件名校验与解压映射路径，确保 Android APK 打包与 Windows MSI 打包均自动使用最新模型资产。
   - **验收标准**：运行 `build.cmd` 可自动拉取 `2025-09-09` 版 SenseVoice 与 `2023-02-20` 版 Zipformer int8 模型并成功构建 Android 与 Windows 产物，双端实测中英混说与热词识别准确率正常生效。
+
+---
+
+## 阶段五：离线语音零延迟优化（2026-12-25）
+
+参考方案：`docs/Conime_Voice_Zero_Latency_Optimization.md`。
+
+- [x] **T14: 启动预加载/常驻/静音预热与 Android mmap 加载**
+  - **目标文件**：`rust/conime-voice/src/engine.rs`、`rust/conime-tray/src/main.rs`、`rust/conime-voice/tests/voice_daemon.rs`、`app/src/main/java/com/conime/ime/ConimeImeService.kt`、`app/src/main/java/com/conime/ime/voice/VoiceInputController.kt`、`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`app/build.gradle`
+  - **具体要求**：
+    - Windows：取消生产环境 120 秒空闲释放（`DaemonConfig.unload_after_idle = None`，测试可用 `Some` 验证），托盘启动且语音开启时预加载，关闭语音时释放；模型加载后执行 0.5 秒静音 VAD/流式/定稿全链路预热；托盘进程最佳努力调用 `SetProcessWorkingSetSize(512 MB, 1 GB)` 降低工作集被裁剪概率。
+    - Android：移除键盘收起后的 2 分钟释放定时器；IME 服务启动且语音开启即预加载（不放宽麦克风预卷时机）；`.onnx` 加入 `noCompress`，首次/版本升级时释放到 `filesDir/asr_models`（tmp + fsync + 原子重命名 + 版本标记），以绝对路径加载触发 ORT mmap，失败回退 AssetManager；加载后执行 0.5 秒静音预热；关闭语音或服务销毁时释放模型。
+  - **验收标准**：`cargo test -p conime-voice`（12 单元 + 5 集成）通过；`cargo check -p conime-tray --tests` 通过；Android `gradlew :app:compileDebugKotlin` / `:app:assembleRelease` 通过；预加载测试验证首次会话复用已加载模型且禁用语音后释放。
+
+- [ ] **T15: 后续项：Android mlock 与 ORT 优化图缓存**
+  - **目标文件**：待上游/设备验证后确定
+  - **具体要求**：
+    - Android `mlock` 锁定流式模型：sherpa-onnx 2.0.4 内部持有 mmap，公开 API 无法取得地址；需评估 JNI 另行映射锁定及 `RLIMIT_MEMLOCK` 配额，设备实测后再实施。
+    - ONNX Runtime `.opt.onnx` 图优化缓存：sherpa-onnx 2.0.4 的 C-API / Rust 绑定 / Kotlin Config 均未暴露 `optimized_model_filepath` 或 SessionOptions；需等待上游支持、本地补丁或构建期离线导出方案。

@@ -92,7 +92,7 @@
 - 定稿前先由 Silero VAD 提取有效人声片段，纯底噪不会触发误上屏；若没有有效语音则提示「没有听清，请再说一次」。
 - 中文与英文键盘都接受中文、英文及中英混说结果（日文假名、韩文等不支持的文字会被丢弃），键盘语言只影响标点与简繁风格；定稿后还会清理语气词、口吃重复词和多余句末标点。
 - 中文上屏字形跟随设置的简繁模式：简体 / 繁简输出简体，繁体 / 简繁输出繁体；流式临时结果与定稿结果同步转换。
-- 语音识别完全离线，模型内嵌在 `assets/sherpa/`（含 `silero_vad.onnx`）；开启语音后键盘展开时异步预热，键盘收起 2 分钟后释放推理内存；关闭开关会立即取消会话、销毁控制器并释放模型。
+- 语音识别完全离线，模型内嵌在 `assets/sherpa/`（含 `silero_vad.onnx`）；首次启用或版本升级后模型释放到应用私有目录并改用绝对路径加载（ONNX Runtime mmap，失败时回退到 AssetManager），IME 服务创建时即后台预加载并执行 0.5 秒静音全链路推理预热；语音开启期间模型常驻（键盘收起不释放），仅关闭语音开关或服务销毁时取消会话、销毁控制器并释放模型。
 - 录音时显示「正在聆听…」与实时音量；识别中显示「识别中…」；无结果或失败时显示对应提示。
 
 ### 输入类型自适应
@@ -184,7 +184,7 @@ adb shell am start -n com.conime.ime/.SettingsActivity
 app\build\outputs\apk\debug\app-debug.apk
 ```
 
-APK 约 230 MB，仅包含 `arm64-v8a`：其中 sherpa-onnx 原生库约 26 MB，流式双语模型约 43 MB，SenseVoice int8 定稿模型约 228 MB（打包后压缩）。
+APK 约 319 MB（约 304 MiB），仅包含 `arm64-v8a`：其中 sherpa-onnx 原生库约 26 MB，流式双语模型约 43 MB，SenseVoice int8 定稿模型约 228 MB。ONNX 模型以不压缩方式打包（首次启用或版本升级时再复制到应用私有目录用于文件 mmap，约 290 MB），因此 APK 明显大于旧版。
 
 ## 数据来源与再生成
 
@@ -236,7 +236,7 @@ python tools\build_script_data.py  # 若改动了简繁映射
 python tools\build_core_data.py    # 生成 app/src/main/assets/conime_core.bin
 ```
 
-`conime_core.bin` 必须保持不压缩（`app/build.gradle` 中的 `noCompress += ['bin']`），否则无法通过 `AssetFileDescriptor` 直接 mmap，引擎会静默降级为空候选。
+`conime_core.bin` 必须保持不压缩（`app/build.gradle` 中的 `noCompress += ['bin', 'onnx']`），否则无法通过 `AssetFileDescriptor` 直接 mmap，引擎会静默降级为空候选。`.onnx` 同样不压缩，并在首次启用或版本升级时由 `LocalSpeechRecognizer` 安全复制到 `filesDir/asr_models`，再以绝对路径加载触发 ONNX Runtime 文件 mmap（复制失败时回退到 AssetManager）。
 
 ## 语音模型
 
@@ -258,7 +258,7 @@ python tools\build_core_data.py    # 生成 app/src/main/assets/conime_core.bin
 - 字典收录的生僻字若系统字体没有字形，候选里会自动隐藏，避免出现无法辨认的空心方框。
 - 简繁转换按单字映射：一字多形时只取首选写法（如 后/後、面/麵、干/乾/幹、发/髮），不根据词义消歧。
 - 候选显示集按字符收录而非词内判定；极少数异体字（如「苧」「薴」）按 OpenCC 与 CC-CEDICT 证据归类，转换取首选写法。
-- 语音模型仅打包 `arm64-v8a`，APK 约 230 MB；其他 ABI 的设备无法安装语音版本。
+- 语音模型仅打包 `arm64-v8a`，APK 约 319 MB（约 304 MiB），且启用语音后应用私有目录还会保存约 290 MB 的模型副本用于 mmap；其他 ABI 的设备无法安装语音版本。
 - 中英文语音都使用 SenseVoice 定稿；结果会按当前键盘语言过滤，不会把中文识别结果插入英文键盘。
 - 表情页为固定内置列表，不可自定义。
 

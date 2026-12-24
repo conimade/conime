@@ -25,7 +25,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
@@ -54,6 +54,7 @@ static ICON_ADDED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED_MESSAGE: AtomicU64 = AtomicU64::new(0);
 static SETTINGS_CHANGED_MESSAGE: AtomicU64 = AtomicU64::new(0);
 static LAST_OPEN_TICK: AtomicU64 = AtomicU64::new(0);
+static VOICE_WORKING_SET_TUNED: AtomicBool = AtomicBool::new(false);
 static VOICE_HOOK_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 struct VoiceHookState {
@@ -87,6 +88,20 @@ fn right_alt_pressed() -> bool {
     }
 }
 
+/// Keep the tray's resident speech models from being trimmed out of the
+/// working set under normal memory pressure. Best effort only; failure just
+/// leaves the default Windows working-set policy in place.
+fn tune_voice_working_set() {
+    if VOICE_WORKING_SET_TUNED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    const MIN_BYTES: usize = 512 * 1024 * 1024;
+    const MAX_BYTES: usize = 1024 * 1024 * 1024;
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), MIN_BYTES, MAX_BYTES);
+    }
+}
+
 fn reload_voice_hook_settings(notify: bool) {
     let Some(state) = VOICE_HOOK.get() else {
         return;
@@ -98,6 +113,14 @@ fn reload_voice_hook_settings(notify: bool) {
     state.enabled.store(enabled, Ordering::SeqCst);
     if let Ok(mut mode) = state.script_mode.lock() {
         *mode = ScriptMode::parse(&settings.script_mode).unwrap_or(ScriptMode::Traditional);
+    }
+    // Keep the speech models resident while voice input is enabled so the
+    // first hotkey press after boot never waits for model loading.
+    if enabled {
+        tune_voice_working_set();
+        state.sender.preload();
+    } else {
+        state.sender.release_models();
     }
     if notify && (!enabled || previous_hotkey != hotkey) {
         state.held.store(false, Ordering::SeqCst);
@@ -523,6 +546,9 @@ fn main() {
 
         // The voice engine lives inside this tray process (never inside the
         // injected TSF DLL); it talks to the TSF through a named pipe.
+        if config::load_voice_enabled() {
+            tune_voice_working_set();
+        }
         let voice_host = conime_voice::resolve_assets_root()
             .and_then(|root| conime_voice::start_voice_host(&root));
         if let Some(host) = &voice_host {

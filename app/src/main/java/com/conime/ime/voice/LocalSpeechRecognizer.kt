@@ -3,13 +3,16 @@ package com.conime.ime.voice
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.AssetManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import com.conime.ime.BuildConfig
 import com.conime.ime.R
 import com.k2fsa.sherpa.onnx.EndpointConfig
 import com.k2fsa.sherpa.onnx.EndpointRule
@@ -26,6 +29,8 @@ import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.math.log10
 import kotlin.math.max
@@ -72,6 +77,12 @@ class LocalSpeechRecognizer(private val context: Context) {
     private var vadFailed = false
     @Volatile
     private var preparing = false
+    @Volatile
+    private var warmedUp = false
+    @Volatile
+    private var closed = false
+    private var modelRootResolved = false
+    private var modelRoot: File? = null
     private val initLock = Any()
     private val vadLock = Any()
 
@@ -99,13 +110,20 @@ class LocalSpeechRecognizer(private val context: Context) {
 
     /** Start loading models in the background so the first hold is quick. */
     fun prepare() {
-        if (initFailed || preparing) return
+        if (closed || initFailed || preparing) return
         if (online != null && offline != null && (vad != null || vadFailed)) return
         preparing = true
         Thread({
-            ensureOnline()
-            ensureOffline()
-            ensureVad()
+            // Keep preload/warm-up responsive while staying below audio threads.
+            Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND)
+            synchronized(initLock) {
+                if (!closed) {
+                    ensureOnline()
+                    ensureOffline()
+                    ensureVad()
+                    warmUpModelsLocked()
+                }
+            }
             preparing = false
         }, "conime-asr-init").apply {
             isDaemon = true
@@ -164,7 +182,7 @@ class LocalSpeechRecognizer(private val context: Context) {
 
     @Synchronized
     fun start(languageTag: String, traditionalScript: Boolean, callback: Callback): Boolean {
-        if (running) return false
+        if (closed || running) return false
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -239,11 +257,33 @@ class LocalSpeechRecognizer(private val context: Context) {
         }
     }
 
-    /** Drop models to give the memory back while the keyboard is hidden. */
+    /**
+     * Drop models when voice input is disabled or the IME is destroyed.
+     * Release runs off the main thread and waits for any worker still using
+     * the models, so preload or an active recognition can never race with
+     * native release() and tear down models in use.
+     */
     fun release() {
+        closed = true
         cancel()
         stopPreRoll()
-        if (worker?.isAlive == true) return
+        val dyingWorker = worker
+        Thread({
+            if (dyingWorker != null && dyingWorker.isAlive) {
+                try {
+                    dyingWorker.join()
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            releaseModelsNow()
+        }, "conime-asr-release").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun releaseModelsNow() {
         running = false
         synchronized(initLock) {
             try {
@@ -267,6 +307,7 @@ class LocalSpeechRecognizer(private val context: Context) {
             initFailed = false
             vadFailed = false
             preparing = false
+            warmedUp = false
         }
     }
 
@@ -397,12 +438,97 @@ class LocalSpeechRecognizer(private val context: Context) {
         }
     }
 
+    private fun modelBaseLocked(relative: String): String {
+        if (!modelRootResolved) {
+            modelRoot = try {
+                ensureModelFiles(context)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Unable to prepare local model files; using assets", t)
+                null
+            }
+            modelRootResolved = true
+        }
+        val root = modelRoot
+        return if (root != null) File(root, relative).absolutePath else relative
+    }
+
+    private fun modelAssetManagerLocked(): AssetManager? {
+        // Resolve first so a file-backed mmap is preferred over AssetManager.
+        modelBaseLocked(MODEL_DIR)
+        return if (modelRoot == null) context.assets else null
+    }
+
+    private fun ensureReadyForSession(): OnlineRecognizer? = synchronized(initLock) {
+        if (closed) return null
+        val engine = ensureOnline() ?: return null
+        if (!warmedUp) {
+            ensureOffline()
+            ensureVad()
+            warmUpModelsLocked()
+        }
+        engine
+    }
+
+    /** Silent forward pass allocates ONNX Runtime arenas before the first real press. */
+    private fun warmUpModelsLocked() {
+        if (warmedUp || closed) return
+        val silence = FloatArray(SAMPLE_RATE / 2)
+        try {
+            online?.let { engine ->
+                val sample = engine.createStream()
+                try {
+                    sample.acceptWaveform(silence, SAMPLE_RATE)
+                    while (engine.isReady(sample)) engine.decode(sample)
+                    engine.getResult(sample)
+                } finally {
+                    sample.release()
+                }
+            }
+            offline?.let { engine ->
+                val sample = engine.createStream()
+                try {
+                    sample.acceptWaveform(silence, SAMPLE_RATE)
+                    engine.decode(sample)
+                    engine.getResult(sample)
+                } finally {
+                    sample.release()
+                }
+            }
+            vad?.let { engine ->
+                synchronized(vadLock) {
+                    engine.reset()
+                    engine.clear()
+                    // Silero VAD expects fixed windows; forward only complete
+                    // 512-sample frames from the 0.5 s silence buffer.
+                    var offset = 0
+                    while (offset + VAD_WINDOW_SIZE <= silence.size) {
+                        engine.acceptWaveform(silence.copyOfRange(offset, offset + VAD_WINDOW_SIZE))
+                        offset += VAD_WINDOW_SIZE
+                    }
+                    engine.flush()
+                    while (!engine.empty()) engine.pop()
+                    engine.clear()
+                    engine.reset()
+                }
+            }
+            warmedUp = true
+            Log.i(TAG, "speech models warmed up")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Speech model warm-up failed", t)
+        } finally {
+            // Warm-up is an optimisation only; never retry it on every press.
+            warmedUp = true
+        }
+    }
+
     private fun ensureOnline(): OnlineRecognizer? {
         online?.let { return it }
         synchronized(initLock) {
             online?.let { return it }
-            if (initFailed) return null
+            if (closed || initFailed) return null
             return try {
+                val base = modelBaseLocked(MODEL_DIR)
+                val assetManager = modelAssetManagerLocked()
                 val config = OnlineRecognizerConfig().apply {
                     featConfig = FeatureConfig().apply {
                         sampleRate = SAMPLE_RATE
@@ -410,11 +536,11 @@ class LocalSpeechRecognizer(private val context: Context) {
                     }
                     modelConfig = OnlineModelConfig().apply {
                         transducer = OnlineTransducerModelConfig().apply {
-                            encoder = "$MODEL_DIR/encoder.int8.onnx"
-                            decoder = "$MODEL_DIR/decoder.int8.onnx"
-                            joiner = "$MODEL_DIR/joiner.int8.onnx"
+                            encoder = "$base/encoder.int8.onnx"
+                            decoder = "$base/decoder.int8.onnx"
+                            joiner = "$base/joiner.int8.onnx"
                         }
-                        tokens = "$MODEL_DIR/tokens.txt"
+                        tokens = "$base/tokens.txt"
                         numThreads = 2
                         debug = false
                         provider = "cpu"
@@ -426,7 +552,7 @@ class LocalSpeechRecognizer(private val context: Context) {
                         rule1 = EndpointRule(false, PAUSE_SECONDS, 0f)
                     }
                 }
-                OnlineRecognizer(context.assets, config).also {
+                OnlineRecognizer(assetManager, config).also {
                     online = it
                     Log.i(TAG, "streaming model ready")
                 }
@@ -442,8 +568,10 @@ class LocalSpeechRecognizer(private val context: Context) {
         offline?.let { return it }
         synchronized(initLock) {
             offline?.let { return it }
-            if (initFailed) return null
+            if (closed || initFailed) return null
             return try {
+                val base = modelBaseLocked(SENSE_DIR)
+                val assetManager = modelAssetManagerLocked()
                 val config = OfflineRecognizerConfig().apply {
                     featConfig = FeatureConfig().apply {
                         sampleRate = SAMPLE_RATE
@@ -451,20 +579,20 @@ class LocalSpeechRecognizer(private val context: Context) {
                     }
                     modelConfig = OfflineModelConfig().apply {
                         senseVoice = OfflineSenseVoiceModelConfig().apply {
-                            model = "$SENSE_DIR/model.int8.onnx"
+                            model = "$base/model.int8.onnx"
                             // Auto-detect, then VoiceText.languageAccepted()
                             // accepts Chinese, English and mixed speech.
                             language = "auto"
                             useInverseTextNormalization = true
                         }
-                        tokens = "$SENSE_DIR/tokens.txt"
+                        tokens = "$base/tokens.txt"
                         numThreads = 2
                         debug = false
                         provider = "cpu"
                         modelType = "sense_voice"
                     }
                 }
-                OfflineRecognizer(context.assets, config).also {
+                OfflineRecognizer(assetManager, config).also {
                     offline = it
                     Log.i(TAG, "SenseVoice model ready")
                 }
@@ -480,11 +608,13 @@ class LocalSpeechRecognizer(private val context: Context) {
         vad?.let { return it }
         synchronized(initLock) {
             vad?.let { return it }
-            if (vadFailed) return null
+            if (closed || vadFailed) return null
             return try {
+                val base = modelBaseLocked(MODEL_DIR)
+                val assetManager = modelAssetManagerLocked()
                 val config = VadModelConfig().apply {
                     sileroVadModelConfig = SileroVadModelConfig().apply {
-                        model = "$MODEL_DIR/silero_vad.onnx"
+                        model = "$base/silero_vad.onnx"
                         threshold = 0.5f
                         minSilenceDuration = 0.5f
                         minSpeechDuration = 0.2f
@@ -495,7 +625,7 @@ class LocalSpeechRecognizer(private val context: Context) {
                     provider = "cpu"
                     debug = false
                 }
-                Vad(context.assets, config).also {
+                Vad(assetManager, config).also {
                     vad = it
                     Log.i(TAG, "Silero VAD ready")
                 }
@@ -517,7 +647,7 @@ class LocalSpeechRecognizer(private val context: Context) {
         // Chinese and English on either keyboard.
         val chinese = languageTag.startsWith("zh")
         val traditional = traditionalScript
-        val engine = ensureOnline()
+        val engine = ensureReadyForSession()
         if (engine == null) {
             finishWorker(session)
             postIfActive(session) {
@@ -965,5 +1095,73 @@ class LocalSpeechRecognizer(private val context: Context) {
         private const val VAD_WINDOW_SIZE = 512
         private const val PAUSE_SECONDS = 1.2f
         private const val SPEECH_DB = -50.0
+
+        private val MODEL_FILES = arrayOf(
+            "sherpa/encoder.int8.onnx",
+            "sherpa/decoder.int8.onnx",
+            "sherpa/joiner.int8.onnx",
+            "sherpa/tokens.txt",
+            "sherpa/silero_vad.onnx",
+            "sherpa/sensevoice/model.int8.onnx",
+            "sherpa/sensevoice/tokens.txt",
+        )
+        private const val MODEL_ROOT_NAME = "asr_models"
+        private const val MODEL_VERSION_FILE = ".models_version"
+
+        /**
+         * Copy the packaged models once per app version into internal storage
+         * so sherpa-onnx opens them by absolute path (mmap) instead of reading
+         * the whole asset stream into heap. Every file is written to a .tmp,
+         * fsynced and atomically renamed; the version marker is written last.
+         */
+        @Synchronized
+        private fun ensureModelFiles(context: Context): File? {
+            val root = File(context.filesDir, MODEL_ROOT_NAME)
+            val marker = File(root, MODEL_VERSION_FILE)
+            val expected = BuildConfig.VERSION_CODE.toString()
+            val complete = MODEL_FILES.all { relative ->
+                val file = File(root, relative)
+                file.isFile && file.length() > 0
+            }
+            if (complete && marker.isFile && marker.readText().trim() == expected) {
+                return root
+            }
+            val assets = context.assets
+            for (relative in MODEL_FILES) {
+                val target = File(root, relative)
+                target.parentFile?.mkdirs()
+                val temp = File(target.parentFile, target.name + ".tmp")
+                try {
+                    assets.open(relative).use { input ->
+                        FileOutputStream(temp).use { output ->
+                            input.copyTo(output, 64 * 1024)
+                            output.flush()
+                            output.fd.sync()
+                        }
+                    }
+                    if (!temp.renameTo(target)) {
+                        throw IllegalStateException("Unable to move model into place: $relative")
+                    }
+                } catch (t: Throwable) {
+                    temp.delete()
+                    throw t
+                }
+            }
+            if (!MODEL_FILES.all { File(root, it).let { f -> f.isFile && f.length() > 0 } }) {
+                throw IllegalStateException("Local model copy is incomplete")
+            }
+            val markerTemp = File(root, MODEL_VERSION_FILE + ".tmp")
+            FileOutputStream(markerTemp).use { output ->
+                output.write(expected.toByteArray(Charsets.UTF_8))
+                output.flush()
+                output.fd.sync()
+            }
+            if (!markerTemp.renameTo(marker)) {
+                markerTemp.delete()
+                throw IllegalStateException("Unable to finalize model version marker")
+            }
+            Log.i(TAG, "extracted speech models for version $expected")
+            return root
+        }
     }
 }

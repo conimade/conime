@@ -115,8 +115,8 @@
 
 ### 本地离线语音输入
 
-- 在“Conime 设置”中勾选“启用本地离线语音输入”并选择快捷键后生效（默认右 Alt，可选右 Ctrl / F2 / F3）；关闭时不会拦截热键，也不会启动录音或加载语音模型。
-- 热键与语音守护逻辑位于 `conime_tray.exe`：托盘通过全局低级键盘钩子（`WH_KEYBOARD_LL`）识别并吞掉热键按下、自动连发与松开事件，仅当语音开关开启且存在已聚焦的 Conime TSF 客户端时触发；Tray 在独立进程中维护 300 ms 预卷/尾音缓冲、Silero VAD、流式 Zipformer 与 SenseVoice 推理以及 2 分钟空闲释放，TSF 宿主 DLL 内不加载模型。
+- 在“Conime 设置”中勾选“启用本地离线语音输入”并选择快捷键后生效（默认右 Alt，可选右 Ctrl / F2 / F3）；关闭时不会拦截热键，也不会启动录音或加载语音模型，并会释放已常驻的语音模型；开启后托盘启动即后台预加载并保持模型常驻。
+- 热键与语音守护逻辑位于 `conime_tray.exe`：托盘通过全局低级键盘钩子（`WH_KEYBOARD_LL`）识别并吞掉热键按下、自动连发与松开事件，仅当语音开关开启且存在已聚焦的 Conime TSF 客户端时触发；Tray 在独立进程中维护 300 ms 预卷/尾音缓冲、Silero VAD、流式 Zipformer 与 SenseVoice 推理，加载后执行 0.5 秒静音推理预热并将工作集配额提升为 512 MB–1 GB（最佳努力），语音开启期间模型常驻、不设空闲释放，关闭语音开关时释放；TSF 宿主 DLL 内不加载模型。
 - 按住热键开始录音时，输入光标附近显示胶囊浮层并切换为「正在聆听…」，松手后立即切换为「识别中…」；流式结果通过 TSF `ITfComposition` 以虚线组合文本实时预览，定稿后替换并提交上屏；无有效语音或失败时显示提示并自动隐藏。浮层会随当前输入光标移动，失焦、取消或切换设置时立即取消录音并清理组合。
 - 现有右 Ctrl、F2/F3 及普通 Alt / AltGr / 菜单操作不受影响；语音管道安全描述符同时允许当前用户与 AppContainer（`S-1-15-2-1`）。详细架构见 [../docs/windows-voice-architecture.md](../docs/windows-voice-architecture.md)。
 
@@ -307,7 +307,7 @@ rust/
   conime-tray/                通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）、全局 WH_KEYBOARD_LL 语音热键钩子、
                               离线语音守护进程宿主（命名管道服务端）
   conime-voice/               离线语音引擎：cpal 采集、16kHz 重采样、前后 300ms 环形缓冲、Silero VAD、
-                              Zipformer 流式预览、SenseVoice 定稿与文本后处理、懒加载/空闲释放
+                              Zipformer 流式预览、SenseVoice 定稿与文本后处理、启动预加载/静音预热/常驻（禁用时释放）
   conime-voice-protocol/      命名管道协议：Command/Event 编解码、服务端/客户端、AppContainer 允许的安全描述符
   conime-win-tests/           自动化测试二进制：engine_tests（引擎/设置/UI 行为）与 com_smoke（COM/ABI 冒烟）
 windows/
@@ -341,6 +341,7 @@ windows/
 
 已在本机（Windows 10/11 内核 10.0.26300，非管理员会话）完成：
 
+- **未发布（离线语音零延迟优化）**：`windows\build.ps1 -Test` 通过：Rust x64 Release 构建无错误，`conime-voice` 12 项单元 + 5 项集成测试（含启动预加载常驻/禁用释放与首次会话复用预加载模型）、全部工作区测试、`engine_tests` 与 `com_smoke` 全部通过；Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 通过。
 - **v1.2.5**：`build.cmd 2` / `windows\package_msi.ps1 -Test` 构建与全部 Rust 单元/集成测试、`engine_tests`、`com_smoke` 通过，生成 `Conime-1.2.5-x64.msi`；Windows 11 记事本实测右 Alt 开始录音、胶囊切换「正在聆听…」→「识别中…」、流式组合预览、定稿提交、失焦取消与胶囊跟随输入光标正常；F2 / 右 Ctrl / 普通 Alt 与 AltGr 未受影响；设置页显示 `版本 v1.2.5`。
 - **v1.2.4**：`windows\build.ps1 -Test`：Cargo/Rust x64 Release 构建通过，无编译警告；`engine_tests` 与 `com_smoke` 全部通过，产物不依赖 `VCRUNTIME140.dll` / `MSVCP*.dll`。
 - MSI 验证：`windows\package_msi.ps1 -NoBuild -Version 1.2.4` 生成 `Conime-1.2.4-x64.msi`，MSI 元数据 `ProductVersion=1.2.4`、内嵌文件与版本化实现 DLL 哈希名一致，`msiexec /a` 管理安装解包内容完整；相同 WiX 定义的 `1.2.0` 包已在管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中仅 `zh-Hans-CN` 出现一个 Conime 简体配置（旧版 `zh-Hant-TW`/`0x0404` 残留会被自动清理），开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。

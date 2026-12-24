@@ -52,9 +52,10 @@ class ConimeImeService : InputMethodService(),
             PREF_VOICE_INPUT -> handler.post {
                 readVoicePreference()
                 if (voiceEnabled) {
-                    // Turning voice on starts loading and pre-roll only when the
-                    // keyboard is already visible; otherwise onStartInputView does.
-                    if (isInputViewShown) ensureVoice().warmUp()
+                    // Keep the models resident as soon as voice input is enabled;
+                    // start microphone pre-roll only when the keyboard is visible.
+                    val controller = ensureVoice()
+                    if (isInputViewShown) controller.warmUp() else controller.preload()
                     if (::host.isInitialized) host.setHint(hintForMode())
                 } else {
                     cancelVoiceSession()
@@ -96,19 +97,17 @@ class ConimeImeService : InputMethodService(),
     private var voicePartial = ""
     private var voiceComposing = false
 
-    private val releaseVoiceEngines = Runnable {
-        if (!voiceBusy && !voiceListening) voice?.releaseEngines()
-    }
-
     private val ic: InputConnection?
         get() = currentInputConnection
 
     override fun onCreate() {
         super.onCreate()
         // The speech model is only created when the user enables voice input;
-        // the default keyboard costs no ASR memory or CPU.
+        // the default keyboard costs no ASR memory or CPU. Once enabled, it is
+        // preloaded immediately and stays resident while the IME lives.
         readScript()
         settingsPrefs.registerOnSharedPreferenceChangeListener(settingsListener)
+        if (voiceEnabled) ensureVoice().preload()
     }
 
     override fun onCreateInputView(): View {
@@ -132,7 +131,6 @@ class ConimeImeService : InputMethodService(),
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         if (!::host.isInitialized) return
-        handler.removeCallbacks(releaseVoiceEngines)
         if (voiceEnabled) ensureVoice().warmUp()
         readScript()
         enterIcon = resolveEnterIcon(info)
@@ -149,7 +147,6 @@ class ConimeImeService : InputMethodService(),
         cancelVoiceSession()
         voice?.stopPreRoll()
         resetComposingState()
-        handler.postDelayed(releaseVoiceEngines, VOICE_IDLE_RELEASE_MS)
         super.onFinishInputView(finishingInput)
     }
 
@@ -958,7 +955,6 @@ class ConimeImeService : InputMethodService(),
 
     private companion object {
         const val PREF_VOICE_INPUT = "voice_input"
-        const val VOICE_IDLE_RELEASE_MS = 120_000L
         const val VOICE_MIN_HOLD_MS = 250L
     }
 }

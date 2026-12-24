@@ -57,22 +57,25 @@ class VoiceInputController(
     }
 
     /**
+     * Load the speech models in the background and keep them resident while
+     * voice input stays enabled, so the first long-press is always instant.
+     * No microphone capture is started here.
+     */
+    fun preload() {
+        local.prepare()
+    }
+
+    /**
      * Preload the models and start the 300 ms pre-roll ring buffer when the
      * keyboard appears and voice input is enabled.
      */
     fun warmUp() {
-        local.prepare()
+        preload()
         local.startPreRoll()
     }
 
     /** Stop microphone capture and wipe the pre-roll buffer when the keyboard hides. */
     fun stopPreRoll() = local.stopPreRoll()
-
-    /** Give the model memory back after the keyboard has been hidden for a while. */
-    fun releaseEngines() {
-        if (running) return
-        local.release()
-    }
 
     fun start(languageTag: String, traditionalScript: Boolean = false): Boolean {
         if (running) return false

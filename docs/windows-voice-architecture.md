@@ -10,7 +10,7 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 
 最佳实践：守护进程 + 命名管道（IPC）解耦
 
-• 语音守护进程（conime-tray）：复用项目现有的后台单实例通知区域托盘进程，嵌入 conime-voice 模块，统一负责麦克风采集、前后 300ms 环形缓冲管理、Silero VAD 有效人声检测、模型生命周期管理（懒加载与闲置释放）、流式/离线双阶段推理以及文本后处理。
+• 语音守护进程（conime-tray）：复用项目现有的后台单实例通知区域托盘进程，嵌入 conime-voice 模块，统一负责麦克风采集、前后 300ms 环形缓冲管理、Silero VAD 有效人声检测、模型生命周期管理（启动预加载、静音预热与常驻内存，关闭语音输入时释放）、流式/离线双阶段推理以及文本后处理。
 • TSF 宿主端（conime-tsf-impl + conime-ui）：负责通过命名管道同步焦点、保留热键兜底判定、在输入光标附近绘制轻量级录音状态胶囊浮层，并将接收到的临时预览或定稿文本写入 TSF 编辑上下文（ITfContext）；全局热键钩子（WH_KEYBOARD_LL）由 conime-tray 统一持有。
 
 数据流向
@@ -64,7 +64,7 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 • 双模型推理与文本后处理管线：
 	• 复用 app/src/main/assets/sherpa/ 目录下的流式双语模型（zipformer-small-bilingual-zh-en int8）与定稿模型（sense-voice-zh-en-ja-ko-yue int8），SenseVoice 初始化 language 参数保持自动检测（"" / "auto"），支持纯中文、纯英文及中英混说。
 	• 定稿结果依次传入 conime_core::clean_voice_text()（剔除停顿处的“嗯、额”等语气词、折叠口吃重复词、保留句中逗号与问号、剥离句末多余句号）以及 conime-core 的简繁转换接口（跟随 Windows 设置中的「简繁四模式」）。
-• 内存按需回收：语音引擎在首次按下热键时懒加载；若连续 2 分钟无语音请求，自动销毁推理实例并释放内存。
+• 启动预加载与常驻：`conime_tray.exe` 启动时若已启用语音输入，立即在后台加载流式 Zipformer、SenseVoice 与 Silero VAD，加载完成后立即执行 0.5 秒静音的 VAD / 流式 / 定稿全链路预热，并最佳努力调用 `SetProcessWorkingSetSize` 将工作集最小/最大配额设为 512 MB / 1 GB，降低后台闲置被裁剪的概率（该 API 设置工作集配额，并非 `VirtualLock` 硬锁页）。启用期间模型常驻内存、不设闲置卸载；仅在用户关闭语音输入或托盘进程退出时释放。
 
 4. 录音状态浮层 UI（rust/conime-ui）
 

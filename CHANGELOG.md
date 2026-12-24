@@ -1,5 +1,26 @@
 # 更新日志
 
+## 未发布 — 2026-12-25
+
+### 改进（离线语音零延迟优化）
+
+- Windows：语音守护进程默认常驻模型（`unload_after_idle: None`），仅在关闭语音输入或托盘退出时释放；托盘启动与设置重新启用时立即后台预加载，加载后对 Silero VAD、流式 Zipformer 与 SenseVoice 执行 0.5 秒静音全链路预热，避免首次真实按键承担模型加载与 ORT 首次执行开销；托盘进程最佳努力调用 `SetProcessWorkingSetSize(512 MB, 1 GB)` 提升工作集配额，降低后台闲置被系统裁剪的概率（非 `VirtualLock` 硬锁页）。
+- Android：移除键盘收起后的 2 分钟闲置释放定时器；IME 服务创建或语音开关开启时即后台预加载模型，键盘展开时才启动 300 ms 麦克风预卷（保持隐私边界），加载后执行 0.5 秒静音在线/离线/VAD 预热；关闭语音开关或 IME 销毁时在后台等待在途推理线程结束，再释放模型，避免主线程阻塞或与原生推理竞态。
+- Android 模型加载：`.onnx` 资源设为 `noCompress`；首次启用或版本升级时将模型释放到 `filesDir/asr_models`（临时文件 + fsync + 原子重命名 + 版本标记，失败自动回退 AssetManager），以绝对路径加载触发 ONNX Runtime 文件 mmap，减少 AssetManager 流式读取与堆内存峰值。
+- 文档：同步更新 `README.md`、`windows/README.md`、`docs/windows-voice-architecture.md` 与 `docs/Conime_Voice_Zero_Latency_Optimization.md` 的模型生命周期与落地状态。
+
+### 已知限制 / 后续项
+
+- Android `mlock` 未实施：模型 mmap 由 sherpa-onnx 内部持有，公开 API 无法取得映射地址，且普通应用 `RLIMIT_MEMLOCK` 通常不足以锁定 43 MB 流式模型，留待设备实测后处理。
+- ONNX Runtime `.opt.onnx` 预优化图缓存未实施：sherpa-onnx 2.0.4 的 C-API / Rust / Kotlin 配置均未暴露 `optimized_model_filepath` 或 SessionOptions，留待上游支持或构建期离线导出方案。
+- 存储代价：`.onnx` 不压缩会增大 APK，首次启用/升级还会在应用私有目录保存约 290 MB 模型副本用于 mmap。
+
+### 验证
+
+- `cargo test --manifest-path Cargo.toml -p conime-voice`：12 项单元测试 + 5 项集成测试全部通过（含新增 `preload_keeps_models_resident_and_first_start_reuses_them`，覆盖启动预加载、常驻复用与禁用释放）。
+- `windows\build.ps1 -Test`：Rust x64 Release 构建通过，全部工作区单元/集成测试、`engine_tests` 与 `com_smoke` 通过。
+- Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 均通过（仅既有弃用警告）；Release APK 318,791,933 字节（约 304 MiB），检查确认 `assets/sherpa/*.onnx` 与 `conime_core.bin` 均以 stored（未压缩）方式打包。
+
 ## v1.2.5 — 2026-12-24
 
 ### 新增

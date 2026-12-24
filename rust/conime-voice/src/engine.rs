@@ -1,5 +1,6 @@
 //! Windows voice daemon: microphone capture, streaming Zipformer previews,
-//! Silero VAD, SenseVoice finalisation, lazily loaded models and idle release.
+//! Silero VAD, SenseVoice finalisation, startup model preloading and resident
+//! model retention while voice input remains enabled.
 //!
 //! This module is linked only into `conime-tray`; the TSF implementation DLL
 //! talks to it through the named pipe in `conime-voice-protocol`.
@@ -29,7 +30,6 @@ use crate::audio_frontend::{
     VOICE_SAMPLE_RATE,
 };
 
-pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const LOOP_TICK: Duration = Duration::from_millis(5);
 const LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(60);
 
@@ -56,7 +56,9 @@ impl ModelStats {
 
 pub struct DaemonConfig {
     pub assets_root: PathBuf,
-    pub idle_timeout: Duration,
+    /// `None` keeps the loaded models resident for the daemon's whole life;
+    /// `Some` is only used by tests to exercise explicit idle release.
+    pub unload_after_idle: Option<Duration>,
     pub audio: AudioBackend,
     /// Dynamic enable flag; settings can be toggled while the tray lives.
     pub enabled: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -66,7 +68,7 @@ impl DaemonConfig {
     pub fn new(assets_root: PathBuf, audio: AudioBackend) -> Self {
         Self {
             assets_root,
-            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            unload_after_idle: None,
             audio,
             enabled: Arc::new(|| true),
         }
@@ -98,10 +100,22 @@ impl DaemonSender {
     pub fn focus(&self, focused: bool) -> bool {
         self.send_command(Command::Focus(focused))
     }
+
+    /// Load the speech models ahead of the first hotkey press.
+    pub fn preload(&self) -> bool {
+        self.tx.send(DaemonMsg::Preload).is_ok()
+    }
+
+    /// Release resident models (used when voice input is disabled).
+    pub fn release_models(&self) -> bool {
+        self.tx.send(DaemonMsg::ReleaseModels).is_ok()
+    }
 }
 
 enum DaemonMsg {
     Command(Command),
+    Preload,
+    ReleaseModels,
     FinalReady {
         generation: u64,
         result: Result<String, VoiceError>,
@@ -216,12 +230,55 @@ impl RecognizerSet {
         let offline = OfflineRecognizer::create(&offline_config)?;
 
         let vad = create_vad(&sherpa).map(Mutex::new);
-        Some(Self {
+        let set = Self {
             online,
             offline,
             vad,
-        })
+        };
+        warm_up_models(&set);
+        Some(set)
     }
+}
+
+/// Run one silent pass through every model right after loading so ONNX
+/// Runtime allocates its arenas and initialises worker threads before the
+/// user's first hotkey press.
+fn warm_up_models(models: &RecognizerSet) {
+    let silence = vec![0.0f32; VOICE_SAMPLE_RATE as usize / 2];
+
+    let online_stream = models.online.create_stream();
+    online_stream.accept_waveform(VOICE_SAMPLE_RATE as i32, &silence);
+    while models.online.is_ready(&online_stream) {
+        models.online.decode(&online_stream);
+    }
+    let _ = models.online.get_result(&online_stream);
+    let offline_stream = models.offline.create_stream();
+    offline_stream.accept_waveform(VOICE_SAMPLE_RATE as i32, &silence);
+    models.offline.decode(&offline_stream);
+    let _ = offline_stream.get_result();
+    if let Some(vad) = models.vad.as_ref() {
+        let detector = vad.lock().unwrap_or_else(|e| e.into_inner());
+        detector.reset();
+        // Silero VAD expects fixed 512-sample windows; forward only complete
+        // frames from the 0.5 s silence buffer.
+        let full_windows = silence.len() / 512 * 512;
+        for chunk in silence[..full_windows].chunks(512) {
+            detector.accept_waveform(chunk);
+        }
+        detector.flush();
+        while detector.front().is_some() {
+            detector.pop();
+        }
+        detector.clear();
+        detector.reset();
+    }
+}
+
+fn load_recognizer_set(root: &Path, stats: &ModelStats) -> Option<Arc<RecognizerSet>> {
+    let set = Arc::new(RecognizerSet::load(root)?);
+    stats.loaded.store(true, Ordering::SeqCst);
+    stats.load_count.fetch_add(1, Ordering::SeqCst);
+    Some(set)
 }
 
 fn create_vad(sherpa: &Path) -> Option<VoiceActivityDetector> {
@@ -347,17 +404,23 @@ pub fn start_voice_host(assets_root: &Path) -> Option<VoiceHost> {
     let ime_active_pipe = ime_active.clone();
     let focused_clients = Arc::new(Mutex::new(HashSet::<u64>::new()));
     let focused_pipe = focused_clients.clone();
+    let preload_at_start = conime_config::load_voice_enabled();
     let config = DaemonConfig {
         assets_root: assets_root.to_path_buf(),
-        idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        // Voice input is latency sensitive: keep the models in RAM instead of
+        // unloading them after an idle period.
+        unload_after_idle: None,
         audio: AudioBackend::Microphone,
-        enabled: Arc::new(|| conime_config::load_voice_enabled()),
+        enabled: Arc::new(conime_config::load_voice_enabled),
     };
     let daemon = VoiceDaemon::spawn(config, move |event| {
         if let Some(server) = sink_anchor.get() {
             server.broadcast(&event);
         }
     });
+    if preload_at_start {
+        daemon.sender().preload();
+    }
     let sender = daemon.sender();
     let server = PipeServer::start_with_events(DEFAULT_PIPE_NAME, move |event| {
         let mut set = focused_pipe.lock().unwrap_or_else(|e| e.into_inner());
@@ -694,6 +757,7 @@ fn run_daemon(
     let mut armed = false;
     let mut pipeline = VoiceCapturePipeline::new();
     let mut models: Option<Arc<RecognizerSet>> = None;
+    let mut release_requested = false;
     let mut last_use = Instant::now();
     let mut active: Option<ActiveSession> = None;
     let mut pending_final: Option<u64> = None;
@@ -815,6 +879,15 @@ fn run_daemon(
                     stop_capture(&mut capture, &mut capture_running);
                     break 'main;
                 }
+                DaemonMsg::Preload => {
+                    release_requested = false;
+                    if (config.enabled)() && models.is_none() {
+                        models = load_recognizer_set(&config.assets_root, &stats);
+                    }
+                }
+                DaemonMsg::ReleaseModels => {
+                    release_requested = true;
+                }
                 DaemonMsg::FinalReady {
                     generation: done_generation,
                     result,
@@ -871,6 +944,7 @@ fn run_daemon(
                             emit(VoiceEvent::State(VoiceState::Idle));
                             continue;
                         }
+                        release_requested = false;
                         if active.is_some() || pending_final.is_some() {
                             emit(VoiceEvent::Error(VoiceError::Busy));
                             continue;
@@ -882,12 +956,8 @@ fn run_daemon(
                             continue;
                         }
                         if models.is_none() {
-                            match RecognizerSet::load(&config.assets_root) {
-                                Some(set) => {
-                                    models = Some(Arc::new(set));
-                                    stats.loaded.store(true, Ordering::SeqCst);
-                                    stats.load_count.fetch_add(1, Ordering::SeqCst);
-                                }
+                            match load_recognizer_set(&config.assets_root, &stats) {
+                                Some(set) => models = Some(set),
                                 None => {
                                     emit(VoiceEvent::Error(VoiceError::ModelUnavailable));
                                     emit(VoiceEvent::State(VoiceState::Idle));
@@ -991,13 +1061,18 @@ fn run_daemon(
             }
         }
 
+        let idle_expired = config
+            .unload_after_idle
+            .map(|timeout| last_use.elapsed() >= timeout)
+            .unwrap_or(false);
         if models.is_some()
             && active.is_none()
             && pending_final.is_none()
             && final_in_flight == 0
-            && last_use.elapsed() >= config.idle_timeout
+            && (release_requested || idle_expired)
         {
             models = None;
+            release_requested = false;
             stats.loaded.store(false, Ordering::SeqCst);
             stats.unload_count.fetch_add(1, Ordering::SeqCst);
             join_finished(&mut final_handles);
@@ -1036,8 +1111,12 @@ mod tests {
     }
 
     #[test]
-    fn default_idle_timeout_is_two_minutes() {
-        assert_eq!(DEFAULT_IDLE_TIMEOUT, Duration::from_secs(120));
+    fn daemon_config_keeps_models_resident_by_default() {
+        let config = DaemonConfig::new(
+            PathBuf::from("assets"),
+            AudioBackend::Simulated(crate::audio_capture::SimulatedAudio::new()),
+        );
+        assert!(config.unload_after_idle.is_none());
     }
 
     #[test]

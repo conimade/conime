@@ -28,8 +28,10 @@ android {
     }
 
     androidResources {
-        // The core dictionary is mmapped straight out of the APK.
-        noCompress += ['bin']
+        // The core dictionary is mmapped straight out of the APK; ONNX models
+        // are stored uncompressed and copied once to filesDir for file-backed
+        // mmap loading instead of AssetManager heap reads.
+        noCompress += ['bin', 'onnx']
     }
 
     buildTypes {

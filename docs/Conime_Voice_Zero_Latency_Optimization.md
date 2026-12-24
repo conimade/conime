@@ -128,10 +128,18 @@ fun warmUpRecognizer() {
 ## 5. 推荐落地实施步骤（可直接纳入 `TASKS.md`）
 
 * **阶段一（零延迟核心改造，收益最高）**：
-  * [ ] 移除 Android 端收起键盘 2 分钟后卸载语音模型的定时任务，改为 `ConimeImeService.onCreate()` 后台高优先级初始化。
-  * [ ] 双端在模型加载完毕后立即执行 `warmUpRecognizer()` 0.5 秒静音假推理预热。
+  * [x] 移除 Android 端收起键盘 2 分钟后卸载语音模型的定时任务，改为 `ConimeImeService.onCreate()` 后台初始化；Windows 托盘启动即预加载、禁用语音时才释放。
+  * [x] 双端在模型加载完毕后立即执行 0.5 秒静音假推理预热。
 * **阶段二（内存映射与防换出加固）**：
-  * [ ] Android 端配置 `noCompress += ['onnx']`，将模型释放到 `filesDir` 并改用绝对路径触发底层 `mmap`。
-  * [ ] Windows 端在 `conime-tray` 中集成 `SetProcessWorkingSetSize` 锁住工作集；Android Rust 层对流式模型增加 `mlock` 保护。
+  * [x] Android 端配置 `noCompress += ['onnx']`，将模型释放到 `filesDir/asr_models` 并改用绝对路径触发底层 `mmap`（首次/版本升级时写入临时文件、fsync 后原子重命名，并以版本标记收尾；失败回退 AssetManager）。
+  * [x] Windows 端在 `conime-tray` 中集成 `SetProcessWorkingSetSize`（实际 API 位于 `Win32::System::Threading`）设置工作集最小/最大配额（512 MB / 1 GB，失败忽略）。
+  * [ ] Android `mlock` 保护（未实施：模型 mmap 由 sherpa-onnx 内部持有，公开 API 无法取得映射地址；普通应用 `RLIMIT_MEMLOCK` 配额通常不足以锁定 43 MB 流式模型，需设备实测后另案处理）。
 * **阶段三（极速冷启动优化）**：
-  * [ ] 启用 ONNX Runtime `optimized_model_filepath`（`.opt.onnx`）图优化缓存或构建期离线导出优化图。
+  * [ ] 启用 ONNX Runtime `optimized_model_filepath`（`.opt.onnx`）图优化缓存或构建期离线导出优化图（未实施：sherpa-onnx 2.0.4 的 Rust C-API 绑定与 Kotlin Config 均未暴露 `optimized_model_filepath` / SessionOptions，需上游支持或构建期方案）。
+
+## 6. 本轮落地记录（2026-12-25）
+
+- Android：`ConimeImeService` 移除 `onFinishInputView` 后的 120 秒释放任务；语音开启时 `onCreate()` 与开关变更即预加载，键盘展开时才启动 300 ms 麦克风预卷。`LocalSpeechRecognizer` 在加载后执行在线/离线/VAD 静音预热，关闭语音或服务销毁时置 `closed` 防止继续初始化，并在后台线程等待在途推理结束后释放模型，避免阻塞主线程或与原生推理竞态。
+- Windows：`DaemonConfig` 默认 `unload_after_idle: None`（测试仍可用 `Some` 验证闲置释放）；新增 `Preload` / `ReleaseModels` 守护消息；托盘启动与设置变更触发预加载/释放，并在托盘进程设置工作集配额。服务加载后执行在线/离线/VAD 静音预热。
+- 存储代价：`.onnx` 不再压缩会增大 APK，同时首次启用/升级会在 `filesDir/asr_models` 保存约 290 MB 模型副本用于 mmap；这是“空间换时间”的明确取舍。
+- 验证：`cargo test --manifest-path Cargo.toml -p conime-voice`（12 单元 + 5 集成）通过；`windows\build.ps1 -Test`（Release 构建 + 全部工作区测试 + `engine_tests` + `com_smoke`）通过；Android `:app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 通过；Release APK 318,791,933 字节，确认 `assets/sherpa/*.onnx` 与 `conime_core.bin` 均为 stored（未压缩）打包。
