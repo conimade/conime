@@ -53,3 +53,36 @@ pub fn clear_tested_key(tested: &mut [bool; 256], vk: u32) {
 pub fn clear_all_tested(tested: &mut [bool; 256]) {
     tested.fill(false);
 }
+
+/// Records that `OnTestKeyDown` was invoked for `vk`, regardless of whether it
+/// swallowed the key.
+///
+/// TSF-aware hosts (for example Windows 11 Notepad / WinUI EditControl) call
+/// `ITfKeystrokeMgr::KeyDown` directly and never invoke `OnTestKeyDown`. A
+/// missing swallow flag must therefore not be treated as "host already got
+/// the key" unless `OnTestKeyDown` actually ran for this press.
+pub fn note_tested_key(tested_seen: &mut [bool; 256], vk: u32) {
+    if let Some(flag) = tested_seen.get_mut(vk as usize) {
+        *flag = true;
+    }
+}
+
+/// Consumes the `OnTestKeyDown` invocation record for `vk`.
+pub fn take_tested_key_seen(tested_seen: &mut [bool; 256], vk: u32) -> bool {
+    match tested_seen.get_mut(vk as usize) {
+        Some(flag) => std::mem::replace(flag, false),
+        None => false,
+    }
+}
+
+/// Clears the `OnTestKeyDown` invocation record on key up.
+pub fn clear_tested_key_seen(tested_seen: &mut [bool; 256], vk: u32) {
+    if let Some(flag) = tested_seen.get_mut(vk as usize) {
+        *flag = false;
+    }
+}
+
+/// Clears all `OnTestKeyDown` invocation records on deactivation reset.
+pub fn clear_all_tested_seen(tested_seen: &mut [bool; 256]) {
+    tested_seen.fill(false);
+}

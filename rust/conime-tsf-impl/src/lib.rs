@@ -353,6 +353,7 @@ struct Inner {
     composition_unavailable: bool,
     composition_fail_count: u8,
     tested_key_eaten: [bool; 256],
+    tested_key_seen: [bool; 256],
     pending_context_flush: bool,
     engine: Engine,
     window: CandidateWindow,
@@ -551,6 +552,7 @@ impl Inner {
             composition_unavailable: false,
             composition_fail_count: 0,
             tested_key_eaten: [false; 256],
+            tested_key_seen: [false; 256],
             pending_context_flush: false,
             engine: Engine::new(),
             window: CandidateWindow::new(),
@@ -1654,6 +1656,7 @@ impl Inner {
             *key = false;
         }
         focus_guard::clear_all_tested(&mut self.tested_key_eaten);
+        focus_guard::clear_all_tested_seen(&mut self.tested_key_seen);
         self.last_typing_key_ms = 0;
         self.average_key_interval_ms = 300.0;
         self.voice_phase = VoicePhase::Idle;
@@ -1723,6 +1726,7 @@ impl Inner {
         if !self.active || !self.engine.is_initialized() {
             return S_OK;
         }
+        focus_guard::note_tested_key(&mut self.tested_key_seen, wparam as u32);
         self.ensure_key_context(context);
         let vk = wparam as u32;
         let repeated = (lparam & (1isize << 30)) != 0;
@@ -2056,6 +2060,8 @@ impl Inner {
         }
         self.ensure_key_context(context);
         let vk_num = wparam as u32;
+        let tested_seen = focus_guard::take_tested_key_seen(&mut self.tested_key_seen, vk_num);
+        let tested_eaten = focus_guard::take_tested_key(&mut self.tested_key_eaten, vk_num);
         let repeated = (lparam & (1isize << 30)) != 0;
         self.mode_tracker.key_down(vk_num, repeated);
         if self.is_voice_hotkey(vk_num, lparam) {
@@ -2084,11 +2090,12 @@ impl Inner {
             focus_guard::clear_tested_key(&mut self.tested_key_eaten, vk_num);
             return S_OK;
         }
-        if !is_shift_key(vk_num)
-            && !focus_guard::take_tested_key(&mut self.tested_key_eaten, vk_num)
-        {
-            // OnTestKeyDown did not swallow this key, so the host already
-            // received it. Processing it here would double-insert the input.
+        if tested_seen && !tested_eaten {
+            // OnTestKeyDown ran and passed this key through to the host, so
+            // processing it here would double-insert the input. TSF-aware hosts
+            // that call ITfKeystrokeMgr::KeyDown directly never invoke
+            // OnTestKeyDown, in which case tested_seen is false and the key
+            // is dispatched normally below.
             unsafe { *eaten = 0 };
             return S_OK;
         }
@@ -2191,6 +2198,7 @@ impl Inner {
             self.eaten_keys[vk] = false;
         }
         focus_guard::clear_tested_key(&mut self.tested_key_eaten, vk_num);
+        focus_guard::clear_tested_key_seen(&mut self.tested_key_seen, vk_num);
         let mut released = false;
         if self.active && self.voice_hotkey_held && self.hotkey_matches_release(vk_num, lparam) {
             self.release_voice_hotkey();

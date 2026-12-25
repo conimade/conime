@@ -2005,6 +2005,69 @@ fn main() {
             "key up releases tested key flag after focus/context switch",
             line!(),
         );
+
+        // TSF-aware hosts (Windows 11 Notepad / WinUI EditControl) call
+        // ITfKeystrokeMgr::KeyDown directly without OnTestKeyDown. Only a key
+        // that OnTestKeyDown actually saw and passed through may be suppressed
+        // in OnKeyDown; a missing swallow flag must not discard the key.
+        let mut seen = [false; 256];
+        let mut eaten = [false; 256];
+        check(
+            !focus_guard::take_tested_key_seen(&mut seen, b'1' as u32)
+                && !focus_guard::take_tested_key(&mut eaten, b'1' as u32),
+            "direct OnKeyDown host has no OnTestKeyDown record",
+            line!(),
+        );
+        check(
+            !(focus_guard::take_tested_key_seen(&mut seen, b'1' as u32)
+                && !focus_guard::take_tested_key(&mut eaten, b'1' as u32)),
+            "OnKeyDown processes key when OnTestKeyDown was never invoked",
+            line!(),
+        );
+
+        focus_guard::note_tested_key(&mut seen, b'2' as u32);
+        check(
+            focus_guard::take_tested_key_seen(&mut seen, b'2' as u32)
+                && !focus_guard::take_tested_key(&mut eaten, b'2' as u32),
+            "OnTestKeyDown pass-through suppresses OnKeyDown",
+            line!(),
+        );
+
+        focus_guard::note_tested_key(&mut seen, b'3' as u32);
+        focus_guard::mark_tested_key(&mut eaten, b'3' as u32);
+        check(
+            focus_guard::take_tested_key_seen(&mut seen, b'3' as u32)
+                && focus_guard::take_tested_key(&mut eaten, b'3' as u32),
+            "OnTestKeyDown swallow is consumed by OnKeyDown",
+            line!(),
+        );
+
+        focus_guard::note_tested_key(&mut seen, b'4' as u32);
+        let mut after_focus_switch = seen;
+        check(
+            after_focus_switch[b'4' as usize],
+            "OnTestKeyDown record survives focus/context switch",
+            line!(),
+        );
+        focus_guard::clear_tested_key_seen(&mut seen, b'4' as u32);
+        check(
+            !seen[b'4' as usize],
+            "key up clears OnTestKeyDown record",
+            line!(),
+        );
+        focus_guard::note_tested_key(&mut seen, b'5' as u32);
+        focus_guard::clear_all_tested_seen(&mut seen);
+        check(
+            !seen.iter().any(|&flag| flag),
+            "deactivate reset clears all OnTestKeyDown records",
+            line!(),
+        );
+        focus_guard::note_tested_key(&mut seen, 0x1FF);
+        check(
+            !focus_guard::take_tested_key_seen(&mut seen, 0x1FF),
+            "out-of-range virtual key is ignored by OnTestKeyDown record",
+            line!(),
+        );
     }
 
     let failures = FAILURES.load(Ordering::SeqCst);

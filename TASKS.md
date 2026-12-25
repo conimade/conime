@@ -400,3 +400,10 @@
     - 安装时为 `$INSTDIR` 以及当前用户 `%APPDATA%\Conime\config` 授予 AppContainer/受限应用包只读执行 ACL，保证重启后 Windows 11 沙盒宿主可加载 TSF DLL、字典镜像与配置快照。
     - 在访问 `$APPDATA` 的安装、可选清理与卸载流程前切回 `SetShellVarContext current`，避免因全局上下文把配置目录/清理目标指向 `C:\ProgramData\Conime`。
   - **验收标准**：`windows\package_nsis.ps1 -NoBuild` 编译通过；静默安装后 `HKLM\Software\Conime\IME\ImplementationDll` 指向当前版本化实现 DLL，`$INSTDIR` 与当前用户配置目录含 `ALL APPLICATION PACKAGES` / `ALL RESTRICTED APPLICATION PACKAGES` 的 `(OI)(CI)(RX)` ACL，且 `PendingFileRenameOperations` 不包含指向 `.new` 的替换项；`%APPDATA%\Conime` 保持保留。
+
+- [x] **T22: 修复 Windows 11 记事本等 TSF 感知宿主无法输入中文**
+  - **目标文件**：`rust/conime-tsf-impl/src/focus_guard.rs`、`rust/conime-tsf-impl/src/lib.rs`、`rust/conime-win-tests/src/engine_tests.rs`、`problems/20261226-notepad-chinese-input.md`
+  - **具体要求**：
+    - 区分「`OnTestKeyDown` 已调用并放行」与「宿主直接调用 `ITfKeystrokeMgr::KeyDown`、从未调用 `OnTestKeyDown`」两种路径；只有前者才在 `OnKeyDown` 中抑制该按键，避免记事本等 TSF 感知宿主的所有按键被 `tested_key_eaten` 守卫吞掉。
+    - 新增 `tested_key_seen` 记录并在 `OnTestKeyDown`、`OnKeyDown`、`OnKeyUp` 与 `deactivate` 中维护；保留 T17/T19 的跨焦点/上下文切换语义。
+  - **验收标准**：`windows\build.ps1 -Test` 全部通过；`engine_tests` 覆盖直接 `OnKeyDown`、放行键抑制、吞键消费、跨焦点保留、抬起与停用重置；重新打包安装后 Windows 11 记事本输入 `1` + `Space` / `1U4` + `Space` 可正常上屏汉字，WinForms 输入框不出现重复字符。
