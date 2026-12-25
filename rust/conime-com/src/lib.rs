@@ -28,6 +28,9 @@ pub const TF_ES_SYNC: u32 = 1;
 pub const TF_IAS_QUERYONLY: u32 = 2;
 pub const TF_ANCHOR_END: i32 = 1;
 pub const TF_AE_NONE: i32 = 0;
+pub const TF_LC_CREATE: u32 = 0;
+pub const TF_LC_CHANGE: u32 = 1;
+pub const TF_LC_DESTROY: u32 = 2;
 
 pub const fn guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> GUID {
     GUID {
@@ -51,6 +54,8 @@ pub const IID_ITF_THREADMGR_EVENT_SINK: GUID =
     guid(0xaa80e80e, 0x2021, 0x11d2, [0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e]);
 pub const IID_ITF_COMPOSITION_SINK: GUID =
     guid(0xa781718c, 0x579a, 0x4b15, [0xa2, 0x80, 0x32, 0xb8, 0x57, 0x7a, 0xcc, 0x5e]);
+pub const IID_ITF_TEXT_LAYOUT_SINK: GUID =
+    guid(0x2af2d06a, 0xdd5b, 0x4927, [0xa0, 0xb4, 0x54, 0xf1, 0x9c, 0x91, 0xfa, 0xde]);
 pub const IID_ITF_EDIT_SESSION: GUID =
     guid(0xaa80e803, 0x2021, 0x11d2, [0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e]);
 pub const IID_ITF_THREAD_MGR: GUID =
@@ -367,6 +372,20 @@ pub struct ITfCompositionSinkVtbl {
         this: RawCom,
         ec: TfEditCookie,
         composition: RawCom,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct ITfTextLayoutSinkVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT,
+    pub add_ref: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub release: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub on_layout_change: unsafe extern "system" fn(
+        this: RawCom,
+        context: RawCom,
+        layout_code: u32,
+        view: RawCom,
     ) -> HRESULT,
 }
 

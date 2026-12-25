@@ -28,8 +28,9 @@ use conime_voice_protocol::{
 use voice::VoiceClient;
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
-    BOOL, HMODULE, HWND, LPARAM, RECT, WPARAM, SysAllocString,
+    BOOL, HMODULE, HWND, LPARAM, POINT, RECT, WPARAM, SysAllocString,
 };
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleExW,
@@ -39,8 +40,9 @@ use windows_sys::Win32::System::Variant::{VariantClear, VariantInit, VARIANT, VT
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus, GetKeyState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsWindow, IsWindowVisible,
-    LoadImageW, PostMessageW, GA_ROOT, IMAGE_ICON, LR_SHARED, SM_CXSMICON, SM_CYSMICON,
+    GetAncestor, GetCaretPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsWindow,
+    IsWindowVisible, LoadImageW, PostMessageW, GA_ROOT, IMAGE_ICON, LR_SHARED, SM_CXSMICON,
+    SM_CYSMICON,
 };
 
 const VK_BACK: u32 = 0x08;
@@ -206,12 +208,14 @@ impl EditSession {
 struct ServiceObject {
     impl_vtbl: *const IConimeImplVtbl,
     sink_vtbl: *const ITfCompositionSinkVtbl,
+    layout_vtbl: *const ITfTextLayoutSinkVtbl,
     refs: Cell<u32>,
     dropping: Cell<bool>,
     inner: UnsafeCell<Inner>,
 }
 
 const SINK_OFFSET: usize = std::mem::size_of::<usize>();
+const LAYOUT_SINK_OFFSET: usize = std::mem::size_of::<usize>() * 2;
 
 fn sink_ptr(object: *mut ServiceObject) -> RawCom {
     (object as *mut u8).wrapping_add(SINK_OFFSET) as RawCom
@@ -219,6 +223,14 @@ fn sink_ptr(object: *mut ServiceObject) -> RawCom {
 
 unsafe fn object_from_sink(sink: RawCom) -> *mut ServiceObject {
     (sink as *mut u8).sub(SINK_OFFSET) as *mut ServiceObject
+}
+
+fn layout_sink_ptr(object: *mut ServiceObject) -> RawCom {
+    (object as *mut u8).wrapping_add(LAYOUT_SINK_OFFSET) as RawCom
+}
+
+unsafe fn object_from_layout_sink(sink: RawCom) -> *mut ServiceObject {
+    (sink as *mut u8).sub(LAYOUT_SINK_OFFSET) as *mut ServiceObject
 }
 
 const ITEM_SOURCE_OFFSET: usize = std::mem::size_of::<usize>();
@@ -351,6 +363,8 @@ struct Inner {
     mode_tracker: InputModeTracker,
     stream_queue: Arc<Mutex<VecDeque<CandidateStreamBatch>>>,
     stream_hwnd: Arc<AtomicUsize>,
+    layout_context: RawCom,
+    layout_cookie: u32,
     tray_thread: Option<JoinHandle<()>>,
     prewarm_thread: Option<JoinHandle<()>>,
     voice_phase: VoicePhase,
@@ -365,6 +379,95 @@ struct Inner {
     voice_client: Option<VoiceClient>,
     capsule: VoiceCapsule,
     host_hwnd: HWND,
+}
+
+fn rect_has_extent(rect: &RECT) -> bool {
+    rect.right > rect.left || rect.bottom > rect.top
+}
+
+fn rect_has_area(rect: &RECT) -> bool {
+    rect.right > rect.left && rect.bottom > rect.top
+}
+
+unsafe fn resolve_anchor_rect(
+    context: RawCom,
+    ec: TfEditCookie,
+    range: RawCom,
+    host_hwnd: HWND,
+) -> Option<RECT> {
+    if !context.is_null() {
+        let mut view: RawCom = ptr::null_mut();
+        let hr = {
+            let ctx = &*vtbl_of::<ITfContextVtbl>(context);
+            (ctx.get_active_view)(context, &mut view)
+        };
+        if succeeded(hr) && !view.is_null() {
+            if !range.is_null() {
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                let mut clipped: BOOL = 0;
+                let hr = {
+                    let vt = &*vtbl_of::<ITfContextViewVtbl>(view);
+                    (vt.get_text_ext)(view, ec, range, &mut rect, &mut clipped)
+                };
+                if succeeded(hr) && rect_has_extent(&rect) {
+                    com_release(view);
+                    return Some(rect);
+                }
+            }
+            let mut screen = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let hr = {
+                let vt = &*vtbl_of::<ITfContextViewVtbl>(view);
+                (vt.get_screen_ext)(view, &mut screen)
+            };
+            com_release(view);
+            if succeeded(hr) && rect_has_area(&screen) {
+                return Some(screen);
+            }
+        }
+    }
+
+    let mut point = POINT { x: 0, y: 0 };
+    if GetCaretPos(&mut point) != 0 && (point.x != 0 || point.y != 0) {
+        let target = {
+            let focus = GetFocus();
+            if focus.is_null() {
+                host_hwnd
+            } else {
+                focus
+            }
+        };
+        if !target.is_null() && ClientToScreen(target, &mut point) != 0 {
+            return Some(RECT {
+                left: point.x,
+                top: point.y,
+                right: point.x + 1,
+                bottom: point.y + 1,
+            });
+        }
+    }
+
+    if !host_hwnd.is_null() {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(host_hwnd, &mut rect) != 0 && rect_has_area(&rect) {
+            return Some(rect);
+        }
+    }
+    None
 }
 
 impl Inner {
@@ -403,6 +506,8 @@ impl Inner {
             mode_tracker: InputModeTracker::default(),
             stream_queue: Arc::new(Mutex::new(VecDeque::new())),
             stream_hwnd: Arc::new(AtomicUsize::new(0)),
+            layout_context: ptr::null_mut(),
+            layout_cookie: TF_INVALID_COOKIE,
             tray_thread: None,
             prewarm_thread: None,
             voice_phase: VoicePhase::Idle,
@@ -1073,34 +1178,83 @@ impl Inner {
         self.start_voice_caret_tracking();
     }
 
-    fn refresh_context_from_focus(&mut self) {
-        if self.thread_mgr.is_null() {
-            unsafe { release_slot(&mut self.context) };
+    fn unadvise_layout_sink(&mut self) {
+        let context = self.layout_context;
+        let cookie = self.layout_cookie;
+        self.layout_context = ptr::null_mut();
+        self.layout_cookie = TF_INVALID_COOKIE;
+        if context.is_null() || cookie == TF_INVALID_COOKIE {
             return;
         }
-        let mut document: RawCom = ptr::null_mut();
-        let hr = unsafe {
-            let vt = &*vtbl_of::<ITfThreadMgrVtbl>(self.thread_mgr);
-            (vt.get_focus)(self.thread_mgr, &mut document)
-        };
-        if !succeeded(hr) || document.is_null() {
-            unsafe { release_slot(&mut self.context) };
+        unsafe {
+            if let Ok(source) = com_query_interface(context, &IID_ITF_SOURCE) {
+                let vt = &*vtbl_of::<ITfSourceVtbl>(source);
+                let _ = (vt.unadvise_sink)(source, cookie);
+                com_release(source);
+            }
+        }
+    }
+
+    fn advise_layout_sink(&mut self, context: RawCom) {
+        self.unadvise_layout_sink();
+        if context.is_null() || self.owner.is_null() {
             return;
         }
+        unsafe {
+            let source = match com_query_interface(context, &IID_ITF_SOURCE) {
+                Ok(source) => source,
+                Err(_) => return,
+            };
+            let mut cookie = TF_INVALID_COOKIE;
+            let vt = &*vtbl_of::<ITfSourceVtbl>(source);
+            let hr = (vt.advise_sink)(
+                source,
+                &IID_ITF_TEXT_LAYOUT_SINK,
+                layout_sink_ptr(self.owner),
+                &mut cookie,
+            );
+            com_release(source);
+            if succeeded(hr) && cookie != TF_INVALID_COOKIE {
+                self.layout_context = context;
+                self.layout_cookie = cookie;
+            }
+        }
+    }
+
+    fn refresh_context_from_focus(&mut self) -> bool {
         let mut context: RawCom = ptr::null_mut();
-        let hr2 = unsafe {
-            let vt = &*vtbl_of::<ITfDocumentMgrVtbl>(document);
-            (vt.get_top)(document, &mut context)
-        };
-        unsafe { com_release(document) };
-        if !succeeded(hr2) || context.is_null() {
-            unsafe { release_slot(&mut self.context) };
-            return;
+        if !self.thread_mgr.is_null() {
+            let mut document: RawCom = ptr::null_mut();
+            let hr = unsafe {
+                let vt = &*vtbl_of::<ITfThreadMgrVtbl>(self.thread_mgr);
+                (vt.get_focus)(self.thread_mgr, &mut document)
+            };
+            if succeeded(hr) && !document.is_null() {
+                let hr2 = unsafe {
+                    let vt = &*vtbl_of::<ITfDocumentMgrVtbl>(document);
+                    (vt.get_top)(document, &mut context)
+                };
+                unsafe { com_release(document) };
+                if !succeeded(hr2) || context.is_null() {
+                    context = ptr::null_mut();
+                }
+            }
         }
+        if context == self.context {
+            if !context.is_null() {
+                unsafe { com_release(context) };
+            }
+            return false;
+        }
+        self.unadvise_layout_sink();
         unsafe {
             release_slot(&mut self.context);
             self.context = context;
         }
+        if !self.context.is_null() {
+            self.advise_layout_sink(self.context);
+        }
+        true
     }
 
     fn set_active_context(&mut self, context: RawCom) {
@@ -1110,12 +1264,14 @@ impl Inner {
         self.cancel_pending_long_press();
         self.badge_held_vk = 0;
         self.mode_tracker.reset();
+        self.unadvise_layout_sink();
         unsafe {
             release_slot(&mut self.composition);
             com_add_ref(context);
             release_slot(&mut self.context);
         }
         self.context = context;
+        self.advise_layout_sink(context);
         self.sync_host_window(context);
         self.engine.reset();
         self.anchor = RECT {
@@ -1232,6 +1388,7 @@ impl Inner {
         }
         self.engine.reset();
 
+        self.unadvise_layout_sink();
         unsafe {
             release_slot(&mut self.context);
         }
@@ -1306,6 +1463,10 @@ impl Inner {
             self.engine.reload_script_mode();
             self.engine.reload_symbol_width();
             self.reload_voice_settings();
+            let _ = self.refresh_context_from_focus();
+            if !self.context.is_null() {
+                self.sync_host_window(self.context);
+            }
             self.update_candidate_window();
             self.sync_input_mode_compartment();
             self.notify_langbar();
@@ -1313,8 +1474,20 @@ impl Inner {
         S_OK
     }
 
+    fn ensure_key_context(&mut self, context: RawCom) {
+        if !context.is_null() {
+            self.set_active_context(context);
+        } else {
+            let _ = self.refresh_context_from_focus();
+        }
+        if !self.context.is_null() {
+            self.sync_host_window(self.context);
+        }
+    }
+
     fn on_test_key_down(
         &mut self,
+        context: RawCom,
         wparam: WPARAM,
         lparam: LPARAM,
         eaten: *mut BOOL,
@@ -1326,6 +1499,7 @@ impl Inner {
         if !self.active || !self.engine.is_initialized() {
             return S_OK;
         }
+        self.ensure_key_context(context);
         let vk = wparam as u32;
         let repeated = (lparam & (1isize << 30)) != 0;
         if self.is_voice_hotkey(vk, lparam) {
@@ -1626,6 +1800,7 @@ impl Inner {
         if !self.active || !self.engine.is_initialized() {
             return S_OK;
         }
+        self.ensure_key_context(context);
         let vk_num = wparam as u32;
         let repeated = (lparam & (1isize << 30)) != 0;
         self.mode_tracker.key_down(vk_num, repeated);
@@ -1709,10 +1884,6 @@ impl Inner {
             }
             unsafe { *eaten = 1 };
             return S_OK;
-        }
-
-        if !context.is_null() {
-            self.set_active_context(context);
         }
 
         if self.is_long_press_eligible(&input) {
@@ -1846,11 +2017,15 @@ impl Inner {
             self.commit_pending_edit();
             self.cancel_pending_long_press();
             self.badge_held_vk = 0;
+            self.unadvise_layout_sink();
             unsafe {
                 release_slot(&mut self.composition);
                 release_slot(&mut self.context);
             }
             self.context = context;
+            if !self.context.is_null() {
+                self.advise_layout_sink(self.context);
+            }
             self.engine.reset();
             self.anchor = RECT {
                 left: 0,
@@ -1897,6 +2072,7 @@ impl Inner {
             self.commit_pending_edit();
             self.cancel_pending_long_press();
             self.badge_held_vk = 0;
+            self.unadvise_layout_sink();
             unsafe {
                 release_slot(&mut self.composition);
                 release_slot(&mut self.context);
@@ -2197,9 +2373,6 @@ impl Inner {
 
     fn update_anchor(&mut self, context: RawCom, ec: TfEditCookie) {
         self.has_anchor = false;
-        if context.is_null() {
-            return;
-        }
         let mut range: RawCom = ptr::null_mut();
         if !self.composition.is_null() {
             unsafe {
@@ -2208,7 +2381,7 @@ impl Inner {
             }
         }
         let mut owned_selection_range = false;
-        if range.is_null() {
+        if range.is_null() && !context.is_null() {
             let mut selection = TfSelection::default();
             let mut fetched: u32 = 0;
             let hr = unsafe {
@@ -2229,91 +2402,61 @@ impl Inner {
                 unsafe { com_release(selection.range) };
             }
         }
-        if range.is_null() {
-            return;
+        if let Some(rect) =
+            unsafe { resolve_anchor_rect(context, ec, range, self.host_hwnd) }
+        {
+            self.anchor = rect;
+            self.has_anchor = true;
+            self.capsule.set_anchor(Some(&rect));
         }
-        let mut view: RawCom = ptr::null_mut();
-        let view_hr = unsafe {
-            let ctx = &*vtbl_of::<ITfContextVtbl>(context);
-            (ctx.get_active_view)(context, &mut view)
-        };
-        if succeeded(view_hr) && !view.is_null() {
-            let mut rect = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            let mut clipped: BOOL = 0;
-            let hr = unsafe {
-                let vt = &*vtbl_of::<ITfContextViewVtbl>(view);
-                (vt.get_text_ext)(view, ec, range, &mut rect, &mut clipped)
-            };
-            if succeeded(hr)
-                && (rect.right > rect.left || rect.bottom > rect.top)
-            {
-                self.anchor = rect;
-                self.has_anchor = true;
-            }
-            unsafe { com_release(view) };
-        }
-        if owned_selection_range {
+        if owned_selection_range && !range.is_null() {
             unsafe { com_release(range) };
         }
     }
 
     fn update_live_anchor(&mut self, context: RawCom, ec: TfEditCookie) {
-        if context.is_null() {
-            return;
-        }
         let mut selection = TfSelection::default();
         let mut fetched: u32 = 0;
-        let hr = unsafe {
-            let ctx = &*vtbl_of::<ITfContextVtbl>(context);
-            (ctx.get_selection)(
+        let mut selected = false;
+        if !context.is_null() {
+            let hr = unsafe {
+                let ctx = &*vtbl_of::<ITfContextVtbl>(context);
+                (ctx.get_selection)(
+                    context,
+                    ec,
+                    TF_DEFAULT_SELECTION,
+                    1,
+                    &mut selection,
+                    &mut fetched,
+                )
+            };
+            selected = succeeded(hr) && fetched > 0 && !selection.range.is_null();
+        }
+        if selected {
+            unsafe {
+                let vt = &*vtbl_of::<ITfRangeVtbl>(selection.range);
+                let _ = (vt.collapse)(selection.range, ec, TF_ANCHOR_END);
+            }
+        }
+        if let Some(rect) = unsafe {
+            resolve_anchor_rect(
                 context,
                 ec,
-                TF_DEFAULT_SELECTION,
-                1,
-                &mut selection,
-                &mut fetched,
+                if selected {
+                    selection.range
+                } else {
+                    ptr::null_mut()
+                },
+                self.host_hwnd,
             )
-        };
-        if !succeeded(hr) || fetched == 0 || selection.range.is_null() {
-            if !selection.range.is_null() {
-                unsafe { com_release(selection.range) };
-            }
-            return;
+        } {
+            self.anchor = rect;
+            self.has_anchor = true;
+            self.capsule.set_anchor(Some(&rect));
         }
-        unsafe {
-            let vt = &*vtbl_of::<ITfRangeVtbl>(selection.range);
-            let _ = (vt.collapse)(selection.range, ec, TF_ANCHOR_END);
+        if !selection.range.is_null() {
+            unsafe { com_release(selection.range) };
         }
-        let mut view: RawCom = ptr::null_mut();
-        let view_hr = unsafe {
-            let ctx = &*vtbl_of::<ITfContextVtbl>(context);
-            (ctx.get_active_view)(context, &mut view)
-        };
-        if succeeded(view_hr) && !view.is_null() {
-            let mut rect = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            let mut clipped: BOOL = 0;
-            let hr = unsafe {
-                let vt = &*vtbl_of::<ITfContextViewVtbl>(view);
-                (vt.get_text_ext)(view, ec, selection.range, &mut rect, &mut clipped)
-            };
-            if succeeded(hr) && (rect.right > rect.left || rect.bottom > rect.top) {
-                self.anchor = rect;
-                self.has_anchor = true;
-                self.capsule.set_anchor(Some(&rect));
-            }
-            unsafe { com_release(view) };
-        }
-        unsafe { com_release(selection.range) };
     }
 
     fn record_typing_key(&mut self) {
@@ -2667,6 +2810,32 @@ unsafe fn request_caret_refresh_impl(
     result
 }
 
+unsafe fn request_layout_refresh_impl(
+    service: *mut ServiceObject,
+    context: RawCom,
+    client_id: TfClientId,
+) -> HRESULT {
+    if context.is_null() || client_id == TF_CLIENTID_NULL {
+        return E_FAIL;
+    }
+    let ctx_vt = &*vtbl_of::<ITfContextVtbl>(context);
+    let session = CaretSession::create(service, context);
+    let mut session_result: HRESULT = S_OK;
+    let hr = (ctx_vt.request_edit_session)(
+        context,
+        client_id,
+        session as RawCom,
+        TF_ES_ASYNCDONTCARE | TF_ES_READ,
+        &mut session_result,
+    );
+    com_release(session as RawCom);
+    if succeeded(hr) && !succeeded(session_result) {
+        session_result
+    } else {
+        hr
+    }
+}
+
 // ---------------------------------------------------------------- EditSession vtable
 
 unsafe extern "system" fn edit_session_qi(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT {
@@ -2822,6 +2991,9 @@ unsafe extern "system" fn caret_session_do(this: RawCom, ec: TfEditCookie) -> HR
         if inner.active {
             inner.sync_host_window(context);
             inner.update_live_anchor(context, ec);
+            if inner.engine.get_window_state().visible {
+                inner.update_candidate_window();
+            }
         }
     }
     S_OK
@@ -2897,14 +3069,14 @@ unsafe extern "system" fn impl_on_set_focus(this: RawCom, foreground: BOOL) -> H
 
 unsafe extern "system" fn impl_on_test_key_down(
     this: RawCom,
-    _context: RawCom,
+    context: RawCom,
     wparam: WPARAM,
     lparam: LPARAM,
     eaten: *mut BOOL,
 ) -> HRESULT {
     let object = this as *mut ServiceObject;
     let inner = &mut *(*object).inner.get();
-    inner.on_test_key_down(wparam, lparam, eaten)
+    inner.on_test_key_down(context, wparam, lparam, eaten)
 }
 
 unsafe extern "system" fn impl_on_test_key_up(
@@ -3072,6 +3244,68 @@ static SINK_VTBL: ITfCompositionSinkVtbl = ITfCompositionSinkVtbl {
     add_ref: sink_add_ref,
     release: sink_release,
     on_composition_terminated: sink_on_composition_terminated,
+};
+
+// ---------------------------------------------------------------- ITfTextLayoutSink vtable
+
+unsafe extern "system" fn layout_sink_qi(
+    this: RawCom,
+    riid: *const GUID,
+    ppv: *mut RawCom,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = &*riid;
+    if guid_eq(iid, &IID_IUNKNOWN) || guid_eq(iid, &IID_ITF_TEXT_LAYOUT_SINK) {
+        add_ref_object(object_from_layout_sink(this));
+        *ppv = this;
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn layout_sink_add_ref(this: RawCom) -> u32 {
+    add_ref_object(object_from_layout_sink(this))
+}
+
+unsafe extern "system" fn layout_sink_release(this: RawCom) -> u32 {
+    release_object(object_from_layout_sink(this))
+}
+
+unsafe extern "system" fn layout_sink_on_layout_change(
+    this: RawCom,
+    context: RawCom,
+    layout_code: u32,
+    _view: RawCom,
+) -> HRESULT {
+    let object = object_from_layout_sink(this);
+    let inner = &mut *(*object).inner.get();
+    if !inner.active
+        || context.is_null()
+        || context != inner.context
+        || layout_code == TF_LC_DESTROY
+    {
+        return S_OK;
+    }
+    if inner.engine.buffer().is_empty() && !inner.voice_active() {
+        return S_OK;
+    }
+    let client_id = inner.client_id;
+    let _ = request_layout_refresh_impl(object, context, client_id);
+    S_OK
+}
+
+static LAYOUT_SINK_VTBL: ITfTextLayoutSinkVtbl = ITfTextLayoutSinkVtbl {
+    query_interface: layout_sink_qi,
+    add_ref: layout_sink_add_ref,
+    release: layout_sink_release,
+    on_layout_change: layout_sink_on_layout_change,
 };
 
 // ---------------------------------------------------------------- ITfLangBarItemButton / ITfSource vtable
@@ -3367,6 +3601,7 @@ pub unsafe extern "system" fn ConimeImplCreate(ppv: *mut *mut c_void) -> HRESULT
     let object = Box::into_raw(Box::new(ServiceObject {
         impl_vtbl: &IMPL_VTBL,
         sink_vtbl: &SINK_VTBL,
+        layout_vtbl: &LAYOUT_SINK_VTBL,
         refs: Cell::new(1),
         dropping: Cell::new(false),
         inner: UnsafeCell::new(Inner::new()),
