@@ -1,4 +1,52 @@
-﻿# TASKS.md — Conime Windows 版 UI 进程内收敛与 `CreateWindowInBand` 重构任务清单
+﻿## Bugfix: 语音胶囊跟随输入光标（移除鼠标坐标兜底，对齐 TSF 文本选区）
+
+### 问题描述
+在 Windows 版（`rust/conime-tsf-impl` & `rust/conime-ui`）使用本地离线语音输入时，语音状态/预览胶囊会错误地跟随鼠标指针（`GetCursorPos`），而不是跟随文本输入光标（Caret / TSF Selection）。
+
+### 根因分析
+1. 在刚按下语音热键（尚未写入 `ITfComposition`）或现代应用（Chrome/Edge/Electron/Windows 11 开始菜单）文本排版未就绪时，`ITfContextView::GetTextExt` 可能失败或返回空矩形 `RECT { 0, 0, 0, 0 }`。
+2. 当前 `voice_anchor()` / `refresh_voice_caret()` 或 `VoiceCapsule` 定位逻辑在未拿到有效文本选区矩形时，回退使用了 `GetCursorPos`（鼠标坐标），导致胶囊粘在鼠标旁边。
+3. 收到 `VoiceEvent::Partial(text)` 时，若先算坐标再更新 `ITfComposition`，胶囊无法随最新流式上屏文字向右平滑移动。
+
+---
+
+### 原子化执行任务（T11 – T13）
+
+#### T11: 清理所有语音胶囊定位中的鼠标坐标（`GetCursorPos`）回退
+- **目标文件**:
+  - `rust/conime-tsf-impl/src/lib.rs`
+  - `rust/conime-ui/src/voice_capsule.rs`
+- **执行步骤**:
+  1. 全局检索 `GetCursorPos`，定位语音胶囊锚点计算（`voice_anchor`、`refresh_voice_caret`、`VoiceCapsule::show_*`）中读取鼠标指针坐标的分支并彻底删除。
+  2. 确保 `VoiceCapsule` 在收到 `None` 或全零无效 `RECT` 时，不再内部回退调用 `GetCursorPos`，而是按传入的有效矩形定位（或保持上一帧有效坐标 / 跳过无效重定位）。
+- **验收标准**:
+  - `rg "GetCursorPos" rust/conime-tsf-impl rust/conime-ui` 不再出现在任何语音胶囊定位路径中。
+
+#### T12: 实现纯文本光标/输入框向的四级锚点优先级链
+- **目标文件**:
+  - `rust/conime-tsf-impl/src/lib.rs`
+- **执行步骤**:
+  1. 在 `refresh_voice_caret()` 发起的只读编辑会话（`TF_ES_READ | TF_ES_SYNC`）中，按以下严格优先级计算锚点矩形（跳过全零 `RECT`）：
+     - **Priority 1 (TSF 精确选区/组合矩形)**: 若存在活跃 `composition`，取其范围的 `ITfContextView::GetTextExt`；否则通过 `ITfContext::GetSelection` 获取当前折叠插入点 `sel.range` 并调用 `GetTextExt`（注意 `com_release` 释放 `sel.range`）。
+     - **Priority 2 (Win32 线程物理插入符)**: 若 `GetTextExt` 失败或返回空矩形，调用 `GetGUIThreadInfo` 获取 `hwndCaret` 与 `rcCaret`，并通过 `ClientToScreen` 转换为屏幕坐标。
+     - **Priority 3 (文本框屏幕边界)**: 若现代应用（浏览器/开始菜单）返回 `TF_E_NOLAYOUT` 导致前两步无效，调用 `ITfContextView::GetScreenExt` 获取整个输入框屏幕矩形作为锚点基准。
+     - **Priority 4 (宿主窗口安全区)**: 若以上均无效且 `self.host_hwnd` 有效，使用 `GetWindowRect(self.host_hwnd)`，将锚点置于宿主窗口底部中央上方。
+  2. 更新 `voice_anchor()` 直接消费上述四级链路产出的有效 `RECT`。
+- **验收标准**:
+  - 在记事本、VS Code、Edge/Chrome 地址栏、Windows 11 开始菜单搜索框中将鼠标移至屏幕角落后按住语音快捷键，语音胶囊均准确出现在文本插入符附近或输入框边缘，完全不随鼠标移动。
+
+#### T13: 修正 `VoiceEvent::Partial` 更新顺序并补充测试
+- **目标文件**:
+  - `rust/conime-tsf-impl/src/lib.rs`
+  - `rust/conime-win-tests/src/engine_tests.rs`
+- **执行步骤**:
+  1. 调整 `VoiceEvent::Partial(text)` 处理顺序：先执行 `self.apply_voice_partial(&text)` 将流式文字写入 `ITfComposition`，随后立即触发 `self.refresh_voice_caret()` 获取最新组合文本末尾的 `GetTextExt` 坐标，最后调用 `self.capsule.show_preview(...)`。
+  2. 在 `conime-win-tests` 中补充锚点回退优先级单元测试（验证全零 `TextExt` 降级至 `ScreenExt` / `HostRect` 且不依赖鼠标位置）。
+  3. 运行 `windows\build.ps1 -Test`（或 `cargo test`）确认编译与全部测试通过。
+- **验收标准**:
+  - 说话过程中，语音胶囊随流式上屏的预览文字末尾平滑向右跟随，且所有测试通过。
+
+# TASKS.md — Conime Windows 版 UI 进程内收敛与 `CreateWindowInBand` 重构任务清单
 
 > **执行规范（AI Coding Agent 必读）**：
 > - 严格按顺序逐个认领并执行单个任务，完成当前任务的构建与验收后再进入下一个。

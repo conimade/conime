@@ -20,13 +20,15 @@ use conime_ui::animation::{
     POPUP_SHOW_FRAMES, SCALE_UP_FRAMES, SELECTION_REVEAL_FRAMES, SWEEP_FRAMES,
 };
 use conime_ui::{
-    next_virtual_key_color, query_window_band, CandidateWindow, VirtualKeyboard, VoiceCapsule,
-    ZBID_DESKTOP,
+    next_virtual_key_color, query_window_band, resolve_voice_anchor, CandidateWindow,
+    VirtualKeyboard, VoiceCapsule, ZBID_DESKTOP,
 };
 use std::ffi::c_void;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetCursorPos, IsWindow, SetCursorPos,
+};
 
 static FAILURES: AtomicI32 = AtomicI32::new(0);
 
@@ -1684,6 +1686,79 @@ fn main() {
     let _ = std::fs::remove_file(&learned_file);
     let _ = std::fs::remove_dir(app_data_root.join("Conime"));
     let _ = std::fs::remove_dir(&app_data_root);
+
+    // Voice capsule anchor priority: TSF text extent -> Win32 caret ->
+    // input box screen extent -> host window safe area, never the mouse cursor.
+    {
+        let as_tuple = |rect: Option<RECT>| {
+            rect.map(|r| (r.left, r.top, r.right, r.bottom))
+        };
+        let zero = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let empty = RECT { left: 10, top: 10, right: 10, bottom: 10 };
+        let text_ext = RECT { left: 120, top: 200, right: 121, bottom: 220 };
+        let caret = RECT { left: 300, top: 400, right: 302, bottom: 420 };
+        let screen_ext = RECT { left: 50, top: 60, right: 850, bottom: 660 };
+        let host = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+
+        check(
+            as_tuple(resolve_voice_anchor(
+                Some(text_ext),
+                Some(caret),
+                Some(screen_ext),
+                Some(host),
+            )) == Some((120, 200, 121, 220)),
+            "anchor priority 1 prefers TSF text extent",
+            line!(),
+        );
+        check(
+            as_tuple(resolve_voice_anchor(
+                Some(zero),
+                Some(caret),
+                Some(screen_ext),
+                Some(host),
+            )) == Some((300, 400, 302, 420)),
+            "anchor zero text extent falls back to Win32 caret",
+            line!(),
+        );
+        check(
+            as_tuple(resolve_voice_anchor(Some(zero), None, Some(screen_ext), Some(host)))
+                == Some((50, 60, 850, 660)),
+            "anchor zero text extent falls back to screen extent",
+            line!(),
+        );
+        check(
+            as_tuple(resolve_voice_anchor(Some(empty), None, Some(zero), Some(host)))
+                == Some((500, 699, 501, 700)),
+            "anchor empty probes fall back to host bottom center",
+            line!(),
+        );
+        check(
+            resolve_voice_anchor(Some(zero), Some(empty), Some(zero), Some(zero)).is_none(),
+            "anchor all-zero candidates resolve to none",
+            line!(),
+        );
+
+        let mut original = POINT { x: 0, y: 0 };
+        let have_original = unsafe { GetCursorPos(&mut original) } != 0;
+        unsafe {
+            let _ = SetCursorPos(0, 0);
+        }
+        let at_corner = as_tuple(resolve_voice_anchor(Some(zero), None, Some(zero), Some(host)));
+        unsafe {
+            let _ = SetCursorPos(700, 500);
+        }
+        let at_other = as_tuple(resolve_voice_anchor(Some(zero), None, Some(zero), Some(host)));
+        if have_original {
+            unsafe {
+                let _ = SetCursorPos(original.x, original.y);
+            }
+        }
+        check(
+            at_corner == Some((500, 699, 501, 700)) && at_corner == at_other,
+            "anchor resolution ignores mouse cursor position",
+            line!(),
+        );
+    }
 
     // Band-aware window lifecycle and hot-reload class cleanup smoke checks.
     {

@@ -13,7 +13,10 @@ pub use candidate_window::{
 pub use virtual_keyboard::{
     next_virtual_key_color, Attachment, VirtualKeyboard, VIRTUAL_KEY_COLOR_COUNT,
 };
-pub use voice_capsule::{VoiceCapsule, VoiceCapsuleWindow};
+pub use voice_capsule::{
+    caret_anchor, host_window_anchor, resolve_voice_anchor, screen_ext_anchor, text_ext_anchor,
+    VoiceCapsule, VoiceCapsuleWindow,
+};
 pub use window_band::{
     create_ime_window, create_ime_window_for_band, create_window_matching_host_band,
     foreground_window_band, host_window_band, normalize_band, query_window_band, window_band,

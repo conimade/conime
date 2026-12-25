@@ -19,8 +19,8 @@ use conime_engine::{
     WindowState,
 };
 use conime_ui::{
-    prewarm_candidate_font, Attachment, CandidateWindow, VirtualKeyboard, VoiceCapsule,
-    WindowJoinEdge, CANDIDATE_STREAM_MESSAGE,
+    prewarm_candidate_font, resolve_voice_anchor, text_ext_anchor, Attachment, CandidateWindow,
+    VirtualKeyboard, VoiceCapsule, WindowJoinEdge, CANDIDATE_STREAM_MESSAGE,
 };
 use conime_voice_protocol::{
     Command, ScriptMode, StartOptions, VoiceError, VoiceEvent, VoiceState,
@@ -392,10 +392,6 @@ fn rect_has_extent(rect: &RECT) -> bool {
     rect.right > rect.left || rect.bottom > rect.top
 }
 
-fn rect_has_area(rect: &RECT) -> bool {
-    rect.right > rect.left && rect.bottom > rect.top
-}
-
 unsafe fn legacy_caret_rect(host_hwnd: HWND) -> Option<RECT> {
     let foreground = GetForegroundWindow();
     let mut thread_id = if foreground.is_null() {
@@ -471,8 +467,10 @@ unsafe fn resolve_anchor_rect(
     range: RawCom,
     host_hwnd: HWND,
 ) -> Option<RECT> {
+    let mut text_ext: Option<RECT> = None;
+    let mut screen_ext: Option<RECT> = None;
+    let mut view: RawCom = ptr::null_mut();
     if !context.is_null() {
-        let mut view: RawCom = ptr::null_mut();
         let hr = {
             let ctx = &*vtbl_of::<ITfContextVtbl>(context);
             (ctx.get_active_view)(context, &mut view)
@@ -490,54 +488,50 @@ unsafe fn resolve_anchor_rect(
                     let vt = &*vtbl_of::<ITfContextViewVtbl>(view);
                     (vt.get_text_ext)(view, ec, range, &mut rect, &mut clipped)
                 };
-                if succeeded(hr) && rect_has_extent(&rect) {
-                    com_release(view);
-                    return Some(rect);
+                if succeeded(hr) {
+                    text_ext = Some(rect);
                 }
             }
-            if let Some(rect) = legacy_caret_rect(host_hwnd) {
-                com_release(view);
-                return Some(rect);
+            if text_ext_anchor(text_ext).is_none() {
+                let mut screen = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                let hr = {
+                    let vt = &*vtbl_of::<ITfContextViewVtbl>(view);
+                    (vt.get_screen_ext)(view, &mut screen)
+                };
+                if succeeded(hr) {
+                    screen_ext = Some(screen);
+                }
             }
-            let mut screen = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            let hr = {
-                let vt = &*vtbl_of::<ITfContextViewVtbl>(view);
-                (vt.get_screen_ext)(view, &mut screen)
-            };
-            com_release(view);
-            if succeeded(hr) && rect_has_area(&screen) {
-                return Some(screen);
-            }
-        } else if let Some(rect) = legacy_caret_rect(host_hwnd) {
-            return Some(rect);
         }
-    } else if let Some(rect) = legacy_caret_rect(host_hwnd) {
-        return Some(rect);
+    }
+    if !view.is_null() {
+        com_release(view);
     }
 
-    if !host_hwnd.is_null() {
+    let caret = legacy_caret_rect(host_hwnd);
+
+    let host_window = if !host_hwnd.is_null() {
         let mut rect = RECT {
             left: 0,
             top: 0,
             right: 0,
             bottom: 0,
         };
-        if GetWindowRect(host_hwnd, &mut rect) != 0 && rect_has_area(&rect) {
-            let center_x = rect.left + (rect.right - rect.left) / 2;
-            return Some(RECT {
-                left: center_x,
-                top: rect.bottom - 1,
-                right: center_x + 1,
-                bottom: rect.bottom,
-            });
+        if GetWindowRect(host_hwnd, &mut rect) != 0 {
+            Some(rect)
+        } else {
+            None
         }
-    }
-    None
+    } else {
+        None
+    };
+
+    resolve_voice_anchor(text_ext, caret, screen_ext, host_window)
 }
 
 impl Inner {

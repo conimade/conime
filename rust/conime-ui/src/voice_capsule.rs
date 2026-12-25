@@ -194,6 +194,50 @@ fn fallback_anchor(work: &RECT) -> RECT {
     }
 }
 
+/// Priority 1: TSF exact caret/composition `GetTextExt` rectangle. Empty or
+/// all-zero rectangles are rejected.
+pub fn text_ext_anchor(rect: Option<RECT>) -> Option<RECT> {
+    rect.filter(|r| r.right > r.left || r.bottom > r.top)
+}
+
+/// Priority 2: Win32 thread caret (`GetGUIThreadInfo` / `rcCaret` mapped to
+/// screen coordinates).
+pub fn caret_anchor(rect: Option<RECT>) -> Option<RECT> {
+    rect.filter(|r| r.right > r.left || r.bottom > r.top)
+}
+
+/// Priority 3: whole input box `GetScreenExt` rectangle.
+pub fn screen_ext_anchor(rect: Option<RECT>) -> Option<RECT> {
+    rect.filter(|r| r.right > r.left && r.bottom > r.top)
+}
+
+/// Priority 4: host window safe area, anchored at the bottom-center edge.
+pub fn host_window_anchor(rect: Option<RECT>) -> Option<RECT> {
+    let rect = rect.filter(|r| r.right > r.left && r.bottom > r.top)?;
+    let center_x = rect.left + (rect.right - rect.left) / 2;
+    Some(RECT {
+        left: center_x,
+        top: rect.bottom - 1,
+        right: center_x + 1,
+        bottom: rect.bottom,
+    })
+}
+
+/// Resolve the voice capsule anchor using the strict four-level priority
+/// chain: TSF text extent -> Win32 caret -> input box screen extent -> host
+/// window safe area. The mouse cursor position is never consulted.
+pub fn resolve_voice_anchor(
+    text_ext: Option<RECT>,
+    caret: Option<RECT>,
+    screen_ext: Option<RECT>,
+    host_window: Option<RECT>,
+) -> Option<RECT> {
+    text_ext_anchor(text_ext)
+        .or_else(|| caret_anchor(caret))
+        .or_else(|| screen_ext_anchor(screen_ext))
+        .or_else(|| host_window_anchor(host_window))
+}
+
 impl VoiceCapsuleWindow {
     pub fn new() -> Self {
         Self {
@@ -950,5 +994,32 @@ mod tests {
         let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
         let anchor = fallback_anchor(&work);
         assert_eq!((anchor.left, anchor.top, anchor.right, anchor.bottom), (960, 1039, 961, 1040));
+    }
+
+    #[test]
+    fn voice_anchor_priority_chain_skips_zero_rects() {
+        let as_tuple = |rect: Option<RECT>| {
+            rect.map(|r| (r.left, r.top, r.right, r.bottom))
+        };
+        let zero = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let caret = RECT { left: 10, top: 20, right: 12, bottom: 30 };
+        let screen = RECT { left: 40, top: 50, right: 640, bottom: 450 };
+        let host = RECT { left: 0, top: 0, right: 800, bottom: 600 };
+        assert_eq!(
+            as_tuple(resolve_voice_anchor(Some(zero), None, Some(screen), Some(host))),
+            Some((40, 50, 640, 450))
+        );
+        assert_eq!(
+            as_tuple(resolve_voice_anchor(Some(zero), Some(caret), Some(screen), Some(host))),
+            Some((10, 20, 12, 30))
+        );
+        assert_eq!(
+            as_tuple(resolve_voice_anchor(Some(zero), None, Some(zero), Some(host))),
+            Some((400, 599, 401, 600))
+        );
+        assert_eq!(
+            as_tuple(resolve_voice_anchor(Some(zero), None, Some(zero), Some(zero))),
+            None
+        );
     }
 }
