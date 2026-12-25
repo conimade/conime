@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -39,8 +39,8 @@ use windows_sys::Win32::System::Variant::{VariantClear, VariantInit, VARIANT, VT
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus, GetKeyState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsWindow, IsWindowVisible, LoadImageW,
-    PostMessageW, IMAGE_ICON, LR_SHARED, SM_CXSMICON, SM_CYSMICON,
+    GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsWindow, IsWindowVisible,
+    LoadImageW, PostMessageW, GA_ROOT, IMAGE_ICON, LR_SHARED, SM_CXSMICON, SM_CYSMICON,
 };
 
 const VK_BACK: u32 = 0x08;
@@ -350,6 +350,7 @@ struct Inner {
     badge_held_vk: u32,
     mode_tracker: InputModeTracker,
     stream_queue: Arc<Mutex<VecDeque<CandidateStreamBatch>>>,
+    stream_hwnd: Arc<AtomicUsize>,
     tray_thread: Option<JoinHandle<()>>,
     prewarm_thread: Option<JoinHandle<()>>,
     voice_phase: VoicePhase,
@@ -401,6 +402,7 @@ impl Inner {
             badge_held_vk: 0,
             mode_tracker: InputModeTracker::default(),
             stream_queue: Arc::new(Mutex::new(VecDeque::new())),
+            stream_hwnd: Arc::new(AtomicUsize::new(0)),
             tray_thread: None,
             prewarm_thread: None,
             voice_phase: VoicePhase::Idle,
@@ -474,7 +476,8 @@ impl Inner {
         }));
 
         let queue = self.stream_queue.clone();
-        let hwnd_value = self.window.hwnd() as usize;
+        let stream_hwnd = self.stream_hwnd.clone();
+        stream_hwnd.store(self.window.hwnd() as usize, Ordering::Release);
         self.engine
             .set_candidate_stream_callback(Box::new(move |batch| {
                 if let Ok(mut pending) = queue.lock() {
@@ -483,8 +486,17 @@ impl Inner {
                         pending.pop_front();
                     }
                 }
+                let target = stream_hwnd.load(Ordering::Acquire) as HWND;
+                if target.is_null() {
+                    return;
+                }
                 unsafe {
-                    PostMessageW(hwnd_value as HWND, CANDIDATE_STREAM_MESSAGE, 0, 0);
+                    if PostMessageW(target, CANDIDATE_STREAM_MESSAGE, 0, 0) == 0 {
+                        let latest = stream_hwnd.load(Ordering::Acquire) as HWND;
+                        if !latest.is_null() && latest != target {
+                            PostMessageW(latest, CANDIDATE_STREAM_MESSAGE, 0, 0);
+                        }
+                    }
                 }
             }));
     }
@@ -499,13 +511,25 @@ impl Inner {
         // Recreate the candidate window in the host band when needed. The
         // candidate owns the message target for both streaming candidates and
         // queued voice frames, so callbacks must be re-installed on the new
-        // HWND.
+        // HWND. Publish the new HWND atomically right away so an in-flight
+        // streaming callback never posts to the destroyed window.
         let previous_hwnd = self.window.hwnd();
         let _ = self.window.ensure_created_for_host(module, host);
         let new_hwnd = self.window.hwnd();
+        self.stream_hwnd.store(new_hwnd as usize, Ordering::Release);
         if new_hwnd != previous_hwnd {
             if !new_hwnd.is_null() {
                 self.install_runtime_callbacks();
+                let has_pending = self
+                    .stream_queue
+                    .lock()
+                    .map(|queue| !queue.is_empty())
+                    .unwrap_or(false);
+                if has_pending {
+                    unsafe {
+                        PostMessageW(new_hwnd, CANDIDATE_STREAM_MESSAGE, 0, 0);
+                    }
+                }
             }
             if let Some(client) = &self.voice_client {
                 client.set_notify_hwnd(new_hwnd);
@@ -1185,6 +1209,7 @@ impl Inner {
             return S_OK;
         }
         self.active = false;
+        self.stream_hwnd.store(0, Ordering::Release);
         self.composition_unavailable = false;
         self.mode_tracker.reset();
         unsafe {
@@ -2506,6 +2531,18 @@ unsafe fn release_object(object: *mut ServiceObject) -> u32 {
     count
 }
 
+unsafe fn root_owner_hwnd(hwnd: HWND) -> HWND {
+    if hwnd.is_null() {
+        return hwnd;
+    }
+    let root = GetAncestor(hwnd, GA_ROOT);
+    if root.is_null() {
+        hwnd
+    } else {
+        root
+    }
+}
+
 unsafe fn context_view_hwnd(context: RawCom) -> HWND {
     if !context.is_null() {
         let mut view: RawCom = ptr::null_mut();
@@ -2517,7 +2554,7 @@ unsafe fn context_view_hwnd(context: RawCom) -> HWND {
             let wnd_hr = (view_vt.get_wnd)(view, &mut hwnd);
             com_release(view);
             if succeeded(wnd_hr) && !hwnd.is_null() {
-                return hwnd;
+                return root_owner_hwnd(hwnd);
             }
         } else if !view.is_null() {
             com_release(view);
@@ -2525,7 +2562,7 @@ unsafe fn context_view_hwnd(context: RawCom) -> HWND {
     }
     let focus = GetFocus();
     if !focus.is_null() {
-        return focus;
+        return root_owner_hwnd(focus);
     }
     GetForegroundWindow()
 }
