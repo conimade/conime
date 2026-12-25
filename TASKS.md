@@ -185,5 +185,5 @@
   - **具体要求**：
     - 在 `conime-engine` 增加独立 Shift 按下/松开检测（`InputModeTracker`）与中英文模式状态：仅无其他按键配合的单击 Shift 触发切换；`Shift+经纬数字`、`Shift+Tab`、`Shift` 标点、长按等组合保持原行为。
     - 英文模式下 26 个字母键直接提交半角 ASCII（`Shift` 大写、`CapsLock` 生效），数字、标点、空格、退格、方向键与 `Ctrl`/`Alt` 快捷键透传，不进入组字、候选窗、虚拟键盘或长按面板；再次单击 Shift 回到注音。
-    - 新增命名管道 `Command::English(bool)` 同步当前输入模式（客户端重新获焦/重连时重发），TSF 兜底语音与托盘全局语音热键均按当前模式设置 `StartOptions.chinese = !english`，英文模式语音定稿直接提交当前上下文。
+    - 英文模式下语音输入与中文模式完全一致：固定使用 `StartOptions.chinese = true` 进行中英文混说识别与中文标点风格处理，不随键盘模式改变语音策略，定稿直接提交当前上下文。
   - **验收标准**：`windows\build.ps1 -Test` 通过；`engine_tests` 覆盖 Shift 单击/组合状态机、英文模式 26 字母大小写直输、数字/标点/快捷键透传、长按禁用与切回注音；协议往返与既有语音/引擎测试保持通过。

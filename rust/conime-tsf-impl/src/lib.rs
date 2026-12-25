@@ -396,7 +396,6 @@ impl Inner {
                 && !self.context.is_null()
                 && !self.thread_mgr.is_null();
             client.set_focus(focused);
-            client.set_english(self.engine.english_input());
         }
     }
 
@@ -413,7 +412,6 @@ impl Inner {
         } else if !self.composition.is_null() {
             self.request_edit(&[], &[], false);
         }
-        self.sync_voice_focus();
         self.update_candidate_window();
     }
 
@@ -506,7 +504,10 @@ impl Inner {
         self.capsule.show_listening(anchor.as_ref());
         self.start_voice_caret_tracking();
         let options = StartOptions {
-            chinese: !self.engine.english_input(),
+            // Voice input always keeps Chinese/English mixed recognition and
+            // punctuation conventions, including while the keyboard is in
+            // direct English mode.
+            chinese: true,
             script_mode: Self::script_mode_from_config(),
         };
         if let Some(client) = &self.voice_client {

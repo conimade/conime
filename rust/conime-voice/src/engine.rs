@@ -374,7 +374,6 @@ pub struct VoiceHost {
     _daemon: VoiceDaemon,
     _server: Arc<PipeServer>,
     ime_active: Arc<AtomicBool>,
-    english_input: Arc<AtomicBool>,
 }
 
 impl VoiceHost {
@@ -396,12 +395,6 @@ impl VoiceHost {
     pub fn ime_active(&self) -> Arc<AtomicBool> {
         self.ime_active.clone()
     }
-
-    /// Shared direct-English mode flag reported by the active Conime TSF
-    /// client; used by the keyboard hook to choose voice punctuation style.
-    pub fn english_input(&self) -> Arc<AtomicBool> {
-        self.english_input.clone()
-    }
 }
 
 pub fn start_voice_host(assets_root: &Path) -> Option<VoiceHost> {
@@ -409,8 +402,6 @@ pub fn start_voice_host(assets_root: &Path) -> Option<VoiceHost> {
     let sink_anchor = anchor.clone();
     let ime_active = Arc::new(AtomicBool::new(false));
     let ime_active_pipe = ime_active.clone();
-    let english_input = Arc::new(AtomicBool::new(false));
-    let english_pipe = english_input.clone();
     let focused_clients = Arc::new(Mutex::new(HashSet::<u64>::new()));
     let focused_pipe = focused_clients.clone();
     let preload_at_start = conime_config::load_voice_enabled();
@@ -445,9 +436,6 @@ pub fn start_voice_host(assets_root: &Path) -> Option<VoiceHost> {
                 ime_active_pipe.store(active, Ordering::SeqCst);
                 let _ = sender.send_command(Command::Focus(active));
             }
-            PipeEvent::Command(_, Command::English(english)) => {
-                english_pipe.store(english, Ordering::SeqCst);
-            }
             PipeEvent::Command(_, command) => {
                 let _ = sender.send_command(command);
             }
@@ -467,7 +455,6 @@ pub fn start_voice_host(assets_root: &Path) -> Option<VoiceHost> {
         _daemon: daemon,
         _server: server,
         ime_active,
-        english_input,
     })
 }
 
@@ -925,7 +912,6 @@ fn run_daemon(
                 }
                 DaemonMsg::Command(command) => match command {
                     Command::Ping => {}
-                    Command::English(_) => {}
                     Command::Focus(focused) => {
                         if focused {
                             if (config.enabled)() {

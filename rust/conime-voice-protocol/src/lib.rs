@@ -102,8 +102,6 @@ pub enum Command {
     Cancel,
     /// Update pre-roll capture ownership when the IME gains or loses focus.
     Focus(bool),
-    /// Whether the active TSF input context is in direct English mode.
-    English(bool),
     Ping,
 }
 
@@ -214,7 +212,6 @@ pub fn encode_command(command: &Command) -> String {
         Command::Stop => "STOP".to_string(),
         Command::Cancel => "CANCEL".to_string(),
         Command::Focus(focused) => format!("FOCUS {}", if *focused { 1 } else { 0 }),
-        Command::English(english) => format!("ENGLISH {}", if *english { 1 } else { 0 }),
         Command::Ping => "PING".to_string(),
     }
 }
@@ -242,11 +239,6 @@ pub fn decode_command(line: &str) -> Option<Command> {
         "FOCUS" => match parts.next()? {
             "1" => Some(Command::Focus(true)),
             "0" => Some(Command::Focus(false)),
-            _ => None,
-        },
-        "ENGLISH" => match parts.next()? {
-            "1" => Some(Command::English(true)),
-            "0" => Some(Command::English(false)),
             _ => None,
         },
         "PING" => Some(Command::Ping),
@@ -846,8 +838,6 @@ mod tests {
             Command::Cancel,
             Command::Focus(true),
             Command::Focus(false),
-            Command::English(true),
-            Command::English(false),
             Command::Ping,
         ] {
             let line = encode_command(&command);
