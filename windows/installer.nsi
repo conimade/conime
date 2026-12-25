@@ -94,8 +94,9 @@ FunctionEnd
   Delete "${TARGET}"
   ClearErrors
   Rename "${TARGET}.new" "${TARGET}"
-  IfErrors 0 +1
+  ${If} ${Errors}
     Rename /REBOOTOK "${TARGET}.new" "${TARGET}"
+  ${EndIf}
 !macroend
 
 Function .onInit
@@ -187,10 +188,14 @@ Section "Conime 注音输入法（必需）" SecMain
   WriteRegStr HKLM "Software\Conime\IME" "ImplementationDll" "${IMPL_FILE}"
   WriteRegStr HKLM "Software\Conime\Installer" "InstallDir" "$INSTDIR"
 
-  ; 7. 为当前用户 AppContainer/受限宿主补齐配置目录只读执行权限。
+  ; 7. 为 AppContainer/受限宿主补齐安装目录与当前用户配置目录只读执行权限。
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR" /grant "*S-1-15-2-1:(OI)(CI)RX" /grant "*S-1-15-2-2:(OI)(CI)RX" /T /C /Q'
+  Pop $0
+  SetShellVarContext current
   CreateDirectory "$APPDATA\Conime\config"
   nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$APPDATA\Conime\config" /grant "*S-1-15-2-1:(OI)(CI)RX" /grant "*S-1-15-2-2:(OI)(CI)RX" /T /C /Q'
   Pop $0
+  SetShellVarContext all
 
   ; 8. 以提权方式注册机器级 TSF，再以当前用户身份加入其输入法列表。
   nsExec::ExecToLog '"$SYSDIR\regsvr32.exe" /s "$INSTDIR\conime_tsf.dll"'
@@ -222,6 +227,7 @@ SectionEnd
 
 ; 默认不勾选：升级/覆盖安装时保留现有用户配置与学习数据。
 Section /o "清除已有用户配置与学习数据" SecPurge
+  SetShellVarContext current
   RMDir /r "$APPDATA\Conime"
   DeleteRegKey HKCU "Software\Conime"
 SectionEnd
@@ -295,6 +301,7 @@ Section "Uninstall"
   RMDir /REBOOTOK "$INSTDIR"
 
   ; 5. 默认保留用户配置与学习数据；仅交互确认或 /PURGEDATA 时清除。
+  SetShellVarContext current
   StrCpy $PurgeConfig "0"
   ${If} ${Silent}
     ${GetParameters} $R0

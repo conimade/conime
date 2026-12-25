@@ -392,3 +392,11 @@
     - 加载顺序先 Silero VAD，再并行加载 Zipformer 与 SenseVoice，随后并行执行 0.5 秒静音预热；预加载与首次 `Start` 共享同一加载任务。
     - 托盘支持 `--autostart` 低优先级后台预加载（加载完成或 60 秒后恢复普通优先级），`ensure_tray_running()`、安装脚本与 WiX Run 项传入该参数。
   - **验收标准**：`windows\build.ps1 -Test` 全部通过；`conime-voice` 集成测试 `start_while_models_load_emits_initializing_and_buffers_audio` 覆盖加载期初始化状态与缓冲音频完整识别；既有语音/胶囊/引擎测试保持通过。
+
+- [x] **T21: 修复 NSIS 安装器重启后输入法失效（错误计划替换、目录 ACL 与用户上下文）**
+  - **目标文件**：`windows/installer.nsi`、`windows/README.md`、`problems/20261226-windows-reboot-ime-missing.md`
+  - **具体要求**：
+    - 修复 `InstallPayload` 的 `IfErrors 0 +1` 错误相对跳转：正常 `Rename` 成功后不再执行 `Rename /REBOOTOK`，避免为不存在的 `.new` 文件注册待重启替换。
+    - 安装时为 `$INSTDIR` 以及当前用户 `%APPDATA%\Conime\config` 授予 AppContainer/受限应用包只读执行 ACL，保证重启后 Windows 11 沙盒宿主可加载 TSF DLL、字典镜像与配置快照。
+    - 在访问 `$APPDATA` 的安装、可选清理与卸载流程前切回 `SetShellVarContext current`，避免因全局上下文把配置目录/清理目标指向 `C:\ProgramData\Conime`。
+  - **验收标准**：`windows\package_nsis.ps1 -NoBuild` 编译通过；静默安装后 `HKLM\Software\Conime\IME\ImplementationDll` 指向当前版本化实现 DLL，`$INSTDIR` 与当前用户配置目录含 `ALL APPLICATION PACKAGES` / `ALL RESTRICTED APPLICATION PACKAGES` 的 `(OI)(CI)(RX)` ACL，且 `PendingFileRenameOperations` 不包含指向 `.new` 的替换项；`%APPDATA%\Conime` 保持保留。

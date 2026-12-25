@@ -256,10 +256,10 @@ windows\build\dist\Conime-1.2.5-x64-setup.exe /S /D=C:\Program Files\Conime
 安装包行为：
 
 1. 将 `conime_tsf.dll`、版本化实现 DLL（`conime_tsf_impl_<hash>.dll`）、`conime_core.bin`、`symbols.txt`、`conime_settings.exe`、`conime_tray.exe`、`sherpa-onnx` 运行库 DLL 及 `sherpa\` 离线语音模型安装到 `C:\Program Files\Conime`（64 位 per-machine），写入 `HKLM\Software\Conime\IME\ImplementationDll` 指向当前实现，并注册到“应用和功能”。
-2. 安装/覆盖安装前终止正在运行的 `conime_tray.exe` 并清理旧版本化 `conime_tsf_impl_*.dll`；被宿主占用的 `conime_tsf.dll` / 实现 DLL / 运行库会先在 NTFS 上改名为 `*.old-*` 让位，无法改名时使用 NSIS `/REBOOTOK` 安排下次重启替换，**不会强制重启**。安装后以提权方式调用 64 位 `regsvr32 /s` 注册机器级 COM 与简体中文 TSF 配置，再以当前登录用户身份调用 `regsvr32 /n /i:user /s` 加入用户输入法列表。
-3. 为当前用户 `%APPDATA%\Conime\config` 授予 AppContainer（`ALL APPLICATION PACKAGES` / `ALL RESTRICTED APPLICATION PACKAGES`）只读执行权限，使 Windows 11 开始菜单/搜索等沙盒宿主可读取镜像的 `settings.ini`。
+2. 安装/覆盖安装前终止正在运行的 `conime_tray.exe` 并清理旧版本化 `conime_tsf_impl_*.dll`；被宿主占用的 `conime_tsf.dll` / 实现 DLL / 运行库会先在 NTFS 上改名为 `*.old-*` 让位，仅在原子改名实际失败时使用 NSIS `/REBOOTOK` 安排下次重启替换，**不会强制重启**；不会在正常安装时残留指向不存在 `.new` 文件的待重启操作。安装后以提权方式调用 64 位 `regsvr32 /s` 注册机器级 COM 与简体中文 TSF 配置，再以当前登录用户身份调用 `regsvr32 /n /i:user /s` 加入用户输入法列表。
+3. 为安装目录（`$INSTDIR`）与当前用户 `%APPDATA%\Conime\config` 授予 AppContainer（`ALL APPLICATION PACKAGES` / `ALL RESTRICTED APPLICATION PACKAGES`）只读执行权限，使 Windows 11 开始菜单/搜索等沙盒宿主重启后仍可加载 TSF DLL、读取字典镜像与 `settings.ini`；安装脚本在访问 `$APPDATA` 前切回当前用户上下文，不会误写 `C:\ProgramData\Conime`。
 4. 在“所有用户”开始菜单创建“Conime 设置”快捷方式，写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ConimeTray` 自启动项；不在提权安装过程中直接启动托盘，下次登录或打开“Conime 设置”时自动拉起。
-5. 用户配置保留：交互安装的“清除已有用户配置与学习数据”选项默认不勾选；静默安装 `/S` 也始终保留 `%APPDATA%\Conime` 与 `HKCU\Software\Conime`。卸载时交互模式询问是否清除（默认“否”），静默卸载 `/S` 默认保留，仅显式附加 `/PURGEDATA` 才清除。
+5. 用户配置保留：交互安装的“清除已有用户配置与学习数据”选项默认不勾选；静默安装 `/S` 也始终保留 `%APPDATA%\Conime` 与 `HKCU\Software\Conime`。卸载时交互模式询问是否清除（默认“否”），静默卸载 `/S` 默认保留，仅显式附加 `/PURGEDATA` 才清除；清理操作同样使用当前用户的 `%APPDATA%\Conime`，不会误删或遗漏到 `C:\ProgramData\Conime`。
 6. 安全模式（Safe Mode）说明：安装/卸载不依赖 Windows Installer，可在安全模式下以 `/S` 静默执行；安全模式下 TSF 输入法不会被系统加载，回到正常模式并重新登录后生效。安装包只在存在被占用文件需要延迟替换时由系统在下次重启后完成清理，不主动重启电脑。
 
 > 从旧的 `install.ps1` 安装迁移到 NSIS 时，建议先运行 `windows\uninstall.ps1` 卸载脚本版，再安装 NSIS 安装包，避免开始菜单出现两个快捷方式。
