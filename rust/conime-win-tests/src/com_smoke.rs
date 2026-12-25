@@ -10,6 +10,7 @@ use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::LoadIconW;
 
 const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
 
@@ -71,6 +72,8 @@ fn main() {
         let get_class_object = get_class_object.unwrap();
         let can_unload_now = can_unload_now.unwrap();
 
+        let icon = LoadIconW(module, 1 as *const u16);
+        check(!icon.is_null(), "embedded input indicator icon", line!());
         check(can_unload_now() == S_OK, "can unload initially", line!());
 
         let mut wrong_factory: RawCom = ptr::null_mut();

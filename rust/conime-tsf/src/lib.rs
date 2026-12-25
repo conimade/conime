@@ -1594,12 +1594,18 @@ unsafe fn register_tsf_profiles(icon_path: &[u16]) -> HRESULT {
 
     if let Ok(category_mgr) = create_com(&CLSID_TF_CATEGORY_MGR, &IID_ITF_CATEGORY_MGR) {
         let vt = &*vtbl_of::<ITfCategoryMgrVtbl>(category_mgr);
-        let _ = (vt.register_category)(
-            category_mgr,
-            &CLSID_CONIME_TEXT_SERVICE,
+        for category in [
             &GUID_TFCAT_TIP_KEYBOARD,
-            &CLSID_CONIME_TEXT_SERVICE,
-        );
+            &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+            &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+        ] {
+            let _ = (vt.register_category)(
+                category_mgr,
+                &CLSID_CONIME_TEXT_SERVICE,
+                category,
+                &CLSID_CONIME_TEXT_SERVICE,
+            );
+        }
         com_release(category_mgr);
     }
 
@@ -1719,12 +1725,18 @@ unsafe fn unregister_tsf_profiles() -> HRESULT {
 
     if let Ok(category_mgr) = create_com(&CLSID_TF_CATEGORY_MGR, &IID_ITF_CATEGORY_MGR) {
         let vt = &*vtbl_of::<ITfCategoryMgrVtbl>(category_mgr);
-        let _ = (vt.unregister_category)(
-            category_mgr,
-            &CLSID_CONIME_TEXT_SERVICE,
+        for category in [
             &GUID_TFCAT_TIP_KEYBOARD,
-            &CLSID_CONIME_TEXT_SERVICE,
-        );
+            &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+            &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+        ] {
+            let _ = (vt.unregister_category)(
+                category_mgr,
+                &CLSID_CONIME_TEXT_SERVICE,
+                category,
+                &CLSID_CONIME_TEXT_SERVICE,
+            );
+        }
         com_release(category_mgr);
     }
 

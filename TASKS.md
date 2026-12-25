@@ -187,3 +187,10 @@
     - 英文模式下 26 个字母键直接提交半角 ASCII（`Shift` 大写、`CapsLock` 生效），数字、标点、空格、退格、方向键与 `Ctrl`/`Alt` 快捷键透传，不进入组字、候选窗、虚拟键盘或长按面板；再次单击 Shift 回到注音。
     - 英文模式下语音输入与中文模式完全一致：固定使用 `StartOptions.chinese = true` 进行中英文混说识别与中文标点风格处理，不随键盘模式改变语音策略，定稿直接提交当前上下文。
   - **验收标准**：`windows\build.ps1 -Test` 通过；`engine_tests` 覆盖 Shift 单击/组合状态机、英文模式 26 字母大小写直输、数字/标点/快捷键透传、长按禁用与切回注音；协议往返与既有语音/引擎测试保持通过。
+
+- [x] **T17: 修复仅保留简体中文且仅安装 Conime 时系统托盘缺少输入语言图标**
+  - **目标文件**：`rust/conime-tsf/src/lib.rs`、`rust/conime-tsf/build.rs`、`rust/conime-tsf/conime_tsf.rc`、`rust/conime-tsf/conime.ico`、`rust/conime-com/src/lib.rs`、`rust/conime-win-tests/src/com_smoke.rs`、`rust/conime-win-tests/Cargo.toml`
+  - **具体要求**：
+    - 为 `conime_tsf.dll` 嵌入包含 16/20/24/32/40/48 像素尺寸的 `注` 品牌图标资源，注册表 `IconFile`/`IconIndex` 指向该图标，供 Windows 输入指示器读取。
+    - 机器级 TSF 注册补充 `GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT` 与 `GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT` 分类，反注册同步清理；不修改任何用户持久化配置结构。
+  - **验收标准**：`windows\build.ps1 -Test` 通过；`com_smoke` 验证 `conime_tsf.dll` 可通过资源 ID 1 加载内嵌图标；升级安装或重新执行 `windows\install.ps1` 完成 TSF 注册后，仅简体中文且仅 Conime 输入法时系统托盘显示输入语言图标。
