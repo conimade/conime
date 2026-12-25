@@ -18,8 +18,9 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{BOOL, GetLastError, HMODULE, HWND};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetForegroundWindow, IsWindow, HMENU, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CreateWindowExW, DestroyWindow, GetAncestor, GetForegroundWindow, IsWindow, SetWindowPos,
+    GA_ROOT, HMENU, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_SHOWWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 /// Default / invalid band returned by some Windows builds.
@@ -131,21 +132,42 @@ pub fn foreground_window_band() -> u32 {
     unsafe { query_window_band(GetForegroundWindow()) }
 }
 
+fn resolve_root_band(hwnd: HWND) -> Option<u32> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let target = if root.is_null() { hwnd } else { root };
+    query_window_band_opt(target)
+}
+
 /// Returns the window band of the host window, falling back to the foreground
 /// window when no explicit host HWND is available.
+///
+/// The band query walks up to the root window (`GA_ROOT`) so nested TSF host
+/// controls (XAML islands, CoreWindow children) inherit the start menu / search
+/// host band instead of reporting the desktop band.
 pub fn host_window_band(host_hwnd: HWND) -> u32 {
-    if !host_hwnd.is_null() {
-        if let Some(band) = query_window_band_opt(host_hwnd) {
-            return band;
-        }
+    let host_band = resolve_root_band(host_hwnd).unwrap_or(ZBID_DESKTOP);
+    let fg_band = resolve_root_band(unsafe { GetForegroundWindow() }).unwrap_or(ZBID_DESKTOP);
+    // When a child control reports desktop but the foreground root already
+    // sits in a higher band (for example the Start menu), use the higher one.
+    host_band.max(fg_band)
+}
+
+/// Refreshes the overlay Z-order by explicitly raising it to topmost without
+/// activating it. When `show` is true the window is also shown.
+pub fn raise_overlay_topmost(hwnd: HWND, show: bool) {
+    if hwnd.is_null() {
+        return;
     }
-    let foreground = unsafe { GetForegroundWindow() };
-    if !foreground.is_null() {
-        if let Some(band) = query_window_band_opt(foreground) {
-            return band;
-        }
+    let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if show {
+        flags |= SWP_SHOWWINDOW;
     }
-    ZBID_DESKTOP
+    unsafe {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

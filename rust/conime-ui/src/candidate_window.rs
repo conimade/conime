@@ -12,7 +12,9 @@ use crate::animation::{
     popup_fade_factor, scale_phase_factor, selection_reveal, sweep_progress,
 };
 use crate::layered::{apply_rounded_alpha, create_dib, present_layered};
-use crate::window_band::{create_ime_window_for_band, BandAwareWindow};
+use crate::window_band::{
+    create_ime_window_for_band, raise_overlay_topmost, BandAwareWindow, ZBID_DESKTOP,
+};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -32,9 +34,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW,
-    UpdateLayeredWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    UpdateLayeredWindow, CREATESTRUCTW, CS_HREDRAW, CS_IME, CS_VREDRAW, GWLP_USERDATA,
     HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, ULW_COLORKEY, WM_DPICHANGED,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_COLORKEY,
+    WM_DPICHANGED,
     WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST,
     WM_APP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -42,6 +45,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const ANIMATION_TIMER_ID: usize = 1;
 const ANIMATION_TIMER_INTERVAL_MS: u32 = 4;
+const BAND_RECHECK_TIMER_ID: usize = 0x4244_5243;
+const BAND_RECHECK_DELAY_MS: u32 = 40;
 const WINDOW_SHOW_DURATION_MS: f64 = 55.0;
 const WINDOW_HIDE_DURATION_MS: f64 = 40.0;
 const COMMIT_GRID_HIDE_DURATION_MS: f64 = 45.0;
@@ -323,6 +328,8 @@ impl Default for CommitAnimation {
 pub struct CandidateWindow {
     class_name: Vec<u16>,
     hwnd: HWND,
+    host_hwnd: HWND,
+    band_recheck_pending: bool,
     band_window: BandAwareWindow,
     overlay_class_name: Vec<u16>,
     overlay_hwnd: HWND,
@@ -395,6 +402,7 @@ pub struct CandidateWindow {
     commit_delay_callback: Option<Box<dyn FnMut()>>,
     commit_grid_hidden_callback: Option<Box<dyn FnMut()>>,
     stream_update_callback: Option<Box<dyn FnMut()>>,
+    band_recheck_callback: Option<Box<dyn FnMut()>>,
 
     pending_column: i32,
     column_start_ms: f64,
@@ -413,6 +421,8 @@ impl CandidateWindow {
         Self {
             class_name: Vec::new(),
             hwnd: ptr::null_mut(),
+            host_hwnd: ptr::null_mut(),
+            band_recheck_pending: false,
             band_window: BandAwareWindow::new(),
             overlay_class_name: Vec::new(),
             overlay_hwnd: ptr::null_mut(),
@@ -483,6 +493,7 @@ impl CandidateWindow {
             commit_delay_callback: None,
             commit_grid_hidden_callback: None,
             stream_update_callback: None,
+            band_recheck_callback: None,
             pending_column: 0,
             column_start_ms: 0.0,
             column_fill_duration_ms: 0,
@@ -497,6 +508,7 @@ impl CandidateWindow {
     }
 
     pub fn create(&mut self, instance: *mut c_void, host_hwnd: HWND) -> bool {
+        self.host_hwnd = host_hwnd;
         if !self.hwnd.is_null() {
             return true;
         }
@@ -505,6 +517,7 @@ impl CandidateWindow {
     }
 
     pub fn ensure_created_for_host(&mut self, instance: *mut c_void, host_hwnd: HWND) -> bool {
+        self.host_hwnd = host_hwnd;
         let target_band = BandAwareWindow::target_band_for_host(host_hwnd);
         if !self.hwnd.is_null() && self.band_window.matches_target(target_band) {
             return true;
@@ -520,6 +533,7 @@ impl CandidateWindow {
         self.instance = instance;
         self.visible = false;
         self.window_shown = false;
+        self.band_recheck_pending = target_band <= ZBID_DESKTOP;
         unsafe {
             self.background_brush = CreateSolidBrush(BACKGROUND_COLOR);
             self.cell_brush = CreateSolidBrush(CELL_COLOR);
@@ -530,7 +544,7 @@ impl CandidateWindow {
 
             let mut wc: WNDCLASSEXW = std::mem::zeroed();
             wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
-            wc.style = CS_HREDRAW | CS_VREDRAW;
+            wc.style = CS_HREDRAW | CS_VREDRAW | CS_IME;
             wc.lpfnWndProc = Some(Self::static_wnd_proc);
             wc.hInstance = instance;
             wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
@@ -564,7 +578,7 @@ impl CandidateWindow {
             }
             let mut owc: WNDCLASSEXW = std::mem::zeroed();
             owc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
-            owc.style = CS_HREDRAW | CS_VREDRAW;
+            owc.style = CS_HREDRAW | CS_VREDRAW | CS_IME;
             owc.lpfnWndProc = Some(Self::static_overlay_wnd_proc);
             owc.hInstance = instance;
             owc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
@@ -631,8 +645,10 @@ impl CandidateWindow {
         unsafe {
             if !self.hwnd.is_null() {
                 KillTimer(self.hwnd, ANIMATION_TIMER_ID);
+                KillTimer(self.hwnd, BAND_RECHECK_TIMER_ID);
                 self.timer_running = false;
             }
+            self.band_recheck_pending = false;
             self.end_timer_resolution();
             self.commit = CommitAnimation::default();
             self.commit_delay_callback = None;
@@ -974,6 +990,10 @@ impl CandidateWindow {
 
     pub fn set_stream_update_callback(&mut self, callback: Box<dyn FnMut()>) {
         self.stream_update_callback = Some(callback);
+    }
+
+    pub fn set_band_recheck_callback(&mut self, callback: Box<dyn FnMut()>) {
+        self.band_recheck_callback = Some(callback);
     }
 
     pub fn start_timer(&mut self, timer_id: i32, elapse_ms: u32) {
@@ -1337,6 +1357,7 @@ impl CandidateWindow {
         self.commit_delay_callback = None;
         self.commit_grid_hidden_callback = None;
         self.stream_update_callback = None;
+        self.band_recheck_callback = None;
     }
 
     fn hide_overlay_window(&mut self) {
@@ -1704,10 +1725,21 @@ impl CandidateWindow {
                     y,
                     self.width,
                     self.height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
                 );
+            } else if self.window_shown {
+                raise_overlay_topmost(self.hwnd, true);
             }
             if starting_show {
+                if self.band_recheck_pending {
+                    self.band_recheck_pending = false;
+                    SetTimer(
+                        self.hwnd,
+                        BAND_RECHECK_TIMER_ID,
+                        BAND_RECHECK_DELAY_MS,
+                        None,
+                    );
+                }
                 if self.animation.enabled {
                     self.start_window_fade(true, WINDOW_SHOW_DURATION_MS);
                 } else {
@@ -2261,6 +2293,20 @@ impl CandidateWindow {
             WM_TIMER => {
                 if wparam == ANIMATION_TIMER_ID {
                     self.tick_animation();
+                    return 0;
+                }
+                if wparam == BAND_RECHECK_TIMER_ID {
+                    KillTimer(self.hwnd, BAND_RECHECK_TIMER_ID);
+                    let mut callback = self.band_recheck_callback.take();
+                    if let Some(callback) = callback.as_mut() {
+                        callback();
+                    }
+                    if self.band_recheck_callback.is_none() {
+                        self.band_recheck_callback = callback;
+                    }
+                    if self.visible && !self.hwnd.is_null() {
+                        raise_overlay_topmost(self.hwnd, true);
+                    }
                     return 0;
                 }
                 if let Some(callback) = self.timer_callback.as_mut() {

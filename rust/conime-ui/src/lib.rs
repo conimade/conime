@@ -19,7 +19,8 @@ pub use voice_capsule::{
 };
 pub use window_band::{
     create_ime_window, create_ime_window_for_band, create_window_matching_host_band,
-    foreground_window_band, host_window_band, normalize_band, query_window_band, window_band,
+    foreground_window_band, host_window_band, normalize_band, query_window_band,
+    raise_overlay_topmost, window_band,
     BandAwareWindow, BandWindowAction, IME_OVERLAY_EX_STYLE, ZBID_DEFAULT, ZBID_DESKTOP,
     ZBID_IMMERSIVE_INAPP, ZBID_IMMERSIVE_SYSTEM, ZBID_SYSTEM_TOOLS, ZBID_UIACCESS,
 };

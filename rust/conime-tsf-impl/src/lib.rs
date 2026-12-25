@@ -652,6 +652,20 @@ impl Inner {
             let inner = &mut *(*object).inner.get();
             inner.drain_candidate_stream();
         }));
+        self.window.set_band_recheck_callback(Box::new(move || unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            if !inner.active {
+                return;
+            }
+            inner.sync_host_window(inner.context);
+            if inner.engine.get_window_state().visible {
+                inner.update_candidate_window();
+            }
+        }));
 
         let queue = self.stream_queue.clone();
         let stream_hwnd = self.stream_hwnd.clone();
