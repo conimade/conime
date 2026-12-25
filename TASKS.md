@@ -1,3 +1,105 @@
+# TASKS.md — Conime Windows 版 UI 进程内收敛与 `CreateWindowInBand` 重构任务清单
+
+> **执行规范（AI Coding Agent 必读）**：
+> - 严格按顺序逐个认领并执行单个任务，完成当前任务的构建与验收后再进入下一个。
+> - 所有修改仅限于 `rust/` 下的 Windows 相关 Crate（`conime-ui`、`conime-voice-protocol`、`conime-tray`、`conime-tsf-impl`、`conime-win-tests`）及必要文档，严禁影响 `rust/conime-core` 的 Android JNI 兼容性。
+> - 每次改动完成后必须执行 `windows\build.ps1 -Test`（或 `cargo test` 对应目标）验证编译与测试通过。
+
+---
+
+## Phase 1：`conime-ui` 打造 Band 感知建窗底座
+
+- [ ] **T01：新增 `window_band.rs` 动态加载 `GetWindowBand` 与 `CreateWindowInBand`**
+  - **目标文件**：`rust/conime-ui/src/window_band.rs`、`rust/conime-ui/src/lib.rs`
+  - **具体动作**：
+    1. 定义 `ZBID_DEFAULT (0)`、`ZBID_DESKTOP (1)`、`ZBID_UIACCESS (2)`、`ZBID_IMMERSIVE_INAPP (8)`、`ZBID_IMMERSIVE_SYSTEM (9)`、`ZBID_SYSTEM_TOOLS (16)` 等常量。
+    2. 使用 `std::sync::OnceLock` 从 `user32.dll` 动态解析 `GetWindowBand` 和 `CreateWindowInBand` 函数指针。
+    3. 实现 `query_window_band(target_hwnd: HWND) -> u32`，当句柄为空、API 不存在或调用失败时返回 `ZBID_DESKTOP`。
+    4. 实现 `create_window_matching_host_band(...) -> Result<(HWND, u32)>`，当 `target_band > ZBID_DESKTOP` 时优先调用 `CreateWindowInBand`；若返回空句柄或处于桌面层，自动无缝回退至 `CreateWindowExW`。
+  - **验收标准**：`cargo check -p conime-ui` 无警告通过，函数指针缓存与回退逻辑完整。
+
+- [ ] **T02：实现 `BandAwareWindow` 生命周期管理器（支持 Band 变更自动重建）**
+  - **目标文件**：`rust/conime-ui/src/window_band.rs`
+  - **具体动作**：
+    1. 封装结构体 `BandAwareWindow`，维护 `hwnd: Option<HWND>`、`current_band: u32` 及注册的唯一 `class_name`。
+    2. 提供 `ensure_created_for_host(&mut self, host_hwnd: Option<HWND>, ...)` 方法：对比 `query_window_band(host_hwnd)` 与 `self.current_band`；若窗口已存在且 Band 一致则直接复用，若 Band 不一致则先 `DestroyWindow` 再在目标 Band 重新创建。
+    3. 实现 `Drop` trait 及显式 `destroy(&mut self)` 方法，确保窗口句柄安全释放并重置状态。
+  - **验收标准**：`conime-ui` 编译通过，支持同 Band 复用与跨 Band 自动销毁重建。
+
+---
+
+## Phase 2：候选窗、虚拟键盘与提交动画接入宿主 Band
+
+- [ ] **T03：改造候选窗与虚拟键盘接入 `BandAwareWindow`**
+  - **目标文件**：`rust/conime-ui/src/` 下候选窗与虚拟键盘模块、`rust/conime-tsf-impl/src/`
+  - **具体动作**：
+    1. 将候选窗与虚拟键盘的底层窗口句柄托管至 `BandAwareWindow`，建窗默认附加 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`。
+    2. 在 `conime-tsf-impl` 中通过当前活跃 `ITfContextView::GetWnd()` 提取宿主编辑框 `HWND`（空句柄时依次回退 `GetFocus()` 与 `GetForegroundWindow()`），在显示候选窗和虚拟键盘前传入该 `host_hwnd`。
+    3. 确保虚拟键盘与候选窗查询并对齐同一个 `host_hwnd` 的 Band，避免两者出现 Z-Order 错层。
+  - **验收标准**：在记事本（桌面 Band）与 Windows 开始菜单/系统搜索框（高 Band）间反复切换输入，候选窗与虚拟键盘均正常显示且不被遮挡、不抢焦点。
+
+- [ ] **T04：改造提交动画浮层接入宿主 Band**
+  - **目标文件**：`rust/conime-ui/src/` 下提交动画相关模块
+  - **具体动作**：
+    1. 若提交动画使用独立无边框浮层窗口，改为通过 `BandAwareWindow` 继承当前宿主 `host_hwnd` 的 Band 创建，并在动画结束回调中及时隐藏或销毁。
+    2. 若合入候选窗渲染层，确保离屏合成绘制在隐藏窗口前正常刷新。
+  - **验收标准**：在 UWP 应用与系统搜索框中上屏文字时，提交动画浮层完整可见，不被宿主窗口裁切或遮挡。
+
+---
+
+## Phase 3：语音胶囊进程内迁移与命名管道协议精简
+
+- [ ] **T05：升级 `conime-voice-protocol` 为纯数据与状态帧协议**
+  - **目标文件**：`rust/conime-voice-protocol/src/lib.rs`
+  - **具体动作**：
+    1. 移除协议中由 `conime-tray` 发起的窗口坐标、屏幕位置或直接 UI 控制字段。
+    2. 定义并导出标准状态枚举 `VoiceUiFrame`（包含 `Listening { rms_level: f32 }`、`StreamingPreview { text: String }`、`Recognizing`、`Finalized { text: String }`、`Cancelled { reason: Option<String> }`）。
+  - **验收标准**：`cargo check -p conime-voice-protocol` 通过，序列化/反序列化单元测试通过。
+
+- [ ] **T06：在 `conime-ui` 中新增 `VoiceCapsuleWindow` 组件**
+  - **目标文件**：`rust/conime-ui/src/voice_capsule.rs`（新建）、`rust/conime-ui/src/lib.rs`
+  - **具体动作**：
+    1. 将原 `conime_tray.exe` 中的语音录音/识别状态胶囊绘制逻辑迁移至 `conime-ui`，封装为 `VoiceCapsuleWindow`。
+    2. 内部持有 `BandAwareWindow`，支持根据 `VoiceUiFrame` 渲染“正在聆听 + 音量波形”、“流式预览文字”、“识别中…”及错误提示，并按指定光标矩形定位。
+  - **验收标准**：`conime-ui` 独立编译通过，胶囊支持高 DPI 缩放与同 Band 创建。
+
+- [ ] **T07：裁剪 `conime-tray` 为无界面后台音频/ASR 守护进程**
+  - **目标文件**：`rust/conime-tray/src/`
+  - **具体动作**：
+    1. 删除 `conime-tray` 中所有语音胶囊窗口创建、GDI/Direct2D 绘制、光标轮询及跨进程焦点检测代码。
+    2. 保留托盘图标、全局键盘钩子（`WH_KEYBOARD_LL`）与 `sherpa-onnx` 推理管线，按状态变化向命名管道推送 `VoiceUiFrame`。
+  - **验收标准**：`conime-tray` 编译通过，语音触发期间不再由 `conime_tray.exe` 创建任何浮层窗口。
+
+- [ ] **T08：在 `conime-tsf-impl` 中接入 `VoiceCapsuleWindow` 与光标跟随**
+  - **目标文件**：`rust/conime-tsf-impl/src/`
+  - **具体动作**：
+    1. 将管道接收线程收到的 `VoiceUiFrame` 通过自定义窗口消息转发至 TSF 宿主 UI 线程安全处理（禁止后台线程直接操作 HWND）。
+    2. 收到 `Listening` / `StreamingPreview` / `Recognizing` 时，提取当前 `host_hwnd` 与 `ITfContextView::GetTextExt` 光标坐标，调用 `VoiceCapsuleWindow` 在宿主同 Band 显示并跟随光标。
+    3. 收到 `Finalized` / `Cancelled` 或触发 TSF `OnKillFocus` 失焦事件时，立即隐藏或销毁语音胶囊。
+  - **验收标准**：在记事本、浏览器、Windows 开始菜单及系统搜索框中按住语音快捷键说话，胶囊均在光标旁同层显示，松开定稿或切换窗口失焦后自动消失。
+
+---
+
+## Phase 4：热重载安全清理与测试加固
+
+- [ ] **T09：实现版本化窗口类名隔离与热重载卸载清理**
+  - **目标文件**：`rust/conime-tsf-impl/src/`、`rust/conime-ui/src/`
+  - **具体动作**：
+    1. 为本版本 DLL 注册的所有 UI 窗口类附加编译期哈希或版本后缀（如 `ConimeCand_<hash>`、`ConimeVkbd_<hash>`、`ConimeVoice_<hash>`），防止新旧实现 DLL 在同一宿主进程热重载切换时类名冲突。
+    2. 在 `ITfTextInputProcessor::Deactivate` 及 DLL 卸载路径中，确保当前线程持有的全部 `BandAwareWindow` 实例均已销毁，并调用 `UnregisterClassW` 注销对应窗口类。
+  - **验收标准**：在运行中的宿主应用里连续执行 10 次 DLL 热重载，无内存访问冲突或宿主崩溃。
+
+- [ ] **T10：补充 `BandAwareWindow` 与协议单元测试/烟雾测试**
+  - **目标文件**：`rust/conime-win-tests/src/`、`rust/conime-ui/src/window_band.rs`
+  - **具体动作**：
+    1. 为 `query_window_band` 空句柄/无效句柄回退至 `ZBID_DESKTOP` 编写单元测试。
+    2. 为 `BandAwareWindow` 的创建、桌面层回退路径及安全销毁编写烟雾测试。
+    3. 执行全量构建脚本 `windows\build.ps1 -Test` 验证所有测试套件通过。
+  - **验收标准**：`engine_tests`、`com_smoke` 及新增 UI Band 测试全部通过。
+
+
+
+
 # Conime 语音输入升级与 Windows TSF 语音扩展任务清单 (TASKS.md)
 
 > **AI Agent 执行规范 (Execution Rules)**
