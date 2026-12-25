@@ -10,7 +10,7 @@ use conime_config as config;
 use conime_config::AppSettings;
 use conime_engine::{
     badge_column_for_index, badge_row_for_index, local_index_for_badge, CandidateStreamBatch,
-    Engine, EngineOutcome, KeyInput, ScriptMode, WindowState, PAGE_SIZE,
+    Engine, EngineOutcome, InputModeTracker, KeyInput, ScriptMode, WindowState, PAGE_SIZE,
 };
 use conime_ui::animation::{
     arrow_draw_progress, blend_color, fill_settle, flight_path_progress, flight_scale_factor,
@@ -160,6 +160,21 @@ fn main() {
     check(next_virtual_key_color(6) == 0, "color 6", line!());
     check(next_virtual_key_color(7) == 0, "color 7", line!());
     check(AppSettings::default().full_width_symbols, "default full width", line!());
+    {
+        let mut tracker = InputModeTracker::default();
+        check(!tracker.shift_down(), "tracker idle", line!());
+        tracker.key_down(0xA0, false);
+        check(tracker.shift_down(), "left shift down", line!());
+        check(tracker.key_up(0xA0), "shift tap toggles", line!());
+        check(!tracker.key_up(0xA0), "duplicate shift up ignored", line!());
+        tracker.key_down(0x10, false);
+        tracker.key_down(b'A' as u32, false);
+        check(!tracker.key_up(0x10), "shift chord does not toggle", line!());
+        check(!tracker.shift_down(), "tracker reset after chord", line!());
+        tracker.key_down(0xA1, false);
+        tracker.key_down(0xA1, true);
+        check(tracker.key_up(0x10), "right shift tap toggles", line!());
+    }
     {
         let defaults = AppSettings::default();
         check(!defaults.voice_enabled, "default voice disabled", line!());
@@ -449,6 +464,63 @@ fn main() {
         engine.set_script_mode(ScriptMode::Traditional);
         engine.set_full_width_symbols(true);
         check(engine.full_width_symbols(), "full width true", line!());
+
+        // Direct English mode types ASCII letters without composition and
+        // lets digits/punctuation/shortcuts pass through to the application.
+        check(!engine.english_input(), "default zhuyin mode", line!());
+        engine.set_english_input(true);
+        check(engine.english_input(), "english mode set", line!());
+        check(!engine.get_window_state().visible, "english grid hidden", line!());
+        check(
+            !engine.can_handle(&key(b'1' as u32, false, false, false)),
+            "english digit passthrough",
+            line!(),
+        );
+        check(
+            !engine.can_handle(&key(VK_TAB, true, false, false)),
+            "english shift tab passthrough",
+            line!(),
+        );
+        check(
+            !engine.can_handle(&key(VK_OEM_COMMA, true, false, false)),
+            "english shift punctuation passthrough",
+            line!(),
+        );
+        check(
+            engine.can_handle(&key(b'A' as u32, false, false, false)),
+            "english letter handled",
+            line!(),
+        );
+        check(
+            !engine.can_handle(&key(b'A' as u32, false, true, false)),
+            "english ctrl shortcut passthrough",
+            line!(),
+        );
+        check(!engine.can_long_press(b'A' as u32), "english long press disabled", line!());
+        for letter in b'A'..=b'Z' {
+            let lower = press(&mut engine, letter as u32, false);
+            check(
+                lower.eaten && lower.new_buffer.is_empty() && lower.commit_text.as_slice() == &[letter.to_ascii_lowercase() as u16],
+                "english lowercase letter",
+                line!(),
+            );
+            let upper = press(&mut engine, letter as u32, true);
+            check(
+                upper.eaten && upper.new_buffer.is_empty() && upper.commit_text.as_slice() == &[letter as u16],
+                "english uppercase letter",
+                line!(),
+            );
+        }
+        check(!engine.is_composing(), "english not composing", line!());
+        check(!engine.get_window_state().visible, "english still hidden", line!());
+        engine.set_english_input(false);
+        check(!engine.english_input(), "zhuyin mode restored", line!());
+        check(
+            engine.can_handle(&key(b'Q' as u32, false, false, false)),
+            "zhuyin key restored",
+            line!(),
+        );
+        check(engine.can_long_press(b'Q' as u32), "zhuyin long press restored", line!());
 
         // Idle keys outside the zhuyin/command set pass through.
         check(!engine.can_handle(&key(VK_F1, false, false, false)), "f1", line!());

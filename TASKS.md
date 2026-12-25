@@ -176,3 +176,14 @@
   - **具体要求**：
     - Android `mlock` 锁定流式模型：sherpa-onnx 2.0.4 内部持有 mmap，公开 API 无法取得地址；需评估 JNI 另行映射锁定及 `RLIMIT_MEMLOCK` 配额，设备实测后再实施。
     - ONNX Runtime `.opt.onnx` 图优化缓存：sherpa-onnx 2.0.4 的 C-API / Rust 绑定 / Kotlin Config 均未暴露 `optimized_model_filepath` 或 SessionOptions；需等待上游支持、本地补丁或构建期离线导出方案。
+---
+
+## 阶段六：Windows 中英文输入模式切换（2026-12-25）
+
+- [x] **T16: Windows TSF 单击 Shift 切换中英文输入并支持英文模式语音**
+  - **目标文件**：`rust/conime-engine/src/lib.rs`、`rust/conime-tsf-impl/src/lib.rs`、`rust/conime-tsf-impl/src/voice.rs`、`rust/conime-voice-protocol/src/lib.rs`、`rust/conime-voice/src/engine.rs`、`rust/conime-tray/src/main.rs`、`rust/conime-win-tests/src/engine_tests.rs`
+  - **具体要求**：
+    - 在 `conime-engine` 增加独立 Shift 按下/松开检测（`InputModeTracker`）与中英文模式状态：仅无其他按键配合的单击 Shift 触发切换；`Shift+经纬数字`、`Shift+Tab`、`Shift` 标点、长按等组合保持原行为。
+    - 英文模式下 26 个字母键直接提交半角 ASCII（`Shift` 大写、`CapsLock` 生效），数字、标点、空格、退格、方向键与 `Ctrl`/`Alt` 快捷键透传，不进入组字、候选窗、虚拟键盘或长按面板；再次单击 Shift 回到注音。
+    - 新增命名管道 `Command::English(bool)` 同步当前输入模式（客户端重新获焦/重连时重发），TSF 兜底语音与托盘全局语音热键均按当前模式设置 `StartOptions.chinese = !english`，英文模式语音定稿直接提交当前上下文。
+  - **验收标准**：`windows\build.ps1 -Test` 通过；`engine_tests` 覆盖 Shift 单击/组合状态机、英文模式 26 字母大小写直输、数字/标点/快捷键透传、长按禁用与切回注音；协议往返与既有语音/引擎测试保持通过。

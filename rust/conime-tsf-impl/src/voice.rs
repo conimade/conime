@@ -54,6 +54,7 @@ pub struct VoiceClient {
     sender: Option<Sender<TransportMsg>>,
     queue: Arc<EventQueue>,
     focus: Arc<AtomicBool>,
+    english: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -68,16 +69,19 @@ impl VoiceClient {
             events: Mutex::new(VecDeque::new()),
         });
         let focus = Arc::new(AtomicBool::new(false));
+        let english = Arc::new(AtomicBool::new(false));
         let queue_thread = queue.clone();
         let focus_thread = focus.clone();
+        let english_thread = english.clone();
         let join = thread::Builder::new()
             .name("conime-voice-ipc".to_string())
-            .spawn(move || run_transport(rx, queue_thread, focus_thread))
+            .spawn(move || run_transport(rx, queue_thread, focus_thread, english_thread))
             .ok()?;
         Some(Self {
             sender: Some(tx),
             queue,
             focus,
+            english,
             join: Some(join),
         })
     }
@@ -90,6 +94,10 @@ impl VoiceClient {
 
     pub fn set_focus(&self, focused: bool) {
         self.focus.store(focused, Ordering::Relaxed);
+    }
+
+    pub fn set_english(&self, english: bool) {
+        self.english.store(english, Ordering::Relaxed);
     }
 
     pub fn drain_events(&self) -> Vec<VoiceEvent> {
@@ -117,9 +125,11 @@ fn run_transport(
     rx: mpsc::Receiver<TransportMsg>,
     queue: Arc<EventQueue>,
     focus: Arc<AtomicBool>,
+    english: Arc<AtomicBool>,
 ) {
     let mut stream: Option<PipeStream> = None;
     let mut last_focus_sent: Option<bool> = None;
+    let mut last_english_sent: Option<bool> = None;
     let mut pending: VecDeque<(Instant, Command)> = VecDeque::new();
 
     'outer: loop {
@@ -127,6 +137,7 @@ fn run_transport(
             if let Some(connected) = PipeStream::connect(DEFAULT_PIPE_NAME, 40) {
                 stream = Some(connected);
                 last_focus_sent = None;
+                last_english_sent = None;
             }
         }
 
@@ -160,6 +171,7 @@ fn run_transport(
                         if !active.send_command(&command) {
                             stream = None;
                             last_focus_sent = None;
+                            last_english_sent = None;
                             if critical {
                                 queue.push(VoiceEvent::Error(VoiceError::Internal));
                             }
@@ -178,12 +190,33 @@ fn run_transport(
         if let Some(active) = stream.as_mut() {
             // Keep the tray pre-roll state in sync with the IME focus.
             let focused = focus.load(Ordering::Relaxed);
-            if last_focus_sent != Some(focused) {
+            let focus_changed = last_focus_sent != Some(focused);
+            if focus_changed && focused {
+                // Another TSF client may have changed the shared mode since
+                // this client last had focus; resend our mode on activation.
+                last_english_sent = None;
+            }
+            if focus_changed {
                 if active.send_command(&Command::Focus(focused)) {
                     last_focus_sent = Some(focused);
                 } else {
                     stream = None;
                     last_focus_sent = None;
+                    last_english_sent = None;
+                }
+            }
+        }
+
+        if let Some(active) = stream.as_mut() {
+            // Keep the tray voice-hotkey hook aligned with the active mode.
+            let english_input = english.load(Ordering::Relaxed);
+            if last_english_sent != Some(english_input) {
+                if active.send_command(&Command::English(english_input)) {
+                    last_english_sent = Some(english_input);
+                } else {
+                    stream = None;
+                    last_focus_sent = None;
+                    last_english_sent = None;
                 }
             }
         }
@@ -201,6 +234,7 @@ fn run_transport(
                 if !active.send_command(&command) {
                     stream = None;
                     last_focus_sent = None;
+                    last_english_sent = None;
                     if critical {
                         queue.push(VoiceEvent::Error(VoiceError::Internal));
                     }
@@ -230,6 +264,7 @@ fn run_transport(
                 PollResult::Closed => {
                     stream = None;
                     last_focus_sent = None;
+                    last_english_sent = None;
                 }
             }
         }

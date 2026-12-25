@@ -65,6 +65,7 @@ struct VoiceHookState {
     held: AtomicBool,
     companion_ctrl: AtomicBool,
     script_mode: Mutex<ScriptMode>,
+    english_input: Arc<AtomicBool>,
 }
 
 static VOICE_HOOK: OnceLock<VoiceHookState> = OnceLock::new();
@@ -189,7 +190,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
                     let options = StartOptions {
-                        chinese: true,
+                        chinese: !state.english_input.load(Ordering::SeqCst),
                         script_mode,
                     };
                     if state.sender.start(options) {
@@ -219,6 +220,7 @@ fn install_voice_keyboard_hook(host: &conime_voice::VoiceHost) -> bool {
             held: AtomicBool::new(false),
             companion_ctrl: AtomicBool::new(false),
             script_mode: Mutex::new(ScriptMode::Traditional),
+            english_input: host.english_input(),
         };
         if VOICE_HOOK.set(state).is_err() {
             return false;

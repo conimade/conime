@@ -15,7 +15,8 @@ use std::thread::JoinHandle;
 use conime_com::*;
 use conime_config as config;
 use conime_engine::{
-    local_index_for_badge, CandidateStreamBatch, Engine, EngineOutcome, KeyInput, WindowState,
+    local_index_for_badge, CandidateStreamBatch, Engine, EngineOutcome, InputModeTracker, KeyInput,
+    WindowState,
 };
 use conime_ui::{
     prewarm_candidate_font, Attachment, CandidateWindow, VirtualKeyboard, VoiceCapsule,
@@ -41,6 +42,7 @@ const VK_TAB: u32 = 0x09;
 const VK_SHIFT: u32 = 0x10;
 const VK_CONTROL: u32 = 0x11;
 const VK_MENU: u32 = 0x12;
+const VK_CAPITAL: u32 = 0x14;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_PRIOR: u32 = 0x21;
 const VK_NEXT: u32 = 0x22;
@@ -241,6 +243,7 @@ struct Inner {
     long_press_vk: u32,
     long_press_input: KeyInput,
     badge_held_vk: u32,
+    mode_tracker: InputModeTracker,
     stream_queue: Arc<Mutex<VecDeque<CandidateStreamBatch>>>,
     tray_thread: Option<JoinHandle<()>>,
     prewarm_thread: Option<JoinHandle<()>>,
@@ -287,6 +290,7 @@ impl Inner {
             long_press_vk: 0,
             long_press_input: KeyInput::default(),
             badge_held_vk: 0,
+            mode_tracker: InputModeTracker::default(),
             stream_queue: Arc::new(Mutex::new(VecDeque::new())),
             tray_thread: None,
             prewarm_thread: None,
@@ -392,7 +396,25 @@ impl Inner {
                 && !self.context.is_null()
                 && !self.thread_mgr.is_null();
             client.set_focus(focused);
+            client.set_english(self.engine.english_input());
         }
+    }
+
+    fn toggle_input_mode(&mut self) {
+        let english = !self.engine.english_input();
+        self.commit_pending_edit();
+        self.cancel_pending_long_press();
+        self.badge_held_vk = 0;
+        self.window.cancel_pending_selection();
+        let commit = self.engine.commit_composition();
+        self.engine.set_english_input(english);
+        if !commit.is_empty() {
+            self.request_edit(&commit, &[], false);
+        } else if !self.composition.is_null() {
+            self.request_edit(&[], &[], false);
+        }
+        self.sync_voice_focus();
+        self.update_candidate_window();
     }
 
     fn reload_voice_settings(&mut self) {
@@ -484,7 +506,7 @@ impl Inner {
         self.capsule.show_listening(anchor.as_ref());
         self.start_voice_caret_tracking();
         let options = StartOptions {
-            chinese: true,
+            chinese: !self.engine.english_input(),
             script_mode: Self::script_mode_from_config(),
         };
         if let Some(client) = &self.voice_client {
@@ -705,6 +727,7 @@ impl Inner {
         }
         self.cancel_pending_long_press();
         self.badge_held_vk = 0;
+        self.mode_tracker.reset();
         unsafe {
             release_slot(&mut self.composition);
             com_add_ref(context);
@@ -864,6 +887,7 @@ impl Inner {
             return S_OK;
         }
         self.active = false;
+        self.mode_tracker.reset();
         self.cancel_voice_session(false);
         self.stop_voice_caret_tracking();
         self.commit_pending_edit();
@@ -940,6 +964,7 @@ impl Inner {
     fn on_set_focus(&mut self, foreground: BOOL) -> HRESULT {
         self.voice_foreground = foreground != 0;
         if foreground == 0 {
+            self.mode_tracker.reset();
             self.cancel_voice_session(true);
             self.sync_voice_focus();
             self.commit_pending_edit();
@@ -990,6 +1015,10 @@ impl Inner {
         if self.voice_active() {
             return S_OK;
         }
+        if is_shift_key(vk) {
+            unsafe { *eaten = 1 };
+            return S_OK;
+        }
         let input = Self::build_key_input(vk);
         unsafe {
             *eaten = if self.engine.can_handle(&input) { 1 } else { 0 };
@@ -1011,8 +1040,12 @@ impl Inner {
         let matched = vk < 256 && self.eaten_keys[vk];
         let hotkey_release =
             self.active && self.voice_hotkey_held && self.hotkey_matches_release(vk_num, lparam);
+        let shift_pending = self.active
+            && self.engine.is_initialized()
+            && is_shift_key(vk_num)
+            && self.mode_tracker.shift_down();
         unsafe {
-            *eaten = if matched || hotkey_release { 1 } else { 0 };
+            *eaten = if matched || hotkey_release || shift_pending { 1 } else { 0 };
         }
         if self.active
             && !self.voice_active()
@@ -1265,6 +1298,7 @@ impl Inner {
         }
         let vk_num = wparam as u32;
         let repeated = (lparam & (1isize << 30)) != 0;
+        self.mode_tracker.key_down(vk_num, repeated);
         if self.is_voice_hotkey(vk_num, lparam) {
             if !repeated
                 && matches!(self.voice_phase, VoicePhase::Idle | VoicePhase::Notice)
@@ -1288,7 +1322,13 @@ impl Inner {
         if self.voice_active() {
             return S_OK;
         }
-        let input = Self::build_key_input(vk_num);
+        let mut input = Self::build_key_input(vk_num);
+        if self.engine.english_input()
+            && (b'A' as u32..=b'Z' as u32).contains(&input.vk)
+            && (unsafe { GetKeyState(VK_CAPITAL as i32) } as u16 & 1) != 0
+        {
+            input.shift = !input.shift;
+        }
 
         if (self.long_press_pending || self.engine.is_long_press_open())
             && input.vk == self.long_press_vk
@@ -1316,6 +1356,13 @@ impl Inner {
         }
         if self.long_press_pending && input.vk != self.long_press_vk {
             self.flush_pending_long_press();
+        }
+        if is_shift_key(input.vk) {
+            if (input.vk as usize) < 256 {
+                self.eaten_keys[input.vk as usize] = true;
+            }
+            unsafe { *eaten = 1 };
+            return S_OK;
         }
         if !self.engine.can_handle(&input) {
             return S_OK;
@@ -1386,10 +1433,17 @@ impl Inner {
         }
         unsafe { *eaten = if matched || released { 1 } else { 0 } };
         if !self.active {
+            self.mode_tracker.reset();
             return S_OK;
         }
         if released || self.voice_active() {
+            self.mode_tracker.reset();
             return S_OK;
+        }
+        let shift_was_down = self.mode_tracker.shift_down();
+        let shift_tap = self.mode_tracker.key_up(vk_num);
+        if is_shift_key(vk_num) && (shift_was_down || matched) {
+            unsafe { *eaten = 1 };
         }
 
         if self.long_press_pending && wparam as u32 == self.long_press_vk {
@@ -1414,6 +1468,8 @@ impl Inner {
         }
         if self.engine.has_pending_badge() && is_shift_key(wparam as u32) {
             self.commit_pending_badge_on_shift_release(wparam as u32);
+        } else if shift_tap {
+            self.toggle_input_mode();
         }
         if vk < 256 && self.badge_held_vk == wparam as u32 {
             self.badge_held_vk = 0;
@@ -1454,6 +1510,7 @@ impl Inner {
             }
         }
         if context != self.context {
+            self.mode_tracker.reset();
             self.cancel_voice_session(true);
             self.commit_pending_edit();
             self.cancel_pending_long_press();
@@ -1502,6 +1559,7 @@ impl Inner {
 
     fn on_pop_context(&mut self, context: RawCom) -> HRESULT {
         if !context.is_null() && context == self.context {
+            self.mode_tracker.reset();
             self.cancel_voice_session(true);
             self.commit_pending_edit();
             self.cancel_pending_long_press();

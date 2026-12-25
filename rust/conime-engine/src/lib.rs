@@ -75,6 +75,53 @@ pub struct KeyInput {
     pub alt: bool,
 }
 
+/// Detects a standalone Shift tap (Shift pressed and released without any
+/// other key) so the IME can toggle between Zhuyin and direct English input
+/// without interfering with Shift+digit badge selection, Shift+Tab, Shift
+/// punctuation or Shift+letter capitalization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputModeTracker {
+    shift_down: bool,
+    chorded: bool,
+}
+
+impl InputModeTracker {
+    pub fn key_down(&mut self, vk: u32, repeated: bool) {
+        if is_shift_key(vk) {
+            if repeated || self.shift_down {
+                return;
+            }
+            self.shift_down = true;
+            self.chorded = false;
+        } else if self.shift_down {
+            self.chorded = true;
+        }
+    }
+
+    /// Returns true when releasing this key completes an unmodified Shift tap.
+    pub fn key_up(&mut self, vk: u32) -> bool {
+        if !is_shift_key(vk) || !self.shift_down {
+            return false;
+        }
+        let toggle = !self.chorded;
+        self.reset();
+        toggle
+    }
+
+    pub fn reset(&mut self) {
+        self.shift_down = false;
+        self.chorded = false;
+    }
+
+    pub fn shift_down(&self) -> bool {
+        self.shift_down
+    }
+}
+
+pub fn is_shift_key(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0xA0 | 0xA1)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineOutcome {
     pub eaten: bool,
@@ -392,6 +439,7 @@ pub struct Engine {
     initialized: bool,
     script_mode: ScriptMode,
     full_width_symbols: bool,
+    english_input: bool,
     asset_dir: PathBuf,
     learned_path: Option<PathBuf>,
 
@@ -442,6 +490,7 @@ impl Engine {
             initialized: false,
             script_mode: ScriptMode::Traditional,
             full_width_symbols: true,
+            english_input: false,
             asset_dir: PathBuf::new(),
             learned_path: None,
             buffer: Vec::new(),
@@ -520,6 +569,31 @@ impl Engine {
         self.learn_sequence = 0;
         self.symbols_open = false;
         self.symbols_loaded = false;
+        self.english_input = false;
+    }
+
+    pub fn english_input(&self) -> bool {
+        self.english_input
+    }
+
+    /// Switches between Zhuyin composition and direct ASCII letter input.
+    /// Any in-progress composition is finalized by the caller beforehand.
+    pub fn set_english_input(&mut self, english: bool) {
+        if self.english_input == english {
+            return;
+        }
+        self.english_input = english;
+        self.reset();
+    }
+
+    /// Finalizes the active Zhuyin composition (if any) for an input-mode
+    /// switch without touching the selected English mode.
+    pub fn commit_composition(&mut self) -> Vec<u16> {
+        if self.buffer.is_empty() {
+            self.clear_composition();
+            return Vec::new();
+        }
+        self.finalize_current()
     }
 
     /// Starts a background candidate query worker. The worker maps its own
@@ -962,7 +1036,7 @@ impl Engine {
     }
 
     pub fn can_long_press(&self, vk: u32) -> bool {
-        self.long_press_symbols(vk).len() >= 2
+        !self.english_input && self.long_press_symbols(vk).len() >= 2
     }
 
     pub fn begin_long_press(&mut self, vk: u32) -> bool {
@@ -1424,9 +1498,16 @@ impl Engine {
         self.close_symbols();
     }
 
+    fn is_ascii_letter_key(vk: u32) -> bool {
+        (b'A' as u32..=b'Z' as u32).contains(&vk)
+    }
+
     pub fn can_handle(&self, input: &KeyInput) -> bool {
         if input.ctrl || input.alt {
             return false;
+        }
+        if self.english_input {
+            return Self::is_ascii_letter_key(input.vk);
         }
         if input.shift && Self::is_digit_key(input.vk) && self.has_visible_grid() {
             return true;
@@ -1586,6 +1667,18 @@ impl Engine {
     fn handle_key_internal(&mut self, input: &KeyInput) -> EngineOutcome {
         let mut out = EngineOutcome::default();
         if input.ctrl || input.alt {
+            return out;
+        }
+        if self.english_input {
+            if Self::is_ascii_letter_key(input.vk) {
+                let character = if input.shift {
+                    input.vk as u16
+                } else {
+                    (input.vk as u16) + (b'a' - b'A') as u16
+                };
+                out.commit_text.push(character);
+                out.eaten = true;
+            }
             return out;
         }
         let needs_complete_candidates = input.vk == VK_TAB

@@ -2,6 +2,11 @@
 
 ## 未发布 — 2026-12-25
 
+### 新增（Windows 中英文输入模式切换）
+
+- Windows：注音模式下单击 `Shift` 切换到英文直输模式，英文模式下再次单击 `Shift` 切回注音；仅无其他按键配合的独立 `Shift` 按下/松开触发切换，原有 `Shift+经纬数字` 选字、`Shift+Tab` 符号/候选、`Shift` 标点及长按行为保持不变。英文模式 26 个字母直接提交半角 ASCII（`Shift` 大写、`CapsLock` 生效），数字/标点/空格/退格/方向键与 `Ctrl`/`Alt` 快捷键透传，不进入组字、候选窗、虚拟键盘或长按面板。
+- Windows 语音：新增命名管道 `Command::English(bool)` 同步 TSF 当前输入模式（重新获焦或重连时重发），托盘全局语音热键按最新模式设置 `StartOptions.chinese=false` 使用英文标点清洗风格（仍接受中英混说），英文模式下语音定稿直接提交当前上下文。
+
 ### 改进（离线语音零延迟优化）
 
 - Windows：语音守护进程默认常驻模型（`unload_after_idle: None`），仅在关闭语音输入或托盘退出时释放；托盘启动与设置重新启用时立即后台预加载，加载后对 Silero VAD、流式 Zipformer 与 SenseVoice 执行 0.5 秒静音全链路预热，避免首次真实按键承担模型加载与 ORT 首次执行开销；托盘进程最佳努力调用 `SetProcessWorkingSetSize(512 MB, 1 GB)` 提升工作集配额，降低后台闲置被系统裁剪的概率（非 `VirtualLock` 硬锁页）。
@@ -18,7 +23,7 @@
 ### 验证
 
 - `cargo test --manifest-path Cargo.toml -p conime-voice`：12 项单元测试 + 5 项集成测试全部通过（含新增 `preload_keeps_models_resident_and_first_start_reuses_them`，覆盖启动预加载、常驻复用与禁用释放）。
-- `windows\build.ps1 -Test`：Rust x64 Release 构建通过，全部工作区单元/集成测试、`engine_tests` 与 `com_smoke` 通过。
+- `windows\build.ps1 -Test`：Rust x64 Release 构建通过，全部工作区单元/集成测试、`engine_tests`（含 Shift 单击模式切换状态机与英文模式 26 字母大小写/透传/长按禁用用例）与 `com_smoke` 通过。
 - Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 均通过（仅既有弃用警告）；Release APK 318,791,933 字节（约 304 MiB），检查确认 `assets/sherpa/*.onnx` 与 `conime_core.bin` 均以 stored（未压缩）方式打包。
 
 ## v1.2.5 — 2026-12-24

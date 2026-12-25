@@ -37,6 +37,13 @@
 - 只输入了声母/韵母前缀（例如只按了 ㄅ）时，候选窗列出所有以该前缀开头的音节候选；原始注音串显示在候选窗标题。
 - 上屏后自动统计每个读音下各候选字的使用次数，保存在 `%APPDATA%\Conime\zhuyin_learned.txt`（每个读音最多保留 12 个候选）；常用字按使用次数从高到低自动排到前面，次数相同则最近选择的优先。旧版仅保存候选顺序的文件会自动兼容读取（视为次数相同）。
 
+### 中英文输入模式（单击 Shift 切换）
+
+- 在注音输入状态下**单击** `Shift`（按下后不配合其他按键直接松开）切换到英文直输模式；在英文模式下再次单击 `Shift` 切回注音模式。每次 TSF 服务激活默认回到注音模式，切换焦点不会重置当前会话已选模式。
+- 英文模式下 26 个字母键直接向应用提交半角 ASCII 字母（`a`–`z`；按住 `Shift` 或开启 `CapsLock` 时输出大写），不进入注音组字，也不显示候选窗、虚拟键盘或长按符号面板。数字、标点、空格、`Enter`、`Backspace`、方向键及 `Ctrl`/`Alt` 快捷键原样透传给应用。
+- `Shift` 与其他按键的组合保持原有语义：候选窗/符号面板显示时 `Shift+经纬数字` 选字、空闲/组字时 `Shift+Tab` 打开符号面板或切换上一个候选、`Shift+,` / `Shift+.` / `Shift+/` 输出标点，以及英文模式下 `Shift+字母` 输出大写字母，均不会触发模式切换。
+- 英文模式同样支持离线语音输入：语音热键触发时按当前模式设置 `StartOptions.chinese = false`（英文标点风格；中英混说仍可识别），松开热键后定稿文本直接提交到当前输入上下文。TSF 通过命名管道 `Command::English` 同步当前模式，托盘全局热键钩子与重连/重新获焦都会使用最新模式。
+
 ### 8×8 候选窗（每页 64 个）
 
 - 候选窗固定为 **8 列 × 8 行 = 64 格**，从上到下、从左到右排列；空间不足时最后一页只显示实际候选数。
@@ -341,7 +348,7 @@ windows/
 
 已在本机（Windows 10/11 内核 10.0.26300，非管理员会话）完成：
 
-- **未发布（离线语音零延迟优化）**：`windows\build.ps1 -Test` 通过：Rust x64 Release 构建无错误，`conime-voice` 12 项单元 + 5 项集成测试（含启动预加载常驻/禁用释放与首次会话复用预加载模型）、全部工作区测试、`engine_tests` 与 `com_smoke` 全部通过；Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 通过。
+- **未发布（离线语音零延迟优化 + Windows 中英文模式切换）**：`windows\build.ps1 -Test` 通过：Rust x64 Release 构建无错误，`conime-voice` 12 项单元 + 5 项集成测试（含启动预加载常驻/禁用释放与首次会话复用预加载模型）、全部工作区测试、`engine_tests` 与 `com_smoke` 全部通过；`engine_tests` 新增单击 Shift 状态机（独立切换/组合不切换）与英文模式 26 字母大小写直输、数字/标点/快捷键透传、长按禁用及切回注音用例；Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 通过。
 - **v1.2.5**：`build.cmd 2` / `windows\package_msi.ps1 -Test` 构建与全部 Rust 单元/集成测试、`engine_tests`、`com_smoke` 通过，生成 `Conime-1.2.5-x64.msi`；Windows 11 记事本实测右 Alt 开始录音、胶囊切换「正在聆听…」→「识别中…」、流式组合预览、定稿提交、失焦取消与胶囊跟随输入光标正常；F2 / 右 Ctrl / 普通 Alt 与 AltGr 未受影响；设置页显示 `版本 v1.2.5`。
 - **v1.2.4**：`windows\build.ps1 -Test`：Cargo/Rust x64 Release 构建通过，无编译警告；`engine_tests` 与 `com_smoke` 全部通过，产物不依赖 `VCRUNTIME140.dll` / `MSVCP*.dll`。
 - MSI 验证：`windows\package_msi.ps1 -NoBuild -Version 1.2.4` 生成 `Conime-1.2.4-x64.msi`，MSI 元数据 `ProductVersion=1.2.4`、内嵌文件与版本化实现 DLL 哈希名一致，`msiexec /a` 管理安装解包内容完整；相同 WiX 定义的 `1.2.0` 包已在管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中仅 `zh-Hans-CN` 出现一个 Conime 简体配置（旧版 `zh-Hant-TW`/`0x0404` 残留会被自动清理），开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
