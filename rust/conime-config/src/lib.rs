@@ -1177,6 +1177,7 @@ pub fn ensure_tray_running() -> bool {
     command.push(b'"' as u16);
     command.extend_from_slice(&exe);
     command.push(b'"' as u16);
+    command.extend(" --autostart".encode_utf16());
     command.push(0);
     let mut dir_nul = directory.clone();
     dir_nul.push(0);

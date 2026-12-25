@@ -57,7 +57,7 @@
                            Key="Software\Microsoft\Windows\CurrentVersion\Run"
                            Name="ConimeTray"
                            Type="string"
-                           Value="&quot;[INSTALLFOLDER]conime_tray.exe&quot;"
+                           Value="&quot;[INSTALLFOLDER]conime_tray.exe&quot; --autostart"
                            KeyPath="yes" />
           </Component>
           <Component Id="ConimeSherpaCApiDll" Guid="52E68007-9CD6-4DD3-929C-AD2B2AA0D8F5" Win64="yes">

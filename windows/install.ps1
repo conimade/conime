@@ -147,10 +147,10 @@ if ($startMenu -and (Test-Path -LiteralPath $settingsExe)) {
 $trayExe = Join-Path $InstallDir 'conime_tray.exe'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 New-Item -Path $runKey -Force | Out-Null
-Set-ItemProperty -Path $runKey -Name 'ConimeTray' -Value ('"' + $trayExe + '"')
+Set-ItemProperty -Path $runKey -Name 'ConimeTray' -Value ('"' + $trayExe + '" --autostart')
 if (-not $SkipTrayStart -and (Test-Path -LiteralPath $trayExe)) {
     try {
-        Start-Process -FilePath $trayExe -WorkingDirectory $InstallDir | Out-Null
+        Start-Process -FilePath $trayExe -ArgumentList '--autostart' -WorkingDirectory $InstallDir | Out-Null
     } catch {
         Write-Warning ('未能启动托盘程序: ' + $_.Exception.Message)
     }

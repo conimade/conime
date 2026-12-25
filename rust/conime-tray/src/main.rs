@@ -25,7 +25,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, SetPriorityClass, SetProcessWorkingSetSize,
+    BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
@@ -484,6 +487,35 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+fn is_autostart_invocation() -> bool {
+    std::env::args()
+        .skip(1)
+        .any(|arg| arg.eq_ignore_ascii_case("--autostart"))
+}
+
+/// Restore normal scheduling priority once the autostart preload has finished
+/// (or after a bounded grace period) so live voice inference stays responsive.
+fn restore_priority_when_loaded(host: &conime_voice::VoiceHost) {
+    let stats = host.stats();
+    if std::thread::Builder::new()
+        .name("conime-voice-priority".to_string())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !stats.loaded() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            unsafe {
+                let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+            }
+        })
+        .is_err()
+    {
+        unsafe {
+            let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+        }
+    }
+}
+
 fn main() {
     unsafe {
         let mutex_name = to_wide_nul(TRAY_MUTEX_NAME);
@@ -547,13 +579,24 @@ fn main() {
 
         // The voice engine lives inside this tray process (never inside the
         // injected TSF DLL); it talks to the TSF through a named pipe.
-        if config::load_voice_enabled() {
+        let voice_enabled = config::load_voice_enabled();
+        if voice_enabled {
             tune_voice_working_set();
         }
+        // Session autostart runs below normal priority while the background
+        // model preload warms up so logon and foreground apps stay responsive.
+        let lowered_priority = is_autostart_invocation()
+            && voice_enabled
+            && SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) != 0;
         let voice_host = conime_voice::resolve_assets_root()
             .and_then(|root| conime_voice::start_voice_host(&root));
         if let Some(host) = &voice_host {
+            if lowered_priority {
+                restore_priority_when_loaded(host);
+            }
             install_voice_keyboard_hook(host);
+        } else if lowered_priority {
+            let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
         }
 
         let mut msg: MSG = zeroed();
