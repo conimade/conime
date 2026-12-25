@@ -1,6 +1,8 @@
 # Conime Windows 版 UI 架构整改与 `CreateWindowInBand` 实施方案
 
 > **目标概述**：将 Conime Windows 版（Rust TSF 实现）的全部浮层 UI（候选窗、虚拟键盘、提交动画浮层、语音胶囊）统一收敛至注入宿主进程的 TSF 实现 DLL（`conime-tsf-impl`）内部创建，并通过动态探测宿主前景窗口的 Window Band 调用 `CreateWindowInBand`（不可用或普通桌面窗口时安全回退至 `CreateWindowExW`），从根本上解决跨进程权限断层与系统高优先级界面（开始菜单、系统搜索框、UWP 应用、锁屏等）遮挡输入法窗口的问题。
+>
+> **实施状态（已完成，未发布）**：`rust/conime-ui/src/window_band.rs`、`BandAwareWindow`、候选窗/提交动画浮层/虚拟键盘/`VoiceCapsuleWindow` 接入、`conime-tray` 无语音 UI 守护进程、`conime-voice-protocol::VoiceUiFrame` 状态投影、窗口类模块哈希后缀与 `Deactivate` 清理、`engine_tests` 10 轮创建/销毁及回退/协议测试均已落地并通过 `windows\build.ps1 -Test`。此外，为避免 Windows 11 开始菜单等 AppContainer TSF 宿主无法读取 `HKCU` 而回退默认繁体，配置在保留注册表兼容写入的同时原子镜像到 `%APPDATA%\Conime\config\settings.ini` 并授予 AppContainer 只读权限，读取时快照优先。详见 `CHANGELOG.md`、`TASKS.md` 与 `windows/README.md`。
 
 ---
 

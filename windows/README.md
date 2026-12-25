@@ -13,6 +13,14 @@
 - 从旧的单体 `conime_tsf.dll` 升级到本架构时，升级前已经启动并加载旧 DLL 的进程必须重启一次；进入新架构后，仅更新实现 DLL 时，已启动的宿主无需重启。若将来修改壳本身（`conime_tsf.dll`），仍需要重启已加载旧壳的宿主。
 - 实现在运行时会刷新读取 `ShowVirtualKeyboard` 等用户设置，因此同一轮设置广播既会触发热重载检查，也会即时生效现有候选窗设置。
 
+### 进程内浮层、Window Band 与设置快照
+
+- 全部输入法浮层（8×8 候选窗、虚拟键盘、提交动画离屏/精灵浮层、语音状态胶囊）均由注入宿主进程的 `conime_tsf_impl_<hash>.dll` 内存创建与绘制，`conime_tray.exe` 仅保留系统托盘图标、全局语音热键钩子与离线音频/ASR 推理守护进程，不创建或绘制任何语音胶囊窗口。
+- `conime-ui/src/window_band.rs` 使用 `OnceLock` 缓存 `user32.dll` 的 `GetWindowBand` / `CreateWindowInBand`，通过当前 `ITfContextView::GetWnd()`（空时依次回退 `GetFocus()`、`GetForegroundWindow()`）解析宿主 Band；高 Band（如 Windows 11 开始菜单 / 搜索框的 `ZBID_SYSTEM_TOOLS`）优先用 `CreateWindowInBand` 建窗，API 不可用、失败或普通桌面 Band 时自动回退 `CreateWindowExW`，空/无效句柄或原始 Band 0 统一按 `ZBID_DESKTOP` 处理。
+- 候选窗、提交动画浮层、虚拟键盘与语音胶囊共享 `BandAwareWindow`：记录请求 Band 与唯一窗口类名，同 Band 复用、跨 Band 先销毁再重建，并记住回退窗口的请求 Band 以避免反复重建；候选窗重建后会重新安装回调并重定向语音事件通知窗口。语音胶囊重建时保留当前可见状态、锚点与预览/提示文本。
+- 所有实现 DLL 窗口类名带模块路径哈希后缀（`<Class>_<16位十六进制>`）；`Deactivate` 与组件 `destroy` 会销毁全部窗口并 `UnregisterClassW` 对应窗口类，支持同一宿主进程连续热重载而不发生类名冲突或悬空 HWND。
+- 设置除继续写入 `HKCU\Software\Conime\IME` 兼容旧版外，还会以唯一临时文件 + `sync_all` + `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 原子镜像到 `%APPDATA%\Conime\config\settings.ini`，并对目录/文件非破坏性追加 `ALL APPLICATION PACKAGES` / `ALL RESTRICTED APPLICATION PACKAGES` 只读执行权限。读取时快照文件优先，文件不存在时回退注册表；托盘与设置程序启动时会自动补齐/修复快照，解决开始菜单等 AppContainer 宿主无法读取 `HKCU` 导致简体设置回退为默认繁体的问题。
+
 ## 功能与按键
 
 ### 注音组字（台湾标准/大千键位）
@@ -49,7 +57,7 @@
 
 - 候选窗固定为 **8 列 × 8 行 = 64 格**，从上到下、从左到右排列；空间不足时最后一页只显示实际候选数。
 - 标题左侧显示当前注音串（符号面板显示“符號”），右侧显示 `当前页/总页数`。
-- 每个候选格右上角以设置中的高亮色显示经纬角标：横向为经线 1–8（第一位），竖向为纬线 1–8（第二位），例如左上角为 `11`，第 1 列第 6 行为 `16`（默认 `#E53935`，选中格为白色）；颜色保存在 `HKCU\Software\Conime\IME\CandidateBadgeColor`。
+- 每个候选格右上角以设置中的高亮色显示经纬角标：横向为经线 1–8（第一位），竖向为纬线 1–8（第二位），例如左上角为 `11`，第 1 列第 6 行为 `16`（默认 `#E53935`，选中格为白色）；颜色保存在 `HKCU\Software\Conime\IME\CandidateBadgeColor`，并镜像到 `%APPDATA%\Conime\config\settings.ini` 供受限宿主读取。
 - 候选窗或符号面板显示时按住 `Shift` 输入经纬数字即可上屏对应项：例如按住 `Shift` 依次按 `1`、`6` 选中角标 `16`（经线 1、纬线 6，即第 1 列第 6 行）的候选；第一位 `1`–`8` 为经线，待输入第二位 `1`–`8` 纬线后立即上屏；若只按了第一位数字就松开 `Shift`（例如按住 `Shift` 按 `7` 后松开），则选中该经线第 1 行的角标（如 `71`，即第 7 列第 1 行）并上屏；`0`、`9`、超出当前页实际项数的空格被吞掉并保持组合。
 - 按住 `Shift` 选字时带有可调的选字与上屏动效（见下节）：第一位数字将对应列作为一个整体自上而下用红色填充（跨过格间缝隙连续填充，而非逐格填充），第二位数字将对应行作为一个整体自左至右用青色填充；行填充完成后通过关键帧过渡让选中格平滑变为蓝底白字、列/行填充同步淡出，随后停留可配置的选字后上屏延迟（默认 350 ms）再上屏：选中字在 100 ms 内以关键帧缓动放大到 200%，沿缓入缓出的抛物线抛向输入光标位置并在末段加速缩小消失；打字越快，抛射速度越快。
 - 候选窗默认选中第 1 个候选；`Tab`：移到下一个候选，`Shift+Tab`：移到上一个候选，均按从左到右、从上到下循环（到达最后一个后再按回到第一个，反之亦然）。
@@ -64,7 +72,7 @@
 
 ### 选字与上屏动效
 
-- 所有动效参数均可在“Conime 设置”中调整并即时生效（主开关关闭时恢复为直接选字/上屏，无填充、抛射及窗口过渡动画），保存在 `HKCU\Software\Conime\IME`：
+- 所有动效参数均可在“Conime 设置”中调整并即时生效（主开关关闭时恢复为直接选字/上屏，无填充、抛射及窗口过渡动画），保存在 `HKCU\Software\Conime\IME` 并镜像到 `%APPDATA%\Conime\config\settings.ini`：
   - `AnimationsEnabled`：是否启用选字与上屏动效（默认开启）。
   - `ColumnFillColor` / `ColumnFillDurationMs`：第一位经纬数字的列填充颜色（默认红色 `#E53935`）与自上而下填充时长（默认 220 ms，0 为立即完成）。
   - `RowFillColor` / `RowFillDurationMs`：第二位经纬数字的行填充颜色（默认青色 `#00BCD4`）与自左至右填充时长（默认 220 ms，0 为立即完成）。
@@ -86,7 +94,7 @@
 - `Shift+Tab`：空闲时打开/关闭“全部符号”面板；面板与候选窗一样是 **8×8 = 64 格/页**，共 **477 个符号、8 页**（第 8 页 29 个），来自 Android 版符号分类去重后的合集。组字时 `Shift+Tab` 用于向上一个候选循环选字；需要打开符号面板时先按 `Esc` 取消组字。
 - 面板打开时：`Tab`、方向键选符号；`-` / `=`（及 `Page Up/Down`）翻页；`Space` / `Enter` 上屏选中符号并关闭；`Esc` / `Backspace` / `Shift+Tab` 关闭且不输出；其他按键被吞掉，不会漏字到应用。
 - 空闲时在组字状态下按 `Shift+,`、`Shift+.`、`Shift+/`：分别直接输入标点；默认“全角符号”输出 `，`、`。`、`？`，设置为“半角符号”时输出字面 ASCII 的 `,`、`.`、`?`；如果正在组字，会先上屏当前首选字，再紧跟标点。
-- 符号宽度设置（`HKCU\Software\Conime\IME\FullWidthSymbols`，默认 `1` 全角符号，`0` 半角符号）同时控制上述 `Shift` 标点与长按符号输入中 ASCII 标点/符号的全角转换（例如 `,`→`，`、`.`→`。`、`?`→`？`、`<`→`＜`、`!`→`！`）；ASCII 字母与数字保持半角不变。符号面板仍按 `symbols.txt` 原样列出全部半角/全角符号供直接选择。
+- 符号宽度设置（`HKCU\Software\Conime\IME\FullWidthSymbols`，并镜像到设置快照；默认 `1` 全角符号，`0` 半角符号）同时控制上述 `Shift` 标点与长按符号输入中 ASCII 标点/符号的全角转换（例如 `,`→`，`、`.`→`。`、`?`→`？`、`<`→`＜`、`!`→`！`）；ASCII 字母与数字保持半角不变。符号面板仍按 `symbols.txt` 原样列出全部半角/全角符号供直接选择。
 - 不按 Shift 的 `,`、`.`、`/`、`;` 保留为标准注音键位（ㄝ、ㄡ、ㄥ、ㄤ）。
 
 ### 长按按键输入模式
@@ -119,13 +127,13 @@
 >
 > 字典同时收录简繁字，但“繁体”模式只显示繁体候选：`ㄨˋ` 在繁体模式下是“物、務、誤……”，“务”只存在于简体候选集。Android 版如果已切到“简体”模式就能输入“务”；Windows 版此前没有设置界面，默认停留在繁体，所以找不到简体字。现在打开“Conime 设置”（开始菜单、托盘图标右键或候选窗右键）选择“简体”（或“繁简”：繁体候选上屏时转为简体），即可输入“务”等简体字。
 
-使用“Conime 设置”或 `windows\set-script-mode.ps1 -Mode tc|sc|tc_sc|sc_tc` 写入 `HKCU\Software\Conime\IME\ScriptMode`。设置界面保存后会广播刷新消息并立即生效；输入法也会在按键/获得焦点时重新读取设置。学习记录按显示候选保存，跨模式保留。
+使用“Conime 设置”或 `windows\set-script-mode.ps1 -Mode tc|sc|tc_sc|sc_tc` 写入 `HKCU\Software\Conime\IME\ScriptMode`（下次启动/保存设置时同步镜像到 `%APPDATA%\Conime\config\settings.ini`；使用 `set-script-mode.ps1` 修改注册表后重新打开并保存一次设置或重启托盘即可刷新快照）。设置界面保存后会广播刷新消息并立即生效；输入法也会在按键/获得焦点时重新读取设置。学习记录按显示候选保存，跨模式保留。
 
 ### 本地离线语音输入
 
 - 在“Conime 设置”中勾选“启用本地离线语音输入”并选择快捷键后生效（默认右 Alt，可选右 Ctrl / F2 / F3）；关闭时不会拦截热键，也不会启动录音或加载语音模型，并会释放已常驻的语音模型；开启后托盘启动即后台预加载并保持模型常驻。
 - 热键与语音守护逻辑位于 `conime_tray.exe`：托盘通过全局低级键盘钩子（`WH_KEYBOARD_LL`）识别并吞掉热键按下、自动连发与松开事件，仅当语音开关开启且存在已聚焦的 Conime TSF 客户端时触发；Tray 在独立进程中维护 300 ms 预卷/尾音缓冲、Silero VAD、流式 Zipformer 与 SenseVoice 推理，加载后执行 0.5 秒静音推理预热并将工作集配额提升为 512 MB–1 GB（最佳努力），语音开启期间模型常驻、不设空闲释放，关闭语音开关时释放；TSF 宿主 DLL 内不加载模型。
-- 按住热键开始录音时，输入光标附近显示胶囊浮层并切换为「正在聆听…」，松手后立即切换为「识别中…」；流式结果通过 TSF `ITfComposition` 以虚线组合文本实时预览，定稿后替换并提交上屏；无有效语音或失败时显示提示并自动隐藏。浮层会随当前输入光标移动，失焦、取消或切换设置时立即取消录音并清理组合。
+- 按住热键开始录音时，输入法宿主进程内的语音胶囊浮层在光标附近显示并切换为「正在聆听…」，流式识别时在胶囊中显示预览文字并通过 TSF `ITfComposition` 以虚线组合文本实时预览，松手后立即切换为「识别中…」，定稿后替换并提交上屏；无有效语音或失败时显示提示并自动隐藏。浮层由 TSF 实现 DLL 通过 `ITfContextView::GetTextExt` 跟随当前输入光标并始终使用与宿主相同的 Window Band，失焦、取消或切换设置时立即取消录音并清理组合。
 - 现有右 Ctrl、F2/F3 及普通 Alt / AltGr / 菜单操作不受影响；语音管道安全描述符同时允许当前用户与 AppContainer（`S-1-15-2-1`）。详细架构见 [../docs/windows-voice-architecture.md](../docs/windows-voice-architecture.md)。
 
 ### 托盘图标与鼠标右键
@@ -137,7 +145,7 @@
 
 ### 虚拟键盘（可选）
 
-- 在“Conime 设置”勾选“展示虚拟键盘”并保存后（`HKCU\Software\Conime\IME\ShowVirtualKeyboard=1`，默认关闭），候选窗显示时会在其正上方紧贴并排显示同宽的完整 QWERTY 虚拟键盘，并始终保持在上方（不会改放到候选窗下方）；靠近屏幕顶部时候选窗会为其预留上方空间并整体下移。两块窗口的接缝边均为直角（其余外角保持圆角），中间没有间隙；组合文本与页码标题绘制在虚拟键盘顶部。
+- 在“Conime 设置”勾选“展示虚拟键盘”并保存后（`HKCU\Software\Conime\IME\ShowVirtualKeyboard=1`，同时写入设置快照，默认关闭），候选窗显示时会在其正上方紧贴并排显示同宽的完整 QWERTY 虚拟键盘，并始终保持在上方（不会改放到候选窗下方）；靠近屏幕顶部时候选窗会为其预留上方空间并整体下移。两块窗口的接缝边均为直角（其余外角保持圆角），中间没有间隙；组合文本与页码标题绘制在虚拟键盘顶部。
 - 虚拟键盘按 4 行排列（数字行、QWERTY、ASDF、ZXCV），每个注音/声调键同时标注拉丁键名与注音符号，未映射键（`=`）灰显。
 - 每次输入法实际处理且键盘上有对应键帽的按键（注音、声调、标点以及组字时的 `-`/`=` 翻页键等）都会按固定色表依次高亮对应虚拟键，并循环推进颜色：赤 → 橙 → 黄 → 绿 → 青 → 蓝 → 紫 → 赤……；键帽高亮以关键帧颜色交叉过渡并带轻微缩放回弹，相邻的已高亮键会按按下顺序用同色箭头以关键帧生长动画依次连接，形成可视的按键轨迹。
 - 高亮状态与色表顺序在组字期间持续累积；`Backspace` 删除一次按键输入时同步移除该键的高亮及与其相连的箭头（若同一按键仍有更早的输入则保留该键高亮），移除的键帽高亮以关键帧淡出回普通键色。**有字上屏（空格/回车、`Shift+数字` 选字、鼠标点击候选或符号、自动上屏新声母等）或候选窗隐藏（取消组合 `Esc`、失焦、符号面板关闭、无候选等）后，所有按键高亮与连接箭头清除（可见时高亮淡出），色表重新从赤色开始**；输入法停用或重新激活后同样从赤色重新开始。
@@ -157,7 +165,7 @@
 - **版本号**：窗口右下角显示当前版本（如 `版本 v1.2.5`）。
 - **选字动效**：右侧分组可启用/关闭动效，设置列填充颜色与时长、行填充颜色与时长、选中蓝底颜色。
 - **上屏抛射动效**：右侧分组可设置 SHIFT 选字后上屏延迟（默认 350 ms）、放大时长与比例、抛物线最低/最高高度、抛射基础时长、打字速度影响比例。
-- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode`、`CandidateFontSize`、`CandidateFontFamily`、`CandidateBadgeColor`、`ShowVirtualKeyboard`、`FullWidthSymbols`、`VoiceEnabled`、`VoiceHotkeyVk` 以及上列动效参数），并立即通知正在运行的输入法刷新；即使宿主程序以更高权限运行，输入法也会在下次按键/获得焦点时读取新设置。
+- 点击“保存”写入 `HKCU\Software\Conime\IME`（`ScriptMode`、`CandidateFontSize`、`CandidateFontFamily`、`CandidateBadgeColor`、`ShowVirtualKeyboard`、`FullWidthSymbols`、`VoiceEnabled`、`VoiceHotkeyVk` 以及上列动效参数），并原子镜像到 `%APPDATA%\Conime\config\settings.ini`（受限宿主优先读取该快照），同时广播通知正在运行的输入法刷新，设置立即生效。
 - 支持高 DPI 系统缩放；可用 `Tab` 在控件间切换，`Enter` 保存，`Esc` 关闭。
 
 ## 构建
@@ -245,7 +253,7 @@ MSI 行为：
 2. 安装/升级前停止正在运行的 `conime_tray.exe`；安装后以提权方式（`Impersonate="no"`）调用 64 位 `regsvr32 /s` 注册机器级 COM 与简体中文 TSF 语言配置（`0x0804`，并清理旧版 `0x0404` 配置），再以安装用户身份调用 `regsvr32 /n /i:user /s` 把它加入当前用户输入法列表（列表中只保留一个 Conime 布局）；卸载前停止托盘，先以用户身份移除当前用户配置，再以提权方式反注册机器级配置。这样双击 MSI 经 UAC 提权（MSI_LUA）安装、修复或升级时，机器级注册不会因模拟普通权限用户而失败。
 3. 在“所有用户”开始菜单创建“Conime 设置”快捷方式，写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ConimeTray` 自启动项。
 4. 不在提权安装过程中直接启动托盘，避免托盘以管理员权限运行；下次登录时会由 `Run` 项启动，打开“Conime 设置”时也会自动拉起托盘（也可手动运行 `conime_tray.exe`）。
-5. 固定 `UpgradeCode` 并启用 `MajorUpgrade`：安装更高版本会先卸载旧版本再安装，同版本重装也会替换；降级会被拒绝。升级与卸载默认保留 `%APPDATA%\Conime` 学习数据和 `HKCU\Software\Conime\IME` 设置；需要清空用户数据时运行 `windows\uninstall.ps1 -PurgeData` 或手动删除。
+5. 固定 `UpgradeCode` 并启用 `MajorUpgrade`：安装更高版本会先卸载旧版本再安装，同版本重装也会替换；降级会被拒绝。升级与卸载默认保留 `%APPDATA%\Conime` 学习数据与设置快照、以及 `HKCU\Software\Conime\IME` 设置；需要清空用户数据时运行 `windows\uninstall.ps1 -PurgeData` 或手动删除。
 6. 与脚本安装不同，MSI 使用 Windows Installer 的标准文件替换；若 `conime_tsf.dll` 正被记事本、浏览器、Office 等宿主占用，升级/卸载可能需要关闭这些程序或重启。新架构下仅实现 DLL 与指针更新可由已加载新壳的进程热切换，但 MSI 仍需处理壳文件和被占用文件的延迟替换。
 
 > 从旧的 `install.ps1` 安装迁移到 MSI 时，建议先运行 `windows\uninstall.ps1` 卸载脚本版，再安装 MSI，避免开始菜单出现两个快捷方式。
@@ -285,7 +293,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\uninstall.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\uninstall.ps1 -PurgeData
 ```
 
-卸载会停止托盘程序、删除 `ConimeTray` 启动项、反注册 COM/TSF 配置、删除开始菜单快捷方式、版本化实现 DLL 与 `ImplementationDll` 指针，并移除安装目录中由脚本复制的文件；默认保留用户学习数据与设置。
+卸载会停止托盘程序、删除 `ConimeTray` 启动项、反注册 COM/TSF 配置、删除开始菜单快捷方式、版本化实现 DLL 与 `ImplementationDll` 指针，并移除安装目录中由脚本复制的文件；默认保留用户学习数据、配置快照与设置。
 
 ## 架构与文件
 
@@ -296,15 +304,18 @@ rust/
   conime-core/                字典核心：mmap 解析、候选匹配、简繁过滤/转换、英文联想、学习调频（Android/Windows 共用）
   conime-jni/                 Android JNI 动态库（libconime_core.so）
   conime-com/                 COM/TSF 原始 vtable、接口与 HRESULT/IID 辅助
-  conime-config/              设置注册表读写（ScriptMode、CandidateFontSize、CandidateFontFamily、CandidateBadgeColor、
-                              ShowVirtualKeyboard、FullWidthSymbols、VoiceEnabled、VoiceHotkeyVk 及选字/上屏动效参数）、
+  conime-config/              设置读写（HKCU\Software\Conime\IME + 原子镜像 %APPDATA%\Conime\config\settings.ini 快照、
+                              AppContainer 只读 ACL、ScriptMode/CandidateFontSize/CandidateFontFamily/CandidateBadgeColor/
+                              ShowVirtualKeyboard/FullWidthSymbols/VoiceEnabled/VoiceHotkeyVk 及选字/上屏动效参数）、
                               规范化、变更广播、打开设置与托盘助手
   conime-engine/              可移植注音输入状态机：缓冲、声调替换、自动上屏、
                               8×8 分页、Tab/方向键导航、鼠标点击直上屏、符号面板、标点、长按符号选择、学习、简繁模式
-  conime-ui/                  原生 Win32/GDI 候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、左键点字上屏、右键打开设置、
-                              行列填充/放大/抛物线抛射动效及透明分层抛射浮窗）、虚拟键盘窗口
+  conime-ui/                  原生 Win32/GDI Band 感知窗口底座（window_band.rs：动态 GetWindowBand/CreateWindowInBand、
+                              CreateWindowExW 回退、BandAwareWindow 跨 Band 自动销毁重建）
+                              候选/符号窗口（8×8、双缓冲、DPI 感知、可调字体、左键点字上屏、右键打开设置、
+                              行列填充/放大/抛物线抛射动效及透明分层提交动画浮窗）、虚拟键盘窗口
                               （完整 QWERTY + 注音标注、紧贴候选窗上方同宽无缝拼接、按键赤橙黄绿青蓝紫循环高亮、依次连线箭头与上屏重置）
-                              以及语音状态胶囊浮层（正在聆听/识别中/提示，跟随输入光标）
+                              以及语音状态胶囊 VoiceCapsuleWindow（正在聆听/流式预览/识别中/提示，跟随输入光标，重建保留状态）
   conime-tsf-impl/            可热重载实现 DLL：IConimeImpl、ITfCompositionSink、ITfEditSession、
                               引擎/候选窗/虚拟键盘衔接、语音管道收发、焦点同步与兜底热键、ITfComposition 流式预览、
                               光标追踪胶囊、GUID_LBI_INPUTMODE 语言栏项与中/英文状态图标、模式 compartment 同步，
@@ -313,12 +324,14 @@ rust/
                               设置广播监听窗口、热重载/延迟切换与退休 DLL 回收、DllRegisterServer/DllUnregisterServer/DllInstall
   conime-settings/            原生 Win32 设置界面（简繁模式、候选字体下拉、候选字大小滑块与预览、角标高亮色选择、
                               虚拟键盘开关、全角/半角符号、选字与上屏动效参数、离线语音开关与快捷键、版本号显示，单实例）
-  conime-tray/                通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）、全局 WH_KEYBOARD_LL 语音热键钩子、
-                              离线语音守护进程宿主（命名管道服务端）
+  conime-tray/                无界面后台守护：通知区域托盘图标（右键/左键打开设置，处理 TaskbarCreated）、
+                              全局 WH_KEYBOARD_LL 语音热键钩子、离线语音守护进程宿主（命名管道服务端）；
+                              不创建/绘制语音胶囊或任何输入法浮层窗口
   conime-voice/               离线语音引擎：cpal 采集、16kHz 重采样、前后 300ms 环形缓冲、Silero VAD、
                               Zipformer 流式预览、SenseVoice 定稿与文本后处理、启动预加载/静音预热/常驻（禁用时释放）
-  conime-voice-protocol/      命名管道协议：Command/Event 编解码、服务端/客户端、AppContainer 允许的安全描述符
-  conime-win-tests/           自动化测试二进制：engine_tests（引擎/设置/UI 行为）与 com_smoke（COM/ABI 冒烟）
+  conime-voice-protocol/      命名管道纯数据/状态帧协议：Command/Event 编解码、VoiceUiFrame 状态投影（无坐标/显示指令）、
+                              服务端/客户端、AppContainer 允许的安全描述符
+  conime-win-tests/           自动化测试二进制：engine_tests（引擎/设置/UI Band 生命周期与热重载清理）与 com_smoke（COM/ABI 冒烟）
 windows/
   assets/symbols.txt          全部符号（477 行，UTF-8）
   installer/
@@ -338,9 +351,11 @@ windows/
 - 冷启动优化：激活阶段不再同步拉起托盘进程、创建默认关闭的虚拟键盘或等待字体预热；托盘启动与 GDI 字体缓存预热移到后台线程（停用时 join 后再卸载实现 DLL），虚拟键盘首次需要时才创建，候选窗按窗口实际 DPI 直接创建字体避免 96 DPI 与真实 DPI 两次重建。
 - 静态链接 MSVC 运行时（`+crt-static`），DLL 仅依赖系统 `ole32/advapi32/user32/gdi32/shell32/kernel32` 等系统 DLL，不需要 VC Redistributable。
 - 壳与实现 DLL 之间的私有版本化 ABI（`IConimeImpl`、`ConimeImplAbiVersion`/`ConimeImplCreate`/`ConimeImplCanUnloadNow`，ABI 版本 1）与 C++ 版本保持兼容；COM/TSF 接口通过 `windows-sys` + 手写原始 vtable 实现。
-- `conime_tsf.dll` 壳保持 TSF 注册与 COM 身份不变；实现 DLL 以版本化文件名加载，因此升级时不会覆盖已加载文件。壳通过隐藏顶层窗口接收设置广播并检查 `HKLM\Software\Conime\IME\ImplementationDll`；切换前先创建并激活新实现，失败则保留旧实现并在 5 秒内不重复尝试同一失败文件。候选窗/虚拟键盘窗口类名带模块路径哈希后缀，避免新旧实现 DLL 在同一进程内同时注册同名窗口类冲突。
+- `conime_tsf.dll` 壳保持 TSF 注册与 COM 身份不变；实现 DLL 以版本化文件名加载，因此升级时不会覆盖已加载文件。壳通过隐藏顶层窗口接收设置广播并检查 `HKLM\Software\Conime\IME\ImplementationDll`；切换前先创建并激活新实现，失败则保留旧实现并在 5 秒内不重复尝试同一失败文件。候选窗、提交动画浮层、虚拟键盘与语音胶囊的窗口类名均带模块路径哈希后缀，`Deactivate`/`destroy` 会销毁窗口并注销类，避免新旧实现 DLL 在同一进程内同时注册同名窗口类冲突。
+- 浮层统一使用 `BandAwareWindow`：通过 `ITfContextView::GetWnd()` → `GetFocus()` → `GetForegroundWindow()` 解析宿主 Band，高 Band 调用 `CreateWindowInBand`，不可用/失败/桌面 Band 回退 `CreateWindowExW`；宿主 Band 变化时销毁旧 HWND 并在目标 Band 重建，所有浮层保持同一 Band 对齐且不抢焦点。
+- 设置采用双写：`HKCU\Software\Conime\IME` 兼容旧版，`%APPDATA%\Conime\config\settings.ini` 为受限宿主可读快照（快照优先读取）；快照经临时文件 + `sync_all` + `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 原子替换，ACL 仅追加 AppContainer SID 只读权限。
 - 组合文本使用原生 TSF composition（`ITfContextComposition::StartComposition` + `ITfInsertAtSelection` 的 `TF_IAS_QUERYONLY` 定位），按键后通过同步 `ITfEditSession` 替换组合文本或结束组合并上屏；宿主拒绝同步会话时退回异步会话。
-- 语音输入采用进程隔离：`conime_tray.exe` 负责全局低级热键钩子、麦克风采集/缓冲、Silero VAD 与 sherpa-onnx 推理，TSF 实现 DLL 仅通过命名管道交换焦点、流式预览与定稿事件；管道事件经 `PostMessageW` 投递到 UI 线程后再在只读/读写 `ITfEditSession` 中更新组合与光标锚点。
+- 语音输入采用进程隔离：`conime_tray.exe` 为无界面后台音频/ASR 守护进程，负责托盘图标、全局低级热键钩子、麦克风采集/缓冲、Silero VAD 与 sherpa-onnx 推理，仅通过命名管道交换焦点、流式预览与定稿等纯数据/状态帧；TSF 实现 DLL 在宿主进程内通过 `BandAwareWindow` 创建语音胶囊，管道事件经 `PostMessageW` 投递到 UI 线程后再在只读/读写 `ITfEditSession` 中更新组合与光标锚点，失焦立即取消并隐藏胶囊。
 - 候选窗为 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED` 弹出窗口，不抢焦点；使用缓存的 32 位 DIB 内存 DC 双缓冲、字体、画刷与画笔，仅在状态变化或动画帧时重绘，并通过 `UpdateLayeredWindow(ULW_ALPHA)` 原子提交位置、尺寸、像素与透明度，定位到组合文本/光标矩形附近；显示与隐藏通过整窗透明度关键帧缓动，淡出期间忽略鼠标操作。
 - 通过 `GetDpiForWindow` 与 `WM_DPICHANGED` 适配高 DPI，窗口尺寸和字体随 DPI 缩放。
 - 候选窗不抢占宿主焦点；鼠标右键可打开设置（`WM_NCHITTEST` 返回 `HTCLIENT`，左键不会穿透到下方窗口）。

@@ -10,8 +10,8 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 
 最佳实践：守护进程 + 命名管道（IPC）解耦
 
-• 语音守护进程（conime-tray）：复用项目现有的后台单实例通知区域托盘进程，嵌入 conime-voice 模块，统一负责麦克风采集、前后 300ms 环形缓冲管理、Silero VAD 有效人声检测、模型生命周期管理（启动预加载、静音预热与常驻内存，关闭语音输入时释放）、流式/离线双阶段推理以及文本后处理。
-• TSF 宿主端（conime-tsf-impl + conime-ui）：负责通过命名管道同步焦点、保留热键兜底判定、在输入光标附近绘制轻量级录音状态胶囊浮层，并将接收到的临时预览或定稿文本写入 TSF 编辑上下文（ITfContext）；全局热键钩子（WH_KEYBOARD_LL）由 conime-tray 统一持有。
+• 语音守护进程（conime-tray）：复用项目现有的后台单实例通知区域托盘进程，嵌入 conime-voice 模块，统一负责麦克风采集、前后 300ms 环形缓冲管理、Silero VAD 有效人声检测、模型生命周期管理（启动预加载、静音预热与常驻内存，关闭语音输入时释放）、流式/离线双阶段推理以及文本后处理。托盘不创建、绘制或轮询任何语音胶囊/输入法浮层窗口，仅通过命名管道发送纯数据与状态帧。
+• TSF 宿主端（conime-tsf-impl + conime-ui）：负责通过命名管道同步焦点、保留热键兜底判定，并在宿主进程内通过 `BandAwareWindow` 创建候选窗、提交动画浮层、虚拟键盘与语音状态胶囊，使其始终与宿主窗口处于同一 Window Band；语音胶囊通过只读 `ITfEditSession` 定时读取 `ITfContextView::GetTextExt` 跟随输入光标，并将接收到的临时预览/定稿文本写入 TSF 编辑上下文（ITfContext）；全局热键钩子（`WH_KEYBOARD_LL`）由 `conime-tray` 统一持有。
 
 数据流向
 
@@ -26,6 +26,7 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 • 配置结构扩展：在 conime-config 中新增以下持久化配置字段：
 	• voice_enabled: bool：默认 false（与 Android 端保持一致，关闭时不加载模型、不拦截热键、不开启预热采集）。
 	• voice_hotkey_vk: u32：默认 0xA5（VK_RMENU，右 Alt 键），支持在设置中切换为右 Ctrl（0xA3，VK_RCONTROL）或功能键（如 VK_F2）等。
+• 配置快照与受限宿主兼容（未发布）：`conime-config` 读取设置时优先读取 `%APPDATA%\Conime\config\settings.ini`，文件不存在时回退 `HKCU\Software\Conime\IME`；保存时同时尽力写入注册表与快照，快照采用同目录临时文件 + `sync_all` + `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 原子替换，并以非破坏性 DACL 追加 `ALL APPLICATION PACKAGES` / `ALL RESTRICTED APPLICATION PACKAGES` 只读/执行权限。托盘与设置程序启动时调用 `ensure_settings_snapshot()` 修复/补齐快照，解决 Windows 11 开始菜单/搜索等 AppContainer TSF 宿主无法读取 `HKCU` 而回退默认繁体设置的问题。
 • Win32 设置界面扩展：
 	• 在 rust/conime-settings 的原生 Win32 设置窗口中增加「启用本地离线语音输入」复选框及「按住说话快捷键」下拉选择框。
 	• 用户点击保存后，通过现有的设置广播机制通知所有已加载的 TSF 实例及 conime-tray 进程更新状态。
@@ -67,13 +68,20 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 • 启动预加载与常驻：`conime_tray.exe` 启动时若已启用语音输入，立即在后台加载流式 Zipformer、SenseVoice 与 Silero VAD，加载完成后立即执行 0.5 秒静音的 VAD / 流式 / 定稿全链路预热，并最佳努力调用 `SetProcessWorkingSetSize` 将工作集最小/最大配额设为 512 MB / 1 GB，降低后台闲置被裁剪的概率（该 API 设置工作集配额，并非 `VirtualLock` 硬锁页）。启用期间模型常驻内存、不设闲置卸载；仅在用户关闭语音输入或托盘进程退出时释放。
 • 中英文输入模式与语音协同（未发布）：TSF 以独立的 `Shift` 按下/松开检测切换注音/英文直输（组合键不切换），英文模式字母键直接提交 ASCII，不进入组字。离线语音输入不随键盘模式改变策略，TSF 兜底与托盘全局热键均固定构造 `StartOptions { chinese: true, ... }`，英文模式下同样支持中英文混说并保持与中文模式一致的标点清洗与简繁转换，定稿直接提交当前上下文。输入法实现 DLL 同时注册 `GUID_LBI_INPUTMODE` 语言栏按钮项并实现 `ITfLangBarItemButton` / `ITfSource`，内嵌中文 `中` / 英文 `A` 状态图标；模式切换时写入线程 manager 的 `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`（`TF_CONVERSIONMODE_NATIVE` / `TF_CONVERSIONMODE_ALPHANUMERIC`）并调用 `ITfLangBarItemSink::OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP)`，使 Windows 系统托盘输入指示器与 `Shift` 单击同步更新，`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 保持开启。
 
-4. 录音状态浮层 UI（rust/conime-ui）
+4. 录音状态浮层 UI（rust/conime-ui，进程内创建）
 
-• 复用 conime-ui 中已有的自绘窗口与渲染管线，在输入光标或候选窗附近绘制一个紧凑的状态胶囊浮层（适配深色/浅色主题）。
-• 浮层位置跟随当前输入光标：录音/识别/提示期间 TSF 以只读 EditSession 定时读取 ITfContext::GetSelection 与 ITfContextView::GetTextExt 更新锚点并同步重绘胶囊（无法取得时退回当前鼠标位置），不再只在组合文本变化时才更新。
-• 浮层需清晰反馈三种状态：「正在聆听…」（附带基于实时 PCM 振幅计算的音量条）、「识别中…」、以及无有效语音输入时的「没有听清，请再说一次」（短暂提示后自动隐藏）。
+• 语音胶囊由 `conime-ui` 的 `VoiceCapsuleWindow`（兼容别名 `VoiceCapsule`）实现，内部持有 `BandAwareWindow`；候选窗、提交动画浮层、虚拟键盘与语音胶囊统一通过 `window_band.rs` 创建，宿主 Band 变化时销毁旧 HWND 并在目标 Band 重建，语音胶囊重建期间保留当前可见阶段、锚点、音量与提示/预览文本。
+• `conime-ui/src/window_band.rs` 用 `OnceLock` 缓存 `user32.dll` 的 `GetWindowBand` / `CreateWindowInBand`：高 Band 优先调用 `CreateWindowInBand`，API 不存在、返回空句柄/被系统放到桌面层或 `ZBID_DESKTOP` 时回退 `CreateWindowExW`；空/无效宿主句柄与原始 Band 0 归一化为 `ZBID_DESKTOP`。TSF 通过活跃 `ITfContextView::GetWnd()` 获取宿主 HWND，空时依次回退 `GetFocus()`、`GetForegroundWindow()`。`BandAwareWindow` 记录请求 Band，回退创建后不会因实际仍在桌面层而反复销毁重建。
+• 浮层位置跟随当前输入光标：录音/识别/提示期间 TSF 以只读 EditSession 定时读取 `ITfContext::GetSelection` 与 `ITfContextView::GetTextExt` 更新锚点并同步重绘胶囊（无法取得时使用最近一次锚点），不再只在组合文本变化时才更新。
+• 浮层清晰反馈四种视觉状态：「正在聆听…」（附带基于实时 PCM 振幅计算的音量条）、流式预览文本、「识别中…」、以及无有效语音/错误提示（短暂提示后自动隐藏）；流式 `Partial` 事件同时更新 TSF 组合文本与胶囊预览。
+• `conime-voice-protocol` 仅传纯数据/状态帧（`State`、`Level`、`Partial`、`Final`、`Error`）并导出 `VoiceUiFrame` 状态投影枚举（`Listening { rms_level }`、`StreamingPreview { text }`、`Recognizing`、`Finalized { text }`、`Cancelled { reason }`），不携带窗口坐标或显示指令。TSF 在 UI 线程消费事件并驱动胶囊，后台管道线程不直接操作 HWND。
 
-5. 构建与安装包打包（windows/）
+5. 热重载窗口类隔离与清理（未发布）
+
+• 实现 DLL 创建的所有窗口类名带模块路径哈希后缀（如 `ConimeCandidateWindowClass_<hash>`、`ConimeCommitOverlayWindowClass_<hash>`、`ConimeVirtualKeyboardWindowClass_<hash>`、`ConimeVoiceCapsuleWindowClass_<hash>`），避免新旧实现 DLL 在同一宿主进程短暂共存时类名冲突。
+• `Deactivate`、组件 `destroy`、失败回滚路径与 `Drop` 均销毁所属 HWND 并 `UnregisterClassW` 对应窗口类；候选窗重建时重新安装消息/流式/提交回调，并把语音管道的通知 HWND 原子重定向至新候选窗，避免向已销毁窗口投递消息。
+
+6. 构建与安装包打包（windows/）
 
 • 更新 windows/build.ps1 与 WiX 打包脚本 windows/package_msi.ps1。
 • 构建与打包时自动将 sherpa-onnx 所需的 Windows x64 动态库（sherpa-onnx-c-api.dll、onnxruntime.dll 等）及 sherpa 模型目录（含流式 Zipformer、SenseVoice 与 silero_vad.onnx）输出至 windows/build/bin，并一并纳入 MSI 安装包随安装部署到安装目录。

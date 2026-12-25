@@ -2,6 +2,18 @@
 
 ## 未发布 — 2026-12-25
 
+### 修复（Windows 11 开始菜单 / 搜索框仍显示繁体候选）
+
+- Windows：设置读取新增用户可读快照 `%APPDATA%\Conime\config\settings.ini`，`conime-config` 读取时快照优先、文件不存在时回退 `HKCU\Software\Conime\IME`；设置保存同时尽力写入注册表与快照，保持旧版兼容。Windows 11 开始菜单、任务栏搜索等 AppContainer/低完整性 TSF 宿主无法读取 `HKCU` 时，仍能读取到用户选择的简体模式与字体/动效等全部设置。
+- Windows：快照以唯一临时文件 + `sync_all` + `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 原子替换，避免写入中途崩溃损坏配置；目录与文件 DACL 以非破坏性方式追加 `ALL APPLICATION PACKAGES`（`S-1-15-2-1`）与 `ALL RESTRICTED APPLICATION PACKAGES`（`S-1-15-2-2`）的只读/执行权限，不删除既有权限；托盘与设置程序启动时自动修复/补齐快照。
+
+### 重构（Windows UI 进程内收敛与 Window Band 生命周期）
+
+- Windows：新增 `conime-ui::window_band`，使用 `OnceLock` 缓存 `user32.dll` 的 `GetWindowBand` / `CreateWindowInBand`，提供 `ZBID_*` 常量、空/无效句柄归一化为 `ZBID_DESKTOP`、`CreateWindowInBand` 高 Band 建窗与 `CreateWindowExW` 自动回退；宿主 Band 通过 `host_window_band` 按 `ITfContextView::GetWnd` → `GetFocus` → `GetForegroundWindow` 解析。
+- Windows：候选窗、提交动画浮层、虚拟键盘与语音胶囊全部托管到 `BandAwareWindow`，记录请求 Band 与唯一 `<Class>_<hash>` 窗口类名；Band 不一致时销毁旧 HWND 并在目标 Band 重建，回退创建的窗口保留请求 Band 以避免反复重建抖动。语音胶囊重建时保留可见阶段、锚点、提示与流式预览文本。
+- Windows：`VoiceCapsuleWindow`（兼容别名 `VoiceCapsule`）新增流式预览状态，TSF 将管道 `Partial` 事件映射为胶囊预览与 `ITfComposition` 预览，并继续通过 `GetTextExt` 跟随光标；`conime-tray` 保持无语音胶囊窗口/绘制/光标轮询，仅托管托盘图标、低级键盘钩子与音频/ASR 链路；`conime-voice-protocol` 保持纯数据/状态帧并导出 `VoiceUiFrame` 状态投影（无坐标或显示命令）。
+- Windows：热重载安全加固：所有实现 DLL 创建的窗口类带模块路径哈希后缀；`Deactivate` 与组件 `destroy` 销毁全部窗口并 `UnregisterClassW` 对应类；候选窗重建时重新安装运行时回调并把语音事件队列通知 HWND 原子重定向到新候选窗，避免消息投递到已销毁窗口。
+
 ### 新增（Windows 中英文输入模式切换）
 
 - Windows：注音模式下单击 `Shift` 切换到英文直输模式，英文模式下再次单击 `Shift` 切回注音；仅无其他按键配合的独立 `Shift` 按下/松开触发切换，原有 `Shift+经纬数字` 选字、`Shift+Tab` 符号/候选、`Shift` 标点及长按行为保持不变。英文模式 26 个字母直接提交半角 ASCII（`Shift` 大写、`CapsLock` 生效），数字/标点/空格/退格/方向键与 `Ctrl`/`Alt` 快捷键透传，不进入组字、候选窗、虚拟键盘或长按面板。
