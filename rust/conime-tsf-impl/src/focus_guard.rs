@@ -46,7 +46,10 @@ pub fn clear_tested_key(tested: &mut [bool; 256], vk: u32) {
     }
 }
 
-/// Clears all swallow decisions on focus/context transitions.
+/// Clears all swallow decisions on activation/deactivation reset.
+///
+/// Focus or context transitions between `OnTestKeyDown` and `OnKeyDown` must
+/// not call this: the pending decision belongs to that physical key press.
 pub fn clear_all_tested(tested: &mut [bool; 256]) {
     tested.fill(false);
 }

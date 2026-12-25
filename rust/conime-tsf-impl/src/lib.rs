@@ -1500,7 +1500,6 @@ impl Inner {
         for key in self.eaten_keys.iter_mut() {
             *key = false;
         }
-        focus_guard::clear_all_tested(&mut self.tested_key_eaten);
     }
 
     fn activate(&mut self, thread_mgr: RawCom, client_id: TfClientId) -> HRESULT {
@@ -2090,6 +2089,7 @@ impl Inner {
         {
             // OnTestKeyDown did not swallow this key, so the host already
             // received it. Processing it here would double-insert the input.
+            unsafe { *eaten = 0 };
             return S_OK;
         }
         let mut input = Self::build_key_input(vk_num);
@@ -2322,7 +2322,6 @@ impl Inner {
             for key in self.eaten_keys.iter_mut() {
                 *key = false;
             }
-            focus_guard::clear_all_tested(&mut self.tested_key_eaten);
             self.sync_voice_focus();
             self.update_candidate_window();
         } else if !context.is_null() {
@@ -2336,11 +2335,15 @@ impl Inner {
     fn on_push_context(&mut self, context: RawCom) -> HRESULT {
         if !context.is_null() {
             let changed = context != self.context;
+            let keep_pending_buffer =
+                self.pending_context_flush && !self.engine.buffer().is_empty();
             if changed {
                 self.composition_unavailable = false;
                 self.composition_fail_count = 0;
                 self.cancel_voice_session(true);
-                self.commit_pending_edit();
+                if !keep_pending_buffer {
+                    self.commit_pending_edit();
+                }
             }
             self.set_active_context(context);
             if changed {
@@ -2380,7 +2383,6 @@ impl Inner {
             for key in self.eaten_keys.iter_mut() {
                 *key = false;
             }
-            focus_guard::clear_all_tested(&mut self.tested_key_eaten);
             self.sync_voice_focus();
             self.update_candidate_window();
         }

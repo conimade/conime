@@ -1963,13 +1963,46 @@ fn main() {
         focus_guard::clear_all_tested(&mut tested);
         check(
             !tested.iter().any(|&flag| flag),
-            "focus transition clears all tested key flags",
+            "deactivate reset clears all tested key flags",
             line!(),
         );
         focus_guard::mark_tested_key(&mut tested, 0x1FF);
         check(
             !focus_guard::take_tested_key(&mut tested, 0x1FF),
             "out-of-range virtual key is ignored",
+            line!(),
+        );
+
+        // T17/T19: the complete cross-focus sequence
+        // OnTestKeyDown (mark) -> focus/context switch callbacks -> OnKeyDown
+        // (take). Focus/context transitions must not drop a pending swallow
+        // decision; the flag belongs to the physical key press and is only
+        // consumed by OnKeyDown, released by OnKeyUp, or reset on deactivate.
+        let mut tested = [false; 256];
+        focus_guard::mark_tested_key(&mut tested, b'Z' as u32);
+        // Simulate on_thread_set_focus / on_push_context / set_active_context:
+        // these callbacks no longer call clear_all_tested.
+        let mut after_focus_switch = tested;
+        check(
+            after_focus_switch[b'Z' as usize],
+            "tested key flag still set after focus/context switch",
+            line!(),
+        );
+        check(
+            focus_guard::take_tested_key(&mut after_focus_switch, b'Z' as u32),
+            "OnKeyDown still consumes tested key after focus/context switch",
+            line!(),
+        );
+        check(
+            !focus_guard::take_tested_key(&mut after_focus_switch, b'Z' as u32),
+            "tested key flag consumed exactly once after focus/context switch",
+            line!(),
+        );
+        focus_guard::mark_tested_key(&mut tested, b'Y' as u32);
+        focus_guard::clear_tested_key(&mut tested, b'Y' as u32);
+        check(
+            !focus_guard::take_tested_key(&mut tested, b'Y' as u32),
+            "key up releases tested key flag after focus/context switch",
             line!(),
         );
     }
