@@ -87,17 +87,110 @@ Function RenameForReplace
     Pop $R0
 FunctionEnd
 
-; 先释放到 .new，再原子改名为目标文件；目标仍被占用时用 /REBOOTOK 安排在下次
-; 重启后替换，避免强制重启。
+; 先释放到 .new，再改名为目标文件。NSIS 的 Rename 在 Windows 上不会覆盖已存在
+; 文件，因此仅在无法直接改名时才删除旧目标；目标仍被占用时用 /REBOOTOK 安排
+; 下次重启替换，避免把目标删掉却只剩 .new 的中间态。
 !macro InstallPayload SOURCE TARGET
   File "/oname=${TARGET}.new" "${SOURCE}"
-  Delete "${TARGET}"
   ClearErrors
   Rename "${TARGET}.new" "${TARGET}"
   ${If} ${Errors}
-    Rename /REBOOTOK "${TARGET}.new" "${TARGET}"
+    Delete "${TARGET}"
+    ClearErrors
+    Rename "${TARGET}.new" "${TARGET}"
+    ${If} ${Errors}
+      Rename /REBOOTOK "${TARGET}.new" "${TARGET}"
+    ${EndIf}
   ${EndIf}
 !macroend
+
+; 提权用户在 UAC “输入其他管理员凭据”场景下与交互桌面会话用户不同，此时
+; HKCU（用户级 TSF 注册与托盘 Run 项）会写到错误账户。仅在明确检测到不一致
+; 时中止；PowerShell 不可用或检测失败则不阻塞安装。
+Function CheckElevatedUserMatchesSession
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$me=$$env:USERDOMAIN+'\'+$$env:USERNAME; $$e=(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Where-Object UserName | Select-Object -First 1).UserName; if ($$e -and $$me -ine $$e) { exit 1 } else { exit 0 }"`
+  Pop $0
+  Pop $1
+  ${If} $0 == 1
+    MessageBox MB_ICONSTOP|MB_OK "当前提权账户与登录用户不同，Conime 的用户级输入法注册与托盘自启动会写入错误的 HKCU 账户。请以登录用户身份运行安装程序，并在 UAC 提示时选择“继续”而不是输入其他管理员凭据。" /SD IDOK
+    Abort "提权账户与登录用户不一致"
+  ${EndIf}
+FunctionEnd
+
+; 非破坏性调整 HKCU\Software\Microsoft\CTF\SortOrder\Language：
+; 保留全部已有语言项，仅把 zh-Hans-CN (00000804) 提到首位，确保下次登录时
+; 新启动的进程（如记事本）默认继承 Conime 输入语言而非英文。
+Function EnsureChineseFirstInSortOrder
+  Push $R0
+  Push $R1
+  Push $R2
+  Push $R3
+  Push $R4
+  Push $R5
+  ReadRegStr $R0 HKCU "Software\Microsoft\CTF\SortOrder\Language" "00000000"
+  ${If} $R0 == "00000804"
+    Goto done
+  ${EndIf}
+  ${If} $R0 == ""
+    WriteRegStr HKCU "Software\Microsoft\CTF\SortOrder\Language" "00000000" "00000804"
+    Goto done
+  ${EndIf}
+
+  StrCpy $R1 0 ; 现有语言项数量
+  StrCpy $R2 0 ; 扫描索引
+  count_loop:
+    IntFmt $R3 "%08X" $R2
+    ReadRegStr $R4 HKCU "Software\Microsoft\CTF\SortOrder\Language" "$R3"
+    ${If} $R4 == ""
+      Goto collected
+    ${EndIf}
+    IntOp $R1 $R1 + 1
+    IntOp $R2 $R2 + 1
+    Goto count_loop
+  collected:
+    ; 逆序压栈，使栈顶为原 00000000 项
+    IntOp $R2 $R2 - 1
+    push_loop:
+      ${If} $R2 < 0
+        Goto rewrite
+      ${EndIf}
+      IntFmt $R3 "%08X" $R2
+      ReadRegStr $R4 HKCU "Software\Microsoft\CTF\SortOrder\Language" "$R3"
+      Push $R4
+      IntOp $R2 $R2 - 1
+      Goto push_loop
+  rewrite:
+    WriteRegStr HKCU "Software\Microsoft\CTF\SortOrder\Language" "00000000" "00000804"
+    StrCpy $R2 1 ; 已弹出的原项序号（1..R1）
+    StrCpy $R5 1 ; 下一个写入索引
+    rewrite_loop:
+      ${If} $R2 > $R1
+        Goto remove_trailing
+      ${EndIf}
+      Pop $R4
+      ${If} $R4 != "00000804"
+        IntFmt $R3 "%08X" $R5
+        WriteRegStr HKCU "Software\Microsoft\CTF\SortOrder\Language" "$R3" "$R4"
+        IntOp $R5 $R5 + 1
+      ${EndIf}
+      IntOp $R2 $R2 + 1
+      Goto rewrite_loop
+  remove_trailing:
+    ${If} $R5 > $R1
+      Goto done
+    ${EndIf}
+    IntFmt $R3 "%08X" $R5
+    DeleteRegValue HKCU "Software\Microsoft\CTF\SortOrder\Language" "$R3"
+    IntOp $R5 $R5 + 1
+    Goto remove_trailing
+  done:
+  Pop $R5
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Pop $R0
+FunctionEnd
 
 Function .onInit
   SetRegView 64
@@ -117,6 +210,19 @@ Section "Conime 注音输入法（必需）" SecMain
   SetShellVarContext all
   SetOutPath "$INSTDIR"
   SetOverwrite on
+
+  ; 0. 确认提权账户与登录用户一致，并清理上次中断留下的陈旧临时文件。
+  Call CheckElevatedUserMatchesSession
+  FindFirst $0 $1 "$INSTDIR\*.old-*"
+  ${Do}
+    ${If} $1 == ""
+      ${Break}
+    ${EndIf}
+    Delete /REBOOTOK "$INSTDIR\$1"
+    FindNext $0 $1
+  ${Loop}
+  FindClose $0
+  Delete /REBOOTOK "$INSTDIR\*.new"
 
   ; 1. 终止正在运行的托盘进程，避免占用托盘 EXE 与语音运行库。
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /f /im conime_tray.exe'
@@ -197,22 +303,8 @@ Section "Conime 注音输入法（必需）" SecMain
   Pop $0
   SetShellVarContext all
 
-  ; 8. 以提权方式注册机器级 TSF，再以当前用户身份加入其输入法列表。
-  nsExec::ExecToLog '"$SYSDIR\regsvr32.exe" /s "$INSTDIR\conime_tsf.dll"'
-  Pop $0
-  ${If} $0 != 0
-    MessageBox MB_ICONSTOP|MB_OK "注册 Conime TSF 输入法失败（regsvr32 退出码 $0）。" /SD IDOK
-    Abort "TSF 注册失败"
-  ${EndIf}
-  nsExec::ExecToLog '"$SYSDIR\regsvr32.exe" /n /i:user /s "$INSTDIR\conime_tsf.dll"'
-  Pop $0
-
-  ; 9. 开始菜单快捷方式（所有用户）与当前用户登录自启动。
-  CreateDirectory "$SMPROGRAMS"
-  CreateShortCut "$SMPROGRAMS\Conime 设置.lnk" "$INSTDIR\conime_settings.exe" "" "$INSTDIR\conime_settings.exe" 0 SW_SHOWNORMAL "" "Conime 注音输入法设置"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ConimeTray" '"$INSTDIR\conime_tray.exe" --autostart'
-
-  ; 10. 卸载程序与“应用和功能”条目。
+  ; 8. 先写卸载器、“应用和功能”条目、开始菜单快捷方式与登录自启动，
+  ;    保证后续 TSF 注册即使失败也能在系统中正常卸载。
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Conime" "DisplayName" "Conime 注音输入法"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Conime" "DisplayVersion" "${VERSION}"
@@ -223,6 +315,31 @@ Section "Conime 注音输入法（必需）" SecMain
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Conime" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Conime" "NoModify" 1
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Conime" "NoRepair" 1
+  CreateDirectory "$SMPROGRAMS"
+  CreateShortCut "$SMPROGRAMS\Conime 设置.lnk" "$INSTDIR\conime_settings.exe" "" "$INSTDIR\conime_settings.exe" 0 SW_SHOWNORMAL "" "Conime 注音输入法设置"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ConimeTray" '"$INSTDIR\conime_tray.exe" --autostart'
+
+  ; 9. 以提权方式注册机器级 TSF，再以当前用户身份加入其输入法列表；
+  ;    两次注册都必须成功，否则中止并保留可卸载状态。
+  nsExec::ExecToLog '"$SYSDIR\regsvr32.exe" /s "$INSTDIR\conime_tsf.dll"'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_ICONSTOP|MB_OK "注册 Conime TSF 输入法失败（regsvr32 退出码 $0）。" /SD IDOK
+    Abort "TSF 注册失败"
+  ${EndIf}
+  nsExec::ExecToLog '"$SYSDIR\regsvr32.exe" /n /i:user /s "$INSTDIR\conime_tsf.dll"'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_ICONSTOP|MB_OK "注册 Conime 当前用户输入法配置失败（regsvr32 退出码 $0）。请确认以登录用户身份运行安装程序。" /SD IDOK
+    Abort "用户级 TSF 注册失败"
+  ${EndIf}
+
+  ; 10. 将中文(简体，中国)提到 TSF 语言顺序首位（保留全部已有语言项）。
+  Call EnsureChineseFirstInSortOrder
+
+  ; 11. 托盘不在提权安装器内直接启动（提权进程启动的托盘会以高完整性运行，
+  ;     而借助 explorer.exe 代启又会弹出额外的文件资源管理器窗口）；
+  ;     已写入 HKCU Run，下次登录时由用户会话自动以普通权限启动。
 SectionEnd
 
 ; 默认不勾选：升级/覆盖安装时保留现有用户配置与学习数据。

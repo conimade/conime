@@ -407,3 +407,12 @@
     - 区分「`OnTestKeyDown` 已调用并放行」与「宿主直接调用 `ITfKeystrokeMgr::KeyDown`、从未调用 `OnTestKeyDown`」两种路径；只有前者才在 `OnKeyDown` 中抑制该按键，避免记事本等 TSF 感知宿主的所有按键被 `tested_key_eaten` 守卫吞掉。
     - 新增 `tested_key_seen` 记录并在 `OnTestKeyDown`、`OnKeyDown`、`OnKeyUp` 与 `deactivate` 中维护；保留 T17/T19 的跨焦点/上下文切换语义。
   - **验收标准**：`windows\build.ps1 -Test` 全部通过；`engine_tests` 覆盖直接 `OnKeyDown`、放行键抑制、吞键消费、跨焦点保留、抬起与停用重置；重新打包安装后 Windows 11 记事本输入 `1` + `Space` / `1U4` + `Space` 可正常上屏汉字，WinForms 输入框不出现重复字符。
+
+- [x] **T23: 加固 NSIS 安装器（注册退出码、卸载入口顺序、提权账户校验与默认语言顺序）**
+  - **目标文件**：`windows/installer.nsi`、`windows/README.md`
+  - **具体要求**：
+    - 先写卸载器/ARP/快捷方式/Run 项，再执行机器级与用户级 `regsvr32`，并校验两次退出码；注册失败中止但保留可卸载状态。
+    - 安装前用 PowerShell 检测提权账户是否与交互桌面会话用户一致，避免 UAC 输入其他管理员凭据时 HKCU 写错账户；PowerShell 不可用时不阻塞。
+    - `InstallPayload` 先尝试直接改名，失败才删除旧目标并回退 `/REBOOTOK`；安装开始时清理陈旧的 `.old-*` / `.new`。
+    - 新增 `EnsureChineseFirstInSortOrder`，非破坏性地把 `00000804` 提到 `HKCU\Software\Microsoft\CTF\SortOrder\Language` 首位并保留其余语言项；托盘继续通过 HKCU Run 在下次登录时以普通权限自启。
+  - **验收标准**：`windows\package_nsis.ps1 -NoBuild` 编译通过；管理员静默覆盖安装退出码 0，`ImplementationDll` 与 `SortOrder\Language` 正确；记事本与 WinForms 中文输入正常；`uninstall.exe /S` 保留用户配置且能再次静默安装。
