@@ -12,7 +12,7 @@ use crate::layered::{apply_rounded_alpha, create_dib, present_layered};
 use crate::window_band::{create_ime_window_for_band, BandAwareWindow};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    GetLastError, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
+    DefWindowProcW, DestroyWindow, GetSystemMetrics,
     GetWindowLongPtrW, KillTimer, LoadCursorW, RegisterClassExW, SetTimer, SetWindowLongPtrW,
     ShowWindow, UnregisterClassW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     HTTRANSPARENT, IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SW_HIDE,
@@ -180,6 +180,16 @@ fn valid_anchor(anchor: Option<&RECT>) -> Option<RECT> {
     anchor
         .filter(|rect| rect.right > rect.left || rect.bottom > rect.top)
         .copied()
+}
+
+fn fallback_anchor(work: &RECT) -> RECT {
+    let center_x = work.left + (work.right - work.left) / 2;
+    RECT {
+        left: center_x,
+        top: work.bottom.saturating_sub(1),
+        right: center_x.saturating_add(1),
+        bottom: work.bottom,
+    }
 }
 
 impl VoiceCapsuleWindow {
@@ -606,21 +616,15 @@ impl VoiceCapsuleWindow {
     }
 
     fn placement(&self, width: i32, height: i32) -> (i32, i32) {
-        let anchor = match valid_anchor(self.anchor.as_ref()) {
-            Some(rect) => rect,
-            None => unsafe {
-                let mut cursor = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut cursor);
-                RECT {
-                    left: cursor.x,
-                    top: cursor.y,
-                    right: cursor.x,
-                    bottom: cursor.y,
-                }
-            },
-        };
+        let saved_anchor = valid_anchor(self.anchor.as_ref());
         unsafe {
-            let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+            let monitor_rect = saved_anchor.unwrap_or(RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            });
+            let monitor = MonitorFromRect(&monitor_rect, MONITOR_DEFAULTTONEAREST);
             let mut info: MONITORINFO = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
             let mut work = RECT {
@@ -632,6 +636,10 @@ impl VoiceCapsuleWindow {
             if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
                 work = info.rcWork;
             }
+            // Without a caret anchor, park the capsule at the bottom center of
+            // the work area (system dictation style) instead of following the
+            // mouse pointer.
+            let anchor = saved_anchor.unwrap_or_else(|| fallback_anchor(&work));
             let offset = scale(18, self.dpi);
             let mut x = anchor.left;
             let mut y = anchor.bottom + offset;
@@ -906,5 +914,12 @@ mod tests {
         assert!(valid_anchor(None).is_none());
         let resolved = valid_anchor(Some(&caret)).expect("caret anchor is valid");
         assert_eq!((resolved.left, resolved.top, resolved.right, resolved.bottom), (100, 200, 101, 201));
+    }
+
+    #[test]
+    fn fallback_anchor_is_bottom_center_of_work_area() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let anchor = fallback_anchor(&work);
+        assert_eq!((anchor.left, anchor.top, anchor.right, anchor.bottom), (960, 1039, 961, 1040));
     }
 }

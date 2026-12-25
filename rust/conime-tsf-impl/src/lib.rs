@@ -41,9 +41,9 @@ use windows_sys::Win32::System::Variant::{VariantClear, VariantInit, VARIANT, VT
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus, GetKeyState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetCaretPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadImageW, PostMessageW, GA_ROOT,
-    IMAGE_ICON, LR_SHARED, SM_CXSMICON, SM_CYSMICON,
+    GetAncestor, GetCaretPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadImageW, PostMessageW,
+    GA_ROOT, GUITHREADINFO, IMAGE_ICON, LR_SHARED, SM_CXSMICON, SM_CYSMICON,
 };
 
 const VK_BACK: u32 = 0x08;
@@ -395,6 +395,75 @@ fn rect_has_area(rect: &RECT) -> bool {
     rect.right > rect.left && rect.bottom > rect.top
 }
 
+unsafe fn legacy_caret_rect(host_hwnd: HWND) -> Option<RECT> {
+    let foreground = GetForegroundWindow();
+    let mut thread_id = if foreground.is_null() {
+        0
+    } else {
+        GetWindowThreadProcessId(foreground, ptr::null_mut())
+    };
+    if thread_id == 0 {
+        thread_id = GetCurrentThreadId();
+    }
+    if thread_id != 0 {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(thread_id, &mut info) != 0 && !info.hwndCaret.is_null() {
+            let mut top_left = POINT {
+                x: info.rcCaret.left,
+                y: info.rcCaret.top,
+            };
+            let mut bottom_right = POINT {
+                x: info.rcCaret.right,
+                y: info.rcCaret.bottom,
+            };
+            if ClientToScreen(info.hwndCaret, &mut top_left) != 0
+                && ClientToScreen(info.hwndCaret, &mut bottom_right) != 0
+            {
+                let mut rect = RECT {
+                    left: top_left.x,
+                    top: top_left.y,
+                    right: bottom_right.x,
+                    bottom: bottom_right.y,
+                };
+                if rect.right <= rect.left {
+                    rect.right = rect.left + 1;
+                }
+                if rect.bottom <= rect.top {
+                    rect.bottom = rect.top + 1;
+                }
+                if rect_has_extent(&rect) {
+                    return Some(rect);
+                }
+            }
+        }
+    }
+
+    let mut point = POINT { x: 0, y: 0 };
+    if GetCaretPos(&mut point) != 0 && (point.x != 0 || point.y != 0) {
+        let target = {
+            let focus = GetFocus();
+            if focus.is_null() {
+                host_hwnd
+            } else {
+                focus
+            }
+        };
+        if !target.is_null() && ClientToScreen(target, &mut point) != 0 {
+            return Some(RECT {
+                left: point.x,
+                top: point.y,
+                right: point.x + 1,
+                bottom: point.y + 1,
+            });
+        }
+    }
+    None
+}
+
+// Anchor priority: TSF text extent at the caret -> legacy Win32 caret ->
+// input box screen extent -> host window safe area. Never falls back to the
+// mouse cursor position.
 unsafe fn resolve_anchor_rect(
     context: RawCom,
     ec: TfEditCookie,
@@ -425,6 +494,10 @@ unsafe fn resolve_anchor_rect(
                     return Some(rect);
                 }
             }
+            if let Some(rect) = legacy_caret_rect(host_hwnd) {
+                com_release(view);
+                return Some(rect);
+            }
             let mut screen = RECT {
                 left: 0,
                 top: 0,
@@ -439,27 +512,11 @@ unsafe fn resolve_anchor_rect(
             if succeeded(hr) && rect_has_area(&screen) {
                 return Some(screen);
             }
+        } else if let Some(rect) = legacy_caret_rect(host_hwnd) {
+            return Some(rect);
         }
-    }
-
-    let mut point = POINT { x: 0, y: 0 };
-    if GetCaretPos(&mut point) != 0 && (point.x != 0 || point.y != 0) {
-        let target = {
-            let focus = GetFocus();
-            if focus.is_null() {
-                host_hwnd
-            } else {
-                focus
-            }
-        };
-        if !target.is_null() && ClientToScreen(target, &mut point) != 0 {
-            return Some(RECT {
-                left: point.x,
-                top: point.y,
-                right: point.x + 1,
-                bottom: point.y + 1,
-            });
-        }
+    } else if let Some(rect) = legacy_caret_rect(host_hwnd) {
+        return Some(rect);
     }
 
     if !host_hwnd.is_null() {
@@ -470,7 +527,13 @@ unsafe fn resolve_anchor_rect(
             bottom: 0,
         };
         if GetWindowRect(host_hwnd, &mut rect) != 0 && rect_has_area(&rect) {
-            return Some(rect);
+            let center_x = rect.left + (rect.right - rect.left) / 2;
+            return Some(RECT {
+                left: center_x,
+                top: rect.bottom - 1,
+                right: center_x + 1,
+                bottom: rect.bottom,
+            });
         }
     }
     None
@@ -2550,10 +2613,24 @@ impl Inner {
     }
 
     fn update_live_anchor(&mut self, context: RawCom, ec: TfEditCookie) {
-        let mut selection = TfSelection::default();
-        let mut fetched: u32 = 0;
-        let mut selected = false;
-        if !context.is_null() {
+        let mut range: RawCom = ptr::null_mut();
+        let mut owned_range = false;
+        if !self.composition.is_null() {
+            unsafe {
+                let mut composition_range: RawCom = ptr::null_mut();
+                let vt = &*vtbl_of::<ITfCompositionVtbl>(self.composition);
+                let hr = (vt.get_range)(self.composition, &mut composition_range);
+                if succeeded(hr) && !composition_range.is_null() {
+                    let range_vt = &*vtbl_of::<ITfRangeVtbl>(composition_range);
+                    let _ = (range_vt.collapse)(composition_range, ec, TF_ANCHOR_END);
+                    range = composition_range;
+                    owned_range = true;
+                }
+            }
+        }
+        if range.is_null() && !context.is_null() {
+            let mut selection = TfSelection::default();
+            let mut fetched: u32 = 0;
             let hr = unsafe {
                 let ctx = &*vtbl_of::<ITfContextVtbl>(context);
                 (ctx.get_selection)(
@@ -2565,32 +2642,25 @@ impl Inner {
                     &mut fetched,
                 )
             };
-            selected = succeeded(hr) && fetched > 0 && !selection.range.is_null();
-        }
-        if selected {
-            unsafe {
-                let vt = &*vtbl_of::<ITfRangeVtbl>(selection.range);
-                let _ = (vt.collapse)(selection.range, ec, TF_ANCHOR_END);
+            let selected = succeeded(hr) && fetched > 0 && !selection.range.is_null();
+            if selected {
+                unsafe {
+                    let vt = &*vtbl_of::<ITfRangeVtbl>(selection.range);
+                    let _ = (vt.collapse)(selection.range, ec, TF_ANCHOR_END);
+                }
+                range = selection.range;
+                owned_range = true;
+            } else if !selection.range.is_null() {
+                unsafe { com_release(selection.range) };
             }
         }
-        if let Some(rect) = unsafe {
-            resolve_anchor_rect(
-                context,
-                ec,
-                if selected {
-                    selection.range
-                } else {
-                    ptr::null_mut()
-                },
-                self.host_hwnd,
-            )
-        } {
+        if let Some(rect) = unsafe { resolve_anchor_rect(context, ec, range, self.host_hwnd) } {
             self.anchor = rect;
             self.has_anchor = true;
             self.capsule.set_anchor(Some(&rect));
         }
-        if !selection.range.is_null() {
-            unsafe { com_release(selection.range) };
+        if owned_range && !range.is_null() {
+            unsafe { com_release(range) };
         }
     }
 
