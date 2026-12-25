@@ -30,6 +30,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, IsWindow, SetCursorPos,
 };
 
+#[path = "../../conime-tsf-impl/src/focus_guard.rs"]
+mod focus_guard;
+
 static FAILURES: AtomicI32 = AtomicI32::new(0);
 
 fn check(condition: bool, expression: &str, line: u32) {
@@ -1886,6 +1889,89 @@ fn main() {
             );
             let _ = round;
         }
+    }
+
+    {
+        // T14: composition may only be disabled after two consecutive
+        // start_composition failures; a success resets the counter.
+        let mut fail_count = 0u8;
+        check(
+            !focus_guard::note_composition_start(&mut fail_count, false),
+            "first composition failure keeps composition retryable",
+            line!(),
+        );
+        check(fail_count == 1, "composition fail count is 1 after first failure", line!());
+        check(
+            focus_guard::note_composition_start(&mut fail_count, false),
+            "second consecutive composition failure disables composition",
+            line!(),
+        );
+        check(fail_count == 2, "composition fail count is 2 after second failure", line!());
+        check(
+            !focus_guard::note_composition_start(&mut fail_count, true),
+            "composition success keeps composition enabled",
+            line!(),
+        );
+        check(fail_count == 0, "composition success resets fail count", line!());
+
+        let mut fail_count = 0u8;
+        check(
+            !focus_guard::note_composition_start(&mut fail_count, false),
+            "failure before a success does not disable composition",
+            line!(),
+        );
+        check(
+            !focus_guard::note_composition_start(&mut fail_count, true),
+            "success after a failure re-enables retry",
+            line!(),
+        );
+        check(
+            !focus_guard::note_composition_start(&mut fail_count, false),
+            "failure after a success is counted from zero",
+            line!(),
+        );
+        check(fail_count == 1, "non-consecutive failures reset the counter", line!());
+
+        // T15: OnKeyDown may only consume a normal key when OnTestKeyDown
+        // already decided to swallow it, and the flag is cleared once used.
+        let mut tested = [false; 256];
+        check(
+            !focus_guard::take_tested_key(&mut tested, b'A' as u32),
+            "untested key is not consumed by OnKeyDown",
+            line!(),
+        );
+        focus_guard::mark_tested_key(&mut tested, b'A' as u32);
+        check(tested[b'A' as usize], "tested key flag set", line!());
+        check(
+            focus_guard::take_tested_key(&mut tested, b'A' as u32),
+            "tested key is consumed once",
+            line!(),
+        );
+        check(
+            !focus_guard::take_tested_key(&mut tested, b'A' as u32),
+            "tested key flag cleared after OnKeyDown consumption",
+            line!(),
+        );
+        focus_guard::mark_tested_key(&mut tested, b'B' as u32);
+        focus_guard::clear_tested_key(&mut tested, b'B' as u32);
+        check(
+            !focus_guard::take_tested_key(&mut tested, b'B' as u32),
+            "key up clears tested key flag",
+            line!(),
+        );
+        focus_guard::mark_tested_key(&mut tested, b'C' as u32);
+        focus_guard::clear_all_tested(&mut tested);
+        check(
+            !tested.iter().any(|&flag| flag),
+            "focus transition clears all tested key flags",
+            line!(),
+        );
+        focus_guard::mark_tested_key(&mut tested, 0x1FF);
+        check(
+            !focus_guard::take_tested_key(&mut tested, 0x1FF),
+            "out-of-range virtual key is ignored",
+            line!(),
+        );
     }
 
     let failures = FAILURES.load(Ordering::SeqCst);

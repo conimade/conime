@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::missing_safety_doc)]
 
+mod focus_guard;
 mod voice;
 
 use std::cell::{Cell, UnsafeCell};
@@ -350,6 +351,9 @@ struct Inner {
     context: RawCom,
     composition: RawCom,
     composition_unavailable: bool,
+    composition_fail_count: u8,
+    tested_key_eaten: [bool; 256],
+    pending_context_flush: bool,
     engine: Engine,
     window: CandidateWindow,
     keyboard: VirtualKeyboard,
@@ -545,6 +549,9 @@ impl Inner {
             context: ptr::null_mut(),
             composition: ptr::null_mut(),
             composition_unavailable: false,
+            composition_fail_count: 0,
+            tested_key_eaten: [false; 256],
+            pending_context_flush: false,
             engine: Engine::new(),
             window: CandidateWindow::new(),
             keyboard: VirtualKeyboard::new(),
@@ -749,6 +756,19 @@ impl Inner {
             return E_FAIL;
         }
         unsafe { request_edit_impl(self.owner, self.context, self.client_id, commit, buffer, has_buffer) }
+    }
+
+    fn flush_pending_context(&mut self) {
+        if !self.pending_context_flush || self.context.is_null() {
+            return;
+        }
+        self.pending_context_flush = false;
+        let buffer = self.engine.buffer().to_vec();
+        if buffer.is_empty() {
+            return;
+        }
+        self.request_edit(&[], &buffer, true);
+        self.update_candidate_window();
     }
 
     fn build_key_input(vk: u32) -> KeyInput {
@@ -1451,6 +1471,8 @@ impl Inner {
         if context.is_null() || context == self.context {
             return;
         }
+        let keep_pending_buffer =
+            self.pending_context_flush && !self.engine.buffer().is_empty();
         self.cancel_pending_long_press();
         self.badge_held_vk = 0;
         self.mode_tracker.reset();
@@ -1463,7 +1485,10 @@ impl Inner {
         self.context = context;
         self.advise_layout_sink(context);
         self.sync_host_window(context);
-        self.engine.reset();
+        if !keep_pending_buffer {
+            self.engine.reset();
+            self.pending_context_flush = false;
+        }
         self.anchor = RECT {
             left: 0,
             top: 0,
@@ -1475,6 +1500,7 @@ impl Inner {
         for key in self.eaten_keys.iter_mut() {
             *key = false;
         }
+        focus_guard::clear_all_tested(&mut self.tested_key_eaten);
     }
 
     fn activate(&mut self, thread_mgr: RawCom, client_id: TfClientId) -> HRESULT {
@@ -1558,6 +1584,8 @@ impl Inner {
         self.active = false;
         self.stream_hwnd.store(0, Ordering::Release);
         self.composition_unavailable = false;
+        self.composition_fail_count = 0;
+        self.pending_context_flush = false;
         self.mode_tracker.reset();
         unsafe {
             self.remove_langbar_item();
@@ -1626,6 +1654,7 @@ impl Inner {
         for key in self.eaten_keys.iter_mut() {
             *key = false;
         }
+        focus_guard::clear_all_tested(&mut self.tested_key_eaten);
         self.last_typing_key_ms = 0;
         self.average_key_interval_ms = 300.0;
         self.voice_phase = VoicePhase::Idle;
@@ -1704,11 +1733,13 @@ impl Inner {
                 || self.voice_active()
                 || matches!(self.voice_phase, VoicePhase::Idle | VoicePhase::Notice)
             {
+                focus_guard::mark_tested_key(&mut self.tested_key_eaten, vk);
                 unsafe { *eaten = 1 };
             }
             return S_OK;
         }
         if self.is_companion_ctrl(vk, lparam, repeated) {
+            focus_guard::mark_tested_key(&mut self.tested_key_eaten, vk);
             unsafe { *eaten = 1 };
             return S_OK;
         }
@@ -1716,12 +1747,23 @@ impl Inner {
             return S_OK;
         }
         if is_shift_key(vk) {
+            focus_guard::mark_tested_key(&mut self.tested_key_eaten, vk);
             unsafe { *eaten = 1 };
             return S_OK;
         }
         let input = Self::build_key_input(vk);
+        let handled = self.engine.can_handle(&input);
+        if handled {
+            focus_guard::mark_tested_key(&mut self.tested_key_eaten, vk);
+            if self.context.is_null() {
+                // The search host may not expose its real edit context until
+                // after the first key. Keep the key buffered in the engine and
+                // flush it once focus/context arrives.
+                self.pending_context_flush = true;
+            }
+        }
         unsafe {
-            *eaten = if self.engine.can_handle(&input) { 1 } else { 0 };
+            *eaten = if handled { 1 } else { 0 };
         }
         S_OK
     }
@@ -1982,7 +2024,10 @@ impl Inner {
                 let has_buffer = !outcome.new_buffer.is_empty();
                 let commit = outcome.commit_text.clone();
                 let buffer = outcome.new_buffer.clone();
-                self.request_edit(&commit, &buffer, has_buffer);
+                let hr = self.request_edit(&commit, &buffer, has_buffer);
+                if succeeded(hr) {
+                    self.pending_context_flush = false;
+                }
             }
             if self.window.is_commit_animating() {
                 let anchor = if self.has_anchor {
@@ -2023,6 +2068,7 @@ impl Inner {
             if (vk_num as usize) < 256 {
                 self.eaten_keys[vk_num as usize] = true;
             }
+            focus_guard::clear_tested_key(&mut self.tested_key_eaten, vk_num);
             unsafe { *eaten = 1 };
             return S_OK;
         }
@@ -2031,10 +2077,19 @@ impl Inner {
             if (vk_num as usize) < 256 {
                 self.eaten_keys[vk_num as usize] = true;
             }
+            focus_guard::clear_tested_key(&mut self.tested_key_eaten, vk_num);
             unsafe { *eaten = 1 };
             return S_OK;
         }
         if self.voice_active() {
+            focus_guard::clear_tested_key(&mut self.tested_key_eaten, vk_num);
+            return S_OK;
+        }
+        if !is_shift_key(vk_num)
+            && !focus_guard::take_tested_key(&mut self.tested_key_eaten, vk_num)
+        {
+            // OnTestKeyDown did not swallow this key, so the host already
+            // received it. Processing it here would double-insert the input.
             return S_OK;
         }
         let mut input = Self::build_key_input(vk_num);
@@ -2076,6 +2131,7 @@ impl Inner {
             if (input.vk as usize) < 256 {
                 self.eaten_keys[input.vk as usize] = true;
             }
+            focus_guard::clear_tested_key(&mut self.tested_key_eaten, input.vk);
             unsafe { *eaten = 1 };
             return S_OK;
         }
@@ -2134,6 +2190,7 @@ impl Inner {
         if matched {
             self.eaten_keys[vk] = false;
         }
+        focus_guard::clear_tested_key(&mut self.tested_key_eaten, vk_num);
         let mut released = false;
         if self.active && self.voice_hotkey_held && self.hotkey_matches_release(vk_num, lparam) {
             self.release_voice_hotkey();
@@ -2227,6 +2284,9 @@ impl Inner {
         }
         if context != self.context {
             self.composition_unavailable = false;
+            self.composition_fail_count = 0;
+            let keep_pending_buffer =
+                self.pending_context_flush && !self.engine.buffer().is_empty();
             self.mode_tracker.reset();
             self.cancel_voice_session(true);
             self.commit_pending_edit();
@@ -2247,7 +2307,10 @@ impl Inner {
             } else {
                 self.voice_foreground = false;
             }
-            self.engine.reset();
+            if !keep_pending_buffer {
+                self.engine.reset();
+                self.pending_context_flush = false;
+            }
             self.anchor = RECT {
                 left: 0,
                 top: 0,
@@ -2259,12 +2322,14 @@ impl Inner {
             for key in self.eaten_keys.iter_mut() {
                 *key = false;
             }
+            focus_guard::clear_all_tested(&mut self.tested_key_eaten);
             self.sync_voice_focus();
             self.update_candidate_window();
         } else if !context.is_null() {
             unsafe { com_release(context) };
             self.sync_voice_focus();
         }
+        self.flush_pending_context();
         S_OK
     }
 
@@ -2273,6 +2338,7 @@ impl Inner {
             let changed = context != self.context;
             if changed {
                 self.composition_unavailable = false;
+                self.composition_fail_count = 0;
                 self.cancel_voice_session(true);
                 self.commit_pending_edit();
             }
@@ -2281,6 +2347,7 @@ impl Inner {
                 self.sync_voice_focus();
                 self.update_candidate_window();
             }
+            self.flush_pending_context();
         }
         S_OK
     }
@@ -2288,6 +2355,8 @@ impl Inner {
     fn on_pop_context(&mut self, context: RawCom) -> HRESULT {
         if !context.is_null() && context == self.context {
             self.composition_unavailable = false;
+            self.composition_fail_count = 0;
+            self.pending_context_flush = false;
             self.mode_tracker.reset();
             self.cancel_voice_session(true);
             self.commit_pending_edit();
@@ -2311,6 +2380,7 @@ impl Inner {
             for key in self.eaten_keys.iter_mut() {
                 *key = false;
             }
+            focus_guard::clear_all_tested(&mut self.tested_key_eaten);
             self.sync_voice_focus();
             self.update_candidate_window();
         }
@@ -2338,11 +2408,11 @@ impl Inner {
                 }
             } else {
                 // Restricted hosts (for example the Windows 11 search host)
-                // may end our composition right after it starts. Keeping the
-                // engine buffer lets the candidate window keep working and
-                // makes the eventual commit fall back to direct text insertion
-                // instead of silently dropping every key.
-                self.composition_unavailable = true;
+                // may end our composition right after it starts while switching
+                // from the transition frame to the real edit box. Keep the
+                // engine buffer and allow the next edit to restart composition
+                // instead of permanently disabling it; only repeated
+                // start_composition failures fall back to direct insertion.
             }
             self.update_candidate_window();
         }
@@ -2586,7 +2656,14 @@ impl Inner {
                 self.insert_text_at_selection(context, ec, commit_text);
             }
             if has_buffer {
-                self.start_composition(context, ec, buffer);
+                let hr = self.start_composition(context, ec, buffer);
+                let unavailable = focus_guard::note_composition_start(
+                    &mut self.composition_fail_count,
+                    succeeded(hr),
+                );
+                if unavailable {
+                    self.composition_unavailable = true;
+                }
             }
         }
         self.update_anchor(context, ec);
