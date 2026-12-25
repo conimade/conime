@@ -31,7 +31,8 @@ OutFile "${OUTFILE}"
 InstallDir "$PROGRAMFILES64\Conime"
 InstallDirRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Conime" "InstallLocation"
 RequestExecutionLevel admin
-SetCompressor /SOLID lzma
+; 安装包内的文件按原始字节直接打包，不进行压缩。
+SetCompress off
 BrandingText "Conime ${VERSION}"
 ShowInstDetails show
 ShowUninstDetails show
