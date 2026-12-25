@@ -1,4 +1,4 @@
-# TASKS.md — Conime Windows 版 UI 进程内收敛与 `CreateWindowInBand` 重构任务清单
+﻿# TASKS.md — Conime Windows 版 UI 进程内收敛与 `CreateWindowInBand` 重构任务清单
 
 > **执行规范（AI Coding Agent 必读）**：
 > - 严格按顺序逐个认领并执行单个任务，完成当前任务的构建与验收后再进入下一个。
