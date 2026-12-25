@@ -71,8 +71,8 @@ v1.2.4 已完成第一轮冷启动与候选流式化改造：
 3. 打包前运行：
    - `cargo test --release -p conime-core`
    - `windows\build.ps1 -Test`
-   - `windows\package_msi.ps1 -NoBuild -Version <version>` 并用管理安装解包校验文件、DLL 哈希与 `ProductVersion`。
-4. 实测通过后再安装 MSI，在记事本、Edge/Chrome、Office 与终端中验证首次开机首键、连续输入、翻页、角标、符号面板、虚拟键盘及热重载。
+   - `windows\package_nsis.ps1 -NoBuild -Version <version>` 并校验生成安装包的文件、DLL 哈希与版本号。
+4. 实测通过后再安装 NSIS 安装包，在记事本、Edge/Chrome、Office 与终端中验证首次开机首键、连续输入、翻页、角标、符号面板、虚拟键盘及热重载。
 
 ## 建议实施顺序
 
@@ -80,6 +80,6 @@ v1.2.4 已完成第一轮冷启动与候选流式化改造：
 2. 阶段二第 1、4 项（配置缓存与减少重绘，风险低、收益直接）；
 3. 阶段三第 2、1 项（流式首批与核心索引，收益大但需补足回归测试）；
 4. 阶段二第 2、3 项（窗口/GDI/键盘生命周期优化，需重点核对 DLL 卸载）；
-5. 阶段四压力测试与 MSI 实测发布。
+5. 阶段四压力测试与 NSIS 安装包实测发布。
 
 所有阶段均不修改用户学习数据与设置格式；涉及映射、线程与窗口生命周期改动时，必须先通过 `engine_tests`、`com_smoke` 与卸载/热重载测试。

@@ -2,7 +2,7 @@
 
 基于与 Android 共用的 Rust 字典核心（`rust/conime-core`）与 mmap 数据（`conime_core.bin`），以原生 **TSF（Text Services Framework）文本服务 DLL** 实现的 Windows 注音输入法。Windows 侧同样全部使用 Rust（`windows-sys` + 手写 COM/TSF 原始 vtable），没有 Electron、.NET 或 WebView 运行时；候选窗使用原生 Win32/GDI 双缓冲自绘，按键路径直接调用 mmap 字典核心。
 
-> 当前版本：`v1.2.5`。Windows 工程、引擎测试、DLL COM 冒烟测试、MSI 打包及 Windows 11 记事本离线语音输入已完成实测；其他宿主与多 DPI 场景仍可按文末“验证状态”继续补充。下一阶段性能优化计划见 [NEXT_OPTIMIZATION.md](NEXT_OPTIMIZATION.md)。
+> 当前版本：`v1.2.5`。Windows 工程、引擎测试、DLL COM 冒烟测试、NSIS 打包及 Windows 11 记事本离线语音输入已完成实测；其他宿主与多 DPI 场景仍可按文末“验证状态”继续补充。下一阶段性能优化计划见 [NEXT_OPTIMIZATION.md](NEXT_OPTIMIZATION.md)。
 
 ### 稳定加载壳与可热重载实现 DLL
 
@@ -174,7 +174,7 @@
 
 ### 构建环境自动检查与安装
 
-根目录 `build.cmd` 弹出图形界面选择构建目标（`1` Windows + Android、`2` Windows、`3` Android；也可直接 `build.cmd 2` 等跳过选择）。构建前会按所选范围逐项检测环境，列出缺失项；随后每项弹出确认框说明用途、将执行的操作与预计耗时，确认后自动下载/安装并显示进度窗口（状态、耗时与日志，窗口支持最大化/调整大小）。安装完成后再次复检，失败会给出错误与手动安装方法。构建或安装失败时进度/日志窗口不会自动关闭，会保留完整输出与错误位置，待用户查看后手动关闭才结束流程。构建成功时结果窗口同样保持打开，并启用「打开目标文件夹」按钮（打开 MSI / APK 产物所在目录；同时构建 Windows 与 Android 时会分别打开对应目录），点击「关闭」后退出。Java / Rust 等已有满足要求的版本时直接跳过安装（例如已安装 JDK 21 时不再安装 JDK 17）。`build.cmd 2 -CheckOnly` 可只输出检测结果而不安装或构建。
+根目录 `build.cmd` 弹出图形界面选择构建目标（`1` Windows + Android、`2` Windows、`3` Android；也可直接 `build.cmd 2` 等跳过选择）。构建前会按所选范围逐项检测环境，列出缺失项；随后每项弹出确认框说明用途、将执行的操作与预计耗时，确认后自动下载/安装并显示进度窗口（状态、耗时与日志，窗口支持最大化/调整大小）。安装完成后再次复检，失败会给出错误与手动安装方法。构建或安装失败时进度/日志窗口不会自动关闭，会保留完整输出与错误位置，待用户查看后手动关闭才结束流程。构建成功时结果窗口同样保持打开，并启用「打开目标文件夹」按钮（打开 NSIS 安装包 / APK 产物所在目录；同时构建 Windows 与 Android 时会分别打开对应目录），点击「关闭」后退出。Java / Rust 等已有满足要求的版本时直接跳过安装（例如已安装 JDK 21 时不再安装 JDK 17）。`build.cmd 2 -CheckOnly` 可只输出检测结果而不安装或构建。
 
 Windows 构建所需项：
 
@@ -183,7 +183,7 @@ Windows 构建所需项：
 | Rust | `cargo` / `rustc` / `rustup` | 从 `https://win.rustup.rs/x86_64` 下载官方 `rustup-init.exe`，按当前用户静默安装 stable 工具链（minimal profile） | 约 1–3 分钟 | 普通用户 |
 | Rust target | `rustup target list --installed` | 运行 `rustup target add x86_64-pc-windows-msvc` | 约 10–60 秒 | 普通用户 |
 | MSVC | Build Tools 的 MSVC C++ 生成工具（`vswhere` / `link.exe`） | 下载并安装 Visual Studio Build Tools（`VCTools` 工作负载及推荐组件），安装包较大 | 约 5–20 分钟 | 管理员 |
-| WiX | `candle.exe` / `light.exe`（`CONIME_WIX_DIR`、`windows\build\tools\wix314` 或已安装 WiX 3.14/3.11） | 下载 WiX Toolset 3.14.1 便携版并校验 SHA256，解压到 `windows\build\tools\wix314` | 约 10–30 秒 | 普通用户 |
+| NSIS | 支持 `Target amd64-unicode` 的 `makensis.exe` 及 `Stubs\*-amd64-unicode`（`CONIME_NSIS_DIR`、`NSIS_MAKENSIS`、`windows\build\tools\nsis` 或 PATH / 已安装目录） | 下载 negrutiu-NSIS 3.13 amd64 构建（`nsis-3.13.7507.353-negrutiu-amd64.exe`）并校验 SHA256，静默安装到 `windows\build\tools\nsis` | 约 10–40 秒 | 普通用户 |
 
 Android 构建所需项（另含上面的 Rust）：
 
@@ -209,9 +209,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\build.ps1 -Test
   - `conime_tray.exe`：通知区域托盘图标程序
   - `conime_core.bin`：mmap 字典数据（从 `app/src/main/assets/conime_core.bin` 复制）
   - `symbols.txt`：477 个符号（从 Android `KeyLayouts.kt` 提取）
-  - `sherpa\` 与 `sherpa-onnx-c-api.dll` / `onnxruntime.dll` 等运行库：Windows x64 离线语音模型与推理运行时（随 MSI 一并安装）
+  - `sherpa\` 与 `sherpa-onnx-c-api.dll` / `onnxruntime.dll` 等运行库：Windows x64 离线语音模型与推理运行时（随 NSIS 安装包一并安装）
   - `engine_tests.exe`、`com_smoke.exe`：自动化测试
-- `-Clean` 可删除 `windows\build` 后重新构建（会同时清掉本地 WiX 缓存，下次打包时自动重新下载）。
+- `-Clean` 可删除 `windows\build` 后重新构建（会同时清掉本地 NSIS 缓存，下次打包时自动重新下载）。
+- `-Package` 在构建/测试后调用 `windows\package_nsis.ps1` 生成安装包（缺少支持 amd64-unicode 的 NSIS 时自动下载安装）。
 - `-Test` 会在构建后依次运行 `engine_tests.exe` 与 `com_smoke.exe`；也可单独运行：
 
 ```powershell
@@ -219,48 +220,53 @@ windows\build\bin\engine_tests.exe windows\build\bin
 windows\build\bin\com_smoke.exe windows\build\bin\conime_tsf.dll
 ```
 
-## MSI 安装包
+## NSIS 安装包
 
-无需预装 WiX Toolset：`windows\package_msi.ps1` 会在缺少本地工具时自动下载 WiX Toolset 3.14.1 便携二进制到 `windows\build\tools\wix314`（`build/` 已被忽略），并用 `candle.exe` / `light.exe` 生成 x64 MSI。也可以用环境变量 `CONIME_WIX_DIR` 指向本机 WiX 3 的 `bin` 目录，或安装 WiX Toolset v3.14 / v3.11。
+无需预装 NSIS：`windows\package_nsis.ps1` 会自动查找支持原生 64 位 `Target amd64-unicode` 的 `makensis.exe`（带 `Stubs\*-amd64-unicode`）；缺少时自动下载 negrutiu-NSIS 3.13 amd64 构建、校验 SHA256 后静默安装到 `windows\build\tools\nsis`（`build/` 已被忽略）。也可用环境变量 `CONIME_NSIS_DIR` 或 `NSIS_MAKENSIS` 指向已有安装，或安装官方 NSIS 3.11+ / negrutiu 构建。
 
 ```powershell
-# 构建 Release（可加 -Test 先跑测试）并生成 MSI
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -Test
+# 构建 Release（可加 -Test 先跑测试）并生成安装包
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_nsis.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_nsis.ps1 -Test
 
 # 跳过构建，直接打包现有 windows\build\bin 产物
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -NoBuild
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_nsis.ps1 -NoBuild
 
-# 指定版本 / 输出目录；下载 WiX 时走代理
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -NoBuild -Version 1.3.0 -OutputDir windows\build\dist
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -Proxy http://127.0.0.1:7897
+# 指定版本 / 输出目录；下载 NSIS 时走代理
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_nsis.ps1 -NoBuild -Version 1.3.0 -OutputDir windows\build\dist
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_nsis.ps1 -Proxy http://127.0.0.1:7897
 ```
 
-- 产物：`windows\build\dist\Conime-<version>-x64.msi`。未指定 `-Version` 时使用最近一个 `vX.Y.Z` git tag 的版本号（尚无标签时回退为 `1.2.5`）。
-- WiX 下载文件会校验 SHA256；下载失败时可用 `-Proxy` 指定本地 HTTP 代理。
-- 安装（需要管理员权限，会触发 UAC；也可直接双击 MSI）：
+- 产物：`windows\build\dist\Conime-<version>-x64-setup.exe`（原生 x64 安装/卸载程序）。未指定 `-Version` 时使用最近一个 `vX.Y.Z` git tag 的版本号（尚无标签时回退为 `1.2.5`）。
+- NSIS 下载文件会校验 SHA256；下载失败时可用 `-Proxy` 指定本地 HTTP 代理。
+- 安装（需要管理员权限，会触发 UAC；也可直接双击安装包）：
 
 ```powershell
-msiexec /i windows\build\dist\Conime-1.2.5-x64.msi
-# 静默安装 / 卸载
-msiexec /i windows\build\dist\Conime-1.2.5-x64.msi /qn
-msiexec /x windows\build\dist\Conime-1.2.5-x64.msi /qn
+windows\build\dist\Conime-1.2.5-x64-setup.exe
+# 静默安装（默认保留已有用户配置与学习数据）
+windows\build\dist\Conime-1.2.5-x64-setup.exe /S
+# 静默安装到自定义目录（/D= 必须是最后一个参数，路径不要带引号）
+windows\build\dist\Conime-1.2.5-x64-setup.exe /S /D=C:\Program Files\Conime
+# 静默卸载：运行安装目录下的 uninstall.exe，默认保留用户数据
+"C:\Program Files\Conime\uninstall.exe" /S
+# 静默卸载并清除 %APPDATA%\Conime 与 HKCU\Software\Conime
+"C:\Program Files\Conime\uninstall.exe" /S /PURGEDATA
 ```
 
-MSI 行为：
+安装包行为：
 
-1. 将 `conime_tsf.dll`、版本化实现 DLL（`conime_tsf_impl_<hash>.dll`）、`conime_core.bin`、`symbols.txt`、`conime_settings.exe`、`conime_tray.exe`、`sherpa-onnx` 运行库 DLL 及 `sherpa\` 离线语音模型安装到 `C:\Program Files\Conime`（64 位 per-machine，CAB 内嵌），写入 `HKLM\Software\Conime\IME\ImplementationDll` 指向当前实现，并注册到“应用和功能”。
-2. 安装/升级前停止正在运行的 `conime_tray.exe`；安装后以提权方式（`Impersonate="no"`）调用 64 位 `regsvr32 /s` 注册机器级 COM 与简体中文 TSF 语言配置（`0x0804`，并清理旧版 `0x0404` 配置），再以安装用户身份调用 `regsvr32 /n /i:user /s` 把它加入当前用户输入法列表（列表中只保留一个 Conime 布局）；卸载前停止托盘，先以用户身份移除当前用户配置，再以提权方式反注册机器级配置。这样双击 MSI 经 UAC 提权（MSI_LUA）安装、修复或升级时，机器级注册不会因模拟普通权限用户而失败。
-3. 在“所有用户”开始菜单创建“Conime 设置”快捷方式，写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ConimeTray` 自启动项。
-4. 不在提权安装过程中直接启动托盘，避免托盘以管理员权限运行；下次登录时会由 `Run` 项启动，打开“Conime 设置”时也会自动拉起托盘（也可手动运行 `conime_tray.exe`）。
-5. 固定 `UpgradeCode` 并启用 `MajorUpgrade`：安装更高版本会先卸载旧版本再安装，同版本重装也会替换；降级会被拒绝。升级与卸载默认保留 `%APPDATA%\Conime` 学习数据与设置快照、以及 `HKCU\Software\Conime\IME` 设置；需要清空用户数据时运行 `windows\uninstall.ps1 -PurgeData` 或手动删除。
-6. 与脚本安装不同，MSI 使用 Windows Installer 的标准文件替换；若 `conime_tsf.dll` 正被记事本、浏览器、Office 等宿主占用，升级/卸载可能需要关闭这些程序或重启。新架构下仅实现 DLL 与指针更新可由已加载新壳的进程热切换，但 MSI 仍需处理壳文件和被占用文件的延迟替换。
+1. 将 `conime_tsf.dll`、版本化实现 DLL（`conime_tsf_impl_<hash>.dll`）、`conime_core.bin`、`symbols.txt`、`conime_settings.exe`、`conime_tray.exe`、`sherpa-onnx` 运行库 DLL 及 `sherpa\` 离线语音模型安装到 `C:\Program Files\Conime`（64 位 per-machine），写入 `HKLM\Software\Conime\IME\ImplementationDll` 指向当前实现，并注册到“应用和功能”。
+2. 安装/覆盖安装前终止正在运行的 `conime_tray.exe` 并清理旧版本化 `conime_tsf_impl_*.dll`；被宿主占用的 `conime_tsf.dll` / 实现 DLL / 运行库会先在 NTFS 上改名为 `*.old-*` 让位，无法改名时使用 NSIS `/REBOOTOK` 安排下次重启替换，**不会强制重启**。安装后以提权方式调用 64 位 `regsvr32 /s` 注册机器级 COM 与简体中文 TSF 配置，再以当前登录用户身份调用 `regsvr32 /n /i:user /s` 加入用户输入法列表。
+3. 为当前用户 `%APPDATA%\Conime\config` 授予 AppContainer（`ALL APPLICATION PACKAGES` / `ALL RESTRICTED APPLICATION PACKAGES`）只读执行权限，使 Windows 11 开始菜单/搜索等沙盒宿主可读取镜像的 `settings.ini`。
+4. 在“所有用户”开始菜单创建“Conime 设置”快捷方式，写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ConimeTray` 自启动项；不在提权安装过程中直接启动托盘，下次登录或打开“Conime 设置”时自动拉起。
+5. 用户配置保留：交互安装的“清除已有用户配置与学习数据”选项默认不勾选；静默安装 `/S` 也始终保留 `%APPDATA%\Conime` 与 `HKCU\Software\Conime`。卸载时交互模式询问是否清除（默认“否”），静默卸载 `/S` 默认保留，仅显式附加 `/PURGEDATA` 才清除。
+6. 安全模式（Safe Mode）说明：安装/卸载不依赖 Windows Installer，可在安全模式下以 `/S` 静默执行；安全模式下 TSF 输入法不会被系统加载，回到正常模式并重新登录后生效。安装包只在存在被占用文件需要延迟替换时由系统在下次重启后完成清理，不主动重启电脑。
 
-> 从旧的 `install.ps1` 安装迁移到 MSI 时，建议先运行 `windows\uninstall.ps1` 卸载脚本版，再安装 MSI，避免开始菜单出现两个快捷方式。
+> 从旧的 `install.ps1` 安装迁移到 NSIS 时，建议先运行 `windows\uninstall.ps1` 卸载脚本版，再安装 NSIS 安装包，避免开始菜单出现两个快捷方式。
 
 ## 安装、启用与卸载
 
-需要管理员权限（TSF 语言配置写入 `HKLM`）。推荐使用上面的 MSI 安装包；也可以使用 PowerShell 脚本：
+需要管理员权限（TSF 语言配置写入 `HKLM`）。推荐使用上面的 NSIS 安装包；也可以使用 PowerShell 脚本：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
@@ -334,12 +340,11 @@ rust/
   conime-win-tests/           自动化测试二进制：engine_tests（引擎/设置/UI Band 生命周期与热重载清理）与 com_smoke（COM/ABI 冒烟）
 windows/
   assets/symbols.txt          全部符号（477 行，UTF-8）
+  installer.nsi               原生 64 位 NSIS 安装/卸载脚本（Target amd64-unicode，保留用户配置）
   installer/
-    Conime.wxs                WiX 3 安装包定义（文件、快捷方式、Run 项、TSF 注册/反注册自定义动作、MajorUpgrade）
-    Conime.zh-cn.wxl          代码页 936 / 语言 2052 本地化
     License.rtf               安装界面许可协议
-  build.ps1                   Cargo 构建 x64 Release 产物并复制到 windows\build\bin
-  package_msi.ps1             下载/定位 WiX 3.14.1 并生成 x64 MSI
+  build.ps1                   Cargo 构建 x64 Release 产物并复制到 windows\build\bin（-Package 可接续 NSIS 打包）
+  package_nsis.ps1            自动定位/安装支持 amd64-unicode 的 NSIS 并生成 x64 安装包
   install.ps1 / uninstall.ps1 提权安装/卸载
   set-script-mode.ps1         设置四简繁模式（与设置界面兼容，仍可使用）
 ```
@@ -366,9 +371,10 @@ windows/
 已在本机（Windows 10/11 内核 10.0.26300，非管理员会话）完成：
 
 - **未发布（离线语音零延迟优化 + Windows 中英文模式切换 + 输入指示器图标与模式同步）**：`windows\build.ps1 -Test` 通过：Rust x64 Release 构建无错误（`conime-tsf` 与 `conime-tsf-impl` 构建脚本分别调用 Windows SDK `rc.exe` 将 `conime.ico` 与中/英文状态图标编译为资源并链接进对应 DLL），`conime-voice` 12 项单元 + 5 项集成测试（含启动预加载常驻/禁用释放与首次会话复用预加载模型）、全部工作区测试、`engine_tests` 与 `com_smoke`（检查 `conime_tsf.dll` 品牌图标及实现 DLL 中/英文状态图标资源可加载且互异）全部通过；`engine_tests` 新增单击 Shift 状态机（独立切换/组合不切换）与英文模式 26 字母大小写直输、数字/标点/快捷键透传、长按禁用及切回注音用例；Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 通过。
-- **v1.2.5**：`build.cmd 2` / `windows\package_msi.ps1 -Test` 构建与全部 Rust 单元/集成测试、`engine_tests`、`com_smoke` 通过，生成 `Conime-1.2.5-x64.msi`；Windows 11 记事本实测右 Alt 开始录音、胶囊切换「正在聆听…」→「识别中…」、流式组合预览、定稿提交、失焦取消与胶囊跟随输入光标正常；F2 / 右 Ctrl / 普通 Alt 与 AltGr 未受影响；设置页显示 `版本 v1.2.5`。
+- **v1.2.5**：`build.cmd 2` / `windows\package_nsis.ps1 -Test` 构建与全部 Rust 单元/集成测试、`engine_tests`、`com_smoke` 通过，生成 `Conime-1.2.5-x64-setup.exe`；Windows 11 记事本实测右 Alt 开始录音、胶囊切换「正在聆听…」→「识别中…」、流式组合预览、定稿提交、失焦取消与胶囊跟随输入光标正常；F2 / 右 Ctrl / 普通 Alt 与 AltGr 未受影响；设置页显示 `版本 v1.2.5`。
+- **NSIS 安装包验证（v1.2.5）**：`build.cmd 2 -CheckOnly` 正确检测到 `windows\build\tools\nsis`（negrutiu-NSIS 3.13.7507.353，`Target amd64-unicode`）；`build.cmd 2` 完成 Release 构建、全部测试与 NSIS 打包，生成 PE32+ AMD64（`0x8664`）安装包 `Conime-1.2.5-x64-setup.exe`。管理员静默安装 `setup.exe /S`（默认目录与 `/D=` 自定义目录）后文件哈希与构建产物一致，`HKLM\Software\Conime\IME\ImplementationDll` 指向 `conime_tsf_impl_d4319b2a4f7c.dll`，`HKCU\...\Run\ConimeTray`、所有用户开始菜单“Conime 设置.lnk”、卸载信息、`%APPDATA%\Conime\config` 的 AppContainer 只读 ACL 与 `Get-WinUserLanguageList` 中唯一 `0804` Conime 键盘布局均正常；覆盖安装会终止运行中的 `conime_tray.exe` 并替换文件且无 `.old-*`/`.new` 残留；占住 `conime_tsf.dll` 时重复安装仍返回 0、不强制重启，并通过 `PendingFileRenameOperations` 安排在下次重启替换。`uninstall.exe /S` 后安装目录、快捷方式、Run 项、卸载项、IMPLEMENTATION 指针与机器级 TSF 注册均清理，用户输入法列表恢复原状，`%APPDATA%\Conime\zhuyin_learned.txt`、`config\settings.ini` 与 `HKCU\Software\Conime\IME` 保持原哈希不变。
 - **v1.2.4**：`windows\build.ps1 -Test`：Cargo/Rust x64 Release 构建通过，无编译警告；`engine_tests` 与 `com_smoke` 全部通过，产物不依赖 `VCRUNTIME140.dll` / `MSVCP*.dll`。
-- MSI 验证：`windows\package_msi.ps1 -NoBuild -Version 1.2.4` 生成 `Conime-1.2.4-x64.msi`，MSI 元数据 `ProductVersion=1.2.4`、内嵌文件与版本化实现 DLL 哈希名一致，`msiexec /a` 管理安装解包内容完整；相同 WiX 定义的 `1.2.0` 包已在管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中仅 `zh-Hans-CN` 出现一个 Conime 简体配置（旧版 `zh-Hant-TW`/`0x0404` 残留会被自动清理），开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。
+- 历史 MSI 验证（v1.2.4，已由 NSIS 安装包取代，相关 MSI 打包脚本与 WiX 源文件已移除）：当时生成过 `Conime-1.2.4-x64.msi`，完成过静默安装、覆盖升级与卸载验证；后续版本统一使用 NSIS 安装包，详见上方 NSIS 验证记录。
 - `engine_tests`：组字、声调替换、自动上屏、无效续接、8×8 分页、Tab/方向键、Shift 标点、Shift 单选第一列后松开提交第 1 行、长按符号循环/提交/组字时追加、符号面板 8 页/477 项、`-`/ㄦ 规则、简繁四模式、学习文件往返全部通过；并补充“务”简繁用例（简体模式 `ㄨˋ` 候选含“务”并可上屏；繁体模式不含“务”；繁简模式显示“務”上屏“务”）以及候选字大小边界/模式/字体名归一化检查；同时验证符号宽度默认全角与半角切换下 `Shift` 标点和长按符号列表/提交的转换。
 - `com_smoke`：壳 DLL 导出、`DllGetClassObject`、各 TSF 接口 `QueryInterface`、引用计数与 `DllCanUnloadNow` 通过；并加载实现 DLL 校验 `ConimeImplAbiVersion == 1`、`ConimeImplCreate`、`IConimeImpl` 的 `IUnknown`/`IsComposing`、引用计数与 `ConimeImplCanUnloadNow`。
 - DLL 导出表确认包含 `DllGetClassObject`、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`、`DllInstall`。

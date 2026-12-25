@@ -28,7 +28,7 @@
 1. **版本号来源统一**
    - Android：`app/build.gradle` 的 `versionCode` / `versionName`。
    - Rust：`rust/*/Cargo.toml` 各 crate 版本及 `rust/Cargo.lock`。
-   - Windows 脚本：`windows/package_msi.ps1` 的默认回退版本、`tools/build_gui.ps1` 的 `ConimeBuild/<version>` UserAgent。
+   - Windows 脚本：`windows/package_nsis.ps1` 的默认回退版本、`tools/build_gui.ps1` 的 `ConimeBuild/<version>` UserAgent。
    - 设置页版本号应读取运行时/包版本（Android `versionName`、Windows `CARGO_PKG_VERSION`），显示格式为 `vX.Y.Z`。
 2. **文档同步更新**
    - `CHANGELOG.md`：在顶部新增当前版本章节，记录功能变更、修复与验证结果。

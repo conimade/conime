@@ -12,6 +12,7 @@ captures/
 .cxx/
 *.apk
 *.aab
+*.msi
 *.hprof
 *.jks
 *.keystore

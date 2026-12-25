@@ -1,8 +1,10 @@
-param(
+﻿param(
     [switch]$Clean,
     [switch]$Test,
+    [switch]$Package,
     [ValidateSet('Release', 'Debug', 'RelWithDebInfo', 'MinSizeRel')]
-    [string]$Config = 'Release'
+    [string]$Config = 'Release',
+    [string]$Proxy = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -167,3 +169,11 @@ if ($Test) {
 Write-Host ''
 Write-Host ('Built: ' + (Join-Path $binDir 'conime_tsf.dll'))
 Write-Host ('Tests: ' + (Join-Path $binDir 'engine_tests.exe'))
+
+if ($Package) {
+    # 打包脚本会自动检测支持 amd64-unicode 的 NSIS，并在缺失时下载安装到 windows\build\tools\nsis。
+    $packageArgs = @('-NoBuild', '-Config', $Config)
+    if ($Proxy) { $packageArgs += @('-Proxy', $Proxy) }
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'package_nsis.ps1') @packageArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}

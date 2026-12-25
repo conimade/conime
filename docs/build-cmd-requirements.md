@@ -5,8 +5,8 @@
 
 ## 1. 背景与目标
 
-Conime 同时包含 Windows（Rust TSF / MSI）与 Android（Gradle + Rust JNI）两条构建链路，依赖较多：
-Rust 工具链与多个 target、MSVC Build Tools、WiX、JDK 17+、Android SDK Command-line Tools、SDK 许可、platform/build-tools/platform-tools/NDK。
+Conime 同时包含 Windows（Rust TSF / NSIS）与 Android（Gradle + Rust JNI）两条构建链路，依赖较多：
+Rust 工具链与多个 target、MSVC Build Tools、NSIS（amd64-unicode）、JDK 17+、Android SDK Command-line Tools、SDK 许可、platform/build-tools/platform-tools/NDK。
 
 在新机器上手动安装这些环境步骤繁琐、报错分散，且命令行输出对不熟悉 PowerShell 的开发者不友好。因此提供 **一个双击即可运行的统一构建入口** `build.cmd`：
 
@@ -38,7 +38,7 @@ Rust 工具链与多个 target、MSVC Build Tools、WiX、JDK 17+、Android SDK 
 
 ### 3.2 范围外
 
-- 不修改任何业务源码、构建脚本（`windows\package_msi.ps1`、`gradlew.bat`）的行为。
+- 不修改任何业务源码、构建脚本（`windows\package_nsis.ps1`、`gradlew.bat`）的行为。
 - 不自动安装 Visual Studio IDE、不管理项目级依赖版本升级。
 - 命令行参数模式下不自动安装环境（只报告缺失并提示）。
 - 不负责签名、发布、上传安装包。
@@ -75,7 +75,7 @@ Rust 工具链与多个 target、MSVC Build Tools、WiX、JDK 17+、Android SDK 
   - 检测函数 `Check`（返回 `Ok` 与 `Detail`）
   - 安装函数 `Install`（接收进度 UI 对象）
 - 依赖按目标筛选：
-  - Windows：Rust 工具链（cargo/rustc/rustup）、Rust 目标 `x86_64-pc-windows-msvc`、MSVC Build Tools、WiX 3.14。
+  - Windows：Rust 工具链（cargo/rustc/rustup）、Rust 目标 `x86_64-pc-windows-msvc`、MSVC Build Tools、支持 `amd64-unicode` 的 NSIS 3.13+（negrutiu 构建）。
   - Android：Rust 工具链、JDK 17+、Rust 目标 `aarch64-linux-android`、Android SDK Command-line Tools、Android SDK 许可、Android SDK 组件（`platforms;android-36`、`build-tools;36.0.0`、`platform-tools`、`ndk;27.1.12297006`）。
   - 两个目标同时构建时，共用依赖（Rust 工具链）只检测/安装一次。
 
@@ -86,7 +86,7 @@ Rust 工具链与多个 target、MSVC Build Tools、WiX、JDK 17+、Android SDK 
   - Rust：`cargo.exe`、`rustc.exe`、`rustup.exe` 均可在 PATH 或 `%CARGO_HOME%\bin` / `%USERPROFILE%\.cargo\bin` 找到。
   - Rust target：`rustup target list --installed` 包含目标三元组。
   - MSVC：通过 `vswhere.exe` 检测已安装 `Microsoft.VisualStudio.Component.VC.Tools.x86.x64`，或在 PATH 中找到 `link.exe`。
-  - WiX：按 `%CONIME_WIX_DIR%`、`windows\build\tools\wix314`、`C:\Program Files (x86)\WiX Toolset v3.14\bin`、v3.11 顺序查找同时含 `candle.exe` 与 `light.exe` 的目录。
+  - NSIS：按 `CONIME_NSIS_DIR`、`NSIS_MAKENSIS`、`windows\build\tools\nsis`、PATH、`C:\Program Files (x86)\NSIS`、`C:\Program Files\NSIS` 顺序查找含 `makensis.exe` 且 `Stubs\` 下存在 `lzma-amd64-unicode` 或 `zlib-amd64-unicode` 的目录。
 - Android：
   - JDK：优先 `JAVA_HOME`，其次 PATH 中的 `java.exe`，再扫描 Adoptium / Java / Microsoft JDK 安装目录；主版本 ≥ 17 且能找到 `javac.exe`（或 PATH 中 `javac` 版本 ≥ 17）。
   - Android SDK 目录解析顺序：仓库 `local.properties` 的 `sdk.dir`（处理反斜杠转义）→ `ANDROID_HOME` → `ANDROID_SDK_ROOT` → `%LOCALAPPDATA%\Android\Sdk`。
@@ -112,14 +112,14 @@ Rust 工具链与多个 target、MSVC Build Tools、WiX、JDK 17+、Android SDK 
   - 显示下载进度（有 Content-Length 时显示 MB 与百分比，否则显示已下载 MB 的不确定进度）；
   - 支持 HTTPS，自动跟随重定向，设置超时；
   - 使用临时目录，流程结束清理；
-  - WiX 压缩包必须校验 SHA256 后才能解压使用。
+  - NSIS 安装程序必须校验 SHA256 后才能静默安装。
 - 需要管理员权限的安装（MSVC Build Tools、JDK MSI）通过 UAC 提权（`Start-Process -Verb RunAs`）静默运行，成功码允许 0 / 3010 / 1641。
 - 安装完成后必须重新执行该项检测；通过才继续下一项，否则报告未通过及可能原因（如需重开终端或重启）。
 - 安装器执行细节：
   - Rust：下载 `rustup-init.exe`，`-y --default-toolchain stable --profile minimal`；安装后把 Cargo bin 加入当前会话 PATH。
   - Rust target：`rustup target add <target>`。
   - MSVC：下载 `vs_BuildTools.exe`，提权静默安装 VCTools 工作负载及推荐组件。
-  - WiX：下载 3.14.1 便携包，SHA256 校验后解压到 `windows\build\tools\wix314`。
+  - NSIS：下载 negrutiu-NSIS 3.13 amd64 安装程序，SHA256 校验后以 `/S /D=...` 静默安装到 `windows\build\tools\nsis`。
   - JDK：下载 Adoptium Temurin 17 MSI，提权 `msiexec /qn /norestart` 安装，并把检测到的新 JDK 写入当前会话 `JAVA_HOME` 与 PATH。
   - Android Command-line Tools：从 Google 仓库清单动态解析 Windows 包地址（失败时回退固定地址），解压到 `<SDK>\cmdline-tools\latest`。
   - Android 许可：生成包含足够多 `y` 的响应文件，以 `sdkmanager --licenses < 响应文件` 非交互接受。
@@ -129,7 +129,7 @@ Rust 工具链与多个 target、MSVC Build Tools、WiX、JDK 17+、Android SDK 
 ### FR-07 构建执行
 
 - 按所选目标顺序执行构建任务：
-  - Windows：调用 `windows\package_msi.ps1 -Test`（Release 构建、测试与 MSI 打包）。
+  - Windows：调用 `windows\package_nsis.ps1 -Test`（Release 构建、测试与 NSIS 打包，生成 `Conime-<version>-x64-setup.exe`）。
   - Android：调用仓库 `gradlew.bat assembleDebug`，并在当前进程设置 `ANDROID_HOME` / `ANDROID_SDK_ROOT` 指向解析出的 SDK 目录。
 - 图形模式下每个构建任务使用独立进度窗口；失败时保留失败窗口并展示尾部日志。
 - 命令行模式下直接在当前控制台输出子进程 stdout/stderr（为提升兼容性不继承交互式控制台，执行结束后统一打印）。
@@ -177,13 +177,13 @@ Rust 工具链与多个 target、MSVC Build Tools、WiX、JDK 17+、Android SDK 
 | 网络 | 安装项只从官方 HTTPS 来源下载（rustup.rs、aka.ms、GitHub Release、api.adoptium.net、dl.google.com）；TLS 1.2；下载文件必须落临时目录 |
 | 健壮性 | 路径含空格、中文、括号时仍能正常工作；子进程输出与退出码可靠捕获；任意异常都有可见错误与退出码 1 |
 | 可维护性 | 依赖与构建任务数据化；新增依赖只需增加检测函数、安装函数和清单条目；新增目标只需改目标→任务映射 |
-| 安全性 | 不触碰用户业务数据与已有构建产物（仅覆盖自己的工具缓存与构建输出）；WiX 包校验 SHA256；不静默提权，UAC 由用户确认 |
+| 安全性 | 不触碰用户业务数据与已有构建产物（仅覆盖自己的工具缓存与构建输出）；NSIS 安装程序校验 SHA256；不静默提权，UAC 由用户确认 |
 | 交互 | 耗时操作期间界面不冻结；用户随时可看到当前步骤与最近日志 |
 | 清理 | 临时目录必清理；日志窗口在失败时保留以便排查 |
 
 ## 6. 验收标准
 
-1. 全新 Windows 机器（无 Rust / JDK / Android SDK / WiX / MSVC）双击 `build.cmd`，选择任一目标，可依次确认并完成环境安装，随后构建成功。
+1. 全新 Windows 机器（无 Rust / JDK / Android SDK / NSIS / MSVC）双击 `build.cmd`，选择任一目标，可依次确认并完成环境安装，随后构建成功。
 2. 环境就绪后双击 `build.cmd`，不出现任何安装确认，直接进入构建并在成功后提供「打开目标文件夹」。
 3. `build.cmd 3 -CheckOnly` 在环境缺失时输出 `[MISSING]` 行并返回 1，环境齐全时输出 `[OK]` 行并返回 0。
 4. `build.cmd 2` 在缺依赖时仅打印提示并返回 1，不弹窗、不启动安装。

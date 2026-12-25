@@ -84,8 +84,8 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 
 6. 构建与安装包打包（windows/）
 
-• 更新 windows/build.ps1 与 WiX 打包脚本 windows/package_msi.ps1。
-• 构建与打包时自动将 sherpa-onnx 所需的 Windows x64 动态库（sherpa-onnx-c-api.dll、onnxruntime.dll 等）及 sherpa 模型目录（含流式 Zipformer、SenseVoice 与 silero_vad.onnx）输出至 windows/build/bin，并一并纳入 MSI 安装包随安装部署到安装目录。
+• 更新 windows/build.ps1（`-Package` 可接续打包）与 NSIS 打包脚本 windows/package_nsis.ps1（生成 `Conime-<version>-x64-setup.exe`）。
+• 构建与打包时自动将 sherpa-onnx 所需的 Windows x64 动态库（sherpa-onnx-c-api.dll、onnxruntime.dll 等）及 sherpa 模型目录（含流式 Zipformer、SenseVoice 与 silero_vad.onnx）输出至 windows/build/bin，并一并纳入 NSIS 安装包随安装部署到安装目录。
 
 三、 Windows TSF 关键避坑指南
 

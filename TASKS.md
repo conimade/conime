@@ -1,4 +1,11 @@
-﻿## Bugfix: 语音胶囊跟随输入光标（移除鼠标坐标兜底，对齐 TSF 文本选区）
+﻿## Conime Windows 版改用 NSIS 打包体系拆分为 5 个独立的原子化任务（T01–T05）：
+- [x] T01：编写原生 64 位（Target amd64-unicode）NSIS 安装与卸载脚本（windows/installer.nsi），内置 conime_tray.exe 进程终止、锁定中的 conime_tsf.dll 重命名 + /REBOOTOK 免重启覆盖、版本化 conime_tsf_impl_*.dll 清理、AppContainer 配置目录赋权、开始菜单快捷方式及用户配置保留选项。
+- [x] T02：创建自动化打包脚本（windows/package_nsis.ps1），自动搜集编译产物与语音模型并调用 makensis.exe 生成 Conime-<version>-x64-setup.exe。
+- [x] T03：将 NSIS 构建与环境自动检测（支持自动安装 NSIS）接入根目录 build.cmd 与 windows/build.ps1。
+- [x] T04：同步更新 windows/README.md 与根目录 README.md 的安装、静默参数（/S）及安全模式说明。
+- [x] T05：执行端到端编译打包与覆盖安装/卸载冒烟测试验证。
+- [x] T06（独立清理任务）：在确认 NSIS 安装包可用后，彻底删除 windows/package_msi.ps1、所有 .wxs 源文件、构建脚本中的 WiX/MSI 检测与打包分支，并更新 .gitignore 中的 .msi 忽略规则。
+## Bugfix: 语音胶囊跟随输入光标（移除鼠标坐标兜底，对齐 TSF 文本选区）
 
 ### 问题描述
 在 Windows 版（`rust/conime-tsf-impl` & `rust/conime-ui`）使用本地离线语音输入时，语音状态/预览胶囊会错误地跟随鼠标指针（`GetCursorPos`），而不是跟随文本输入光标（Caret / TSF Selection）。

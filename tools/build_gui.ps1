@@ -717,24 +717,39 @@ function Test-MsvcBuildTools {
     return @{ Ok = $false; Detail = '未找到 Visual Studio Build Tools 的 MSVC C++ 生成工具（link.exe）' }
 }
 
-function Get-WixDir {
+$script:NsisVersion = '3.13.7507.353'
+$script:NsisDownloadUrl = 'https://github.com/negrutiu/nsis/releases/download/v3.13.7507.353/nsis-3.13.7507.353-negrutiu-amd64.exe'
+$script:NsisExpectedSha256 = '22DA08F172A757C7E3BCE05273250D535876487DA2D96C4BB0767672A003FD75'
+
+function Test-NsisAmd64Dir {
+    param([string]$Dir)
+    if (-not $Dir) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir 'makensis.exe'))) { return $false }
+    $stubs = Join-Path $Dir 'Stubs'
+    return ((Test-Path -LiteralPath (Join-Path $stubs 'lzma-amd64-unicode')) -or
+            (Test-Path -LiteralPath (Join-Path $stubs 'zlib-amd64-unicode')))
+}
+
+function Get-NsisDir {
     $candidates = @()
-    if ($env:CONIME_WIX_DIR) { $candidates += $env:CONIME_WIX_DIR }
-    $candidates += (Join-Path $script:Root 'windows\build\tools\wix314')
-    $candidates += 'C:\Program Files (x86)\WiX Toolset v3.14\bin'
-    $candidates += 'C:\Program Files (x86)\WiX Toolset v3.11\bin'
-    foreach ($dir in $candidates) {
-        if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'candle.exe')) -and (Test-Path -LiteralPath (Join-Path $dir 'light.exe'))) {
-            return $dir
-        }
+    if ($env:CONIME_NSIS_DIR) { $candidates += $env:CONIME_NSIS_DIR }
+    if ($env:NSIS_MAKENSIS) { $candidates += (Split-Path -Parent $env:NSIS_MAKENSIS) }
+    $candidates += (Join-Path $script:Root 'windows\build\tools\nsis')
+    $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { $candidates += (Split-Path -Parent $cmd.Source) }
+    $candidates += 'C:\Program Files (x86)\NSIS'
+    $candidates += 'C:\Program Files\NSIS'
+    $candidates += 'D:\soft\NSIS'
+    foreach ($dir in ($candidates | Where-Object { $_ } | Select-Object -Unique)) {
+        if (Test-NsisAmd64Dir -Dir $dir) { return $dir }
     }
     return $null
 }
 
-function Test-WixToolset {
-    $wix = Get-WixDir
-    if ($wix) { return @{ Ok = $true; Detail = ('已找到 WiX：' + $wix) } }
-    return @{ Ok = $false; Detail = '未找到 WiX Toolset 3.14 / 3.11（candle.exe、light.exe）' }
+function Test-NsisToolset {
+    $nsis = Get-NsisDir
+    if ($nsis) { return @{ Ok = $true; Detail = ('已找到支持 amd64-unicode 的 NSIS：' + $nsis) } }
+    return @{ Ok = $false; Detail = '未找到支持 amd64-unicode 的 NSIS（negrutiu 构建，含 amd64 stubs）' }
 }
 
 function Get-JavaMajorVersion {
@@ -893,30 +908,28 @@ function Install-RustTarget {
     Invoke-WithProgress -FilePath $rustup -ArgumentLine ('target add ' + $Target) -Ui $Ui -Status ('正在安装 Rust 目标 ' + $Target + '...') -SuccessCodes @(0)
 }
 
+function Install-NsisToolset {
+    param($Ui)
+    $installer = Join-Path $script:TempDir 'nsis-negrutiu-amd64.exe'
+    Invoke-DownloadWithProgress -Url $script:NsisDownloadUrl -Destination $installer -Ui $Ui -DisplayName ('NSIS ' + $script:NsisVersion + ' (amd64)')
+    $actual = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($actual -ne $script:NsisExpectedSha256) {
+        throw ('NSIS 下载校验失败: ' + $actual)
+    }
+    $targetDir = Join-Path $script:Root 'windows\build\tools\nsis'
+    New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+    Invoke-WithProgress -FilePath $installer -ArgumentLine ('/S /D=' + $targetDir) -Ui $Ui -Status '正在安装 NSIS（amd64 编译器）...' -SuccessCodes @(0)
+    if (-not (Test-NsisAmd64Dir -Dir $targetDir)) {
+        throw 'NSIS 安装后未找到 amd64-unicode stubs。'
+    }
+}
+
 function Install-MsvcBuildTools {
     param($Ui)
     $installer = Join-Path $script:TempDir 'vs_BuildTools.exe'
     Invoke-DownloadWithProgress -Url 'https://aka.ms/vs/17/release/vs_BuildTools.exe' -Destination $installer -Ui $Ui -DisplayName 'Visual Studio Build Tools 安装程序'
     $args = '--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
     Invoke-WithProgress -FilePath $installer -ArgumentLine $args -Ui $Ui -Status '正在安装 MSVC Build Tools（可能需要 5–20 分钟，请耐心等待）...' -SuccessCodes @(0, 3010, 1641) -Elevated
-}
-
-function Install-WixToolset {
-    param($Ui)
-    $zipPath = Join-Path $script:TempDir 'wix314-binaries.zip'
-    $url = 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip'
-    $expectedSha256 = '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31'
-    Invoke-DownloadWithProgress -Url $url -Destination $zipPath -Ui $Ui -DisplayName 'WiX Toolset 3.14.1'
-    Update-ProgressUi -Ui $Ui -Status '正在校验 WiX 下载文件...' -Percent -1
-    $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
-    if ($actual -ne $expectedSha256) { throw ('WiX 下载校验失败：' + $actual) }
-    Update-ProgressUi -Ui $Ui -Status '正在解压 WiX Toolset...' -Percent -1
-    $extractDir = Join-Path $script:TempDir 'wix314-extract'
-    Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
-    $target = Join-Path $script:Root 'windows\build\tools\wix314'
-    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-    New-Item -ItemType Directory -Path $target -Force | Out-Null
-    Copy-Item -Path (Join-Path $extractDir '*') -Destination $target -Recurse -Force
 }
 
 function Install-JavaJdk {
@@ -1064,17 +1077,17 @@ function Get-RequiredDependencies {
             }
         }
         $deps += @{
-            Id = 'wix'
-            Name = 'WiX Toolset 3.14（MSI 打包）'
-            Reason = 'Windows 构建流程会使用 candle.exe / light.exe 生成 Conime-x64.msi 安装包。'
-            InstallDescription = '下载 WiX Toolset 3.14.1 便携压缩包，校验 SHA256 后解压到 windows\build\tools\wix314。'
-            Estimate = '约 10–30 秒'
+            Id = 'nsis'
+            Name = 'NSIS 3.13 amd64 编译器（安装包打包）'
+            Reason = 'Windows 构建流程会使用支持 amd64-unicode 的 makensis.exe 生成 Conime-<version>-x64-setup.exe。'
+            InstallDescription = '下载 negrutiu-NSIS 3.13 amd64 构建（含 amd64-unicode stubs/plugins），校验 SHA256 后静默安装到 windows\build\tools\nsis。'
+            Estimate = '约 10–40 秒'
             RequiresAdmin = $false
-            Manual = '安装 WiX Toolset v3.14 并设置环境变量 CONIME_WIX_DIR 指向其 bin 目录，或让 windows\package_msi.ps1 自动下载。'
-            Check = { Test-WixToolset }
+            Manual = '安装支持 amd64-unicode 的 NSIS（官方 3.11+ 或 negrutiu/nsis 构建），并设置 CONIME_NSIS_DIR 或 NSIS_MAKENSIS 指向 makensis.exe；或运行 windows\package_nsis.ps1 自动下载。'
+            Check = { Test-NsisToolset }
             Install = {
                 param($ui)
-                Install-WixToolset -Ui $ui
+                Install-NsisToolset -Ui $ui
             }
         }
     }
@@ -1247,7 +1260,7 @@ function Get-BuildJobs {
     param([string]$SelectedChoice)
     $jobs = @()
     if ($SelectedChoice -eq '1' -or $SelectedChoice -eq '2') {
-        $jobs += @{ Id = 'windows'; Title = 'Windows（Release + 测试 + MSI）'; OutputKind = 'msi' }
+        $jobs += @{ Id = 'windows'; Title = 'Windows（Release + 测试 + NSIS）'; OutputKind = 'nsis' }
     }
     if ($SelectedChoice -eq '1' -or $SelectedChoice -eq '3') {
         $jobs += @{ Id = 'android'; Title = 'Android（assembleDebug）'; OutputKind = 'apk' }
@@ -1261,7 +1274,7 @@ function Invoke-BuildJob {
     $argLine = ''
     if ($Job.Id -eq 'windows') {
         $filePath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $scriptPath = Join-Path $script:Root 'windows\package_msi.ps1'
+        $scriptPath = Join-Path $script:Root 'windows\package_nsis.ps1'
         $argLine = Join-ProcessArguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath, '-Test')
     } else {
         $filePath = Join-Path $env:SystemRoot 'System32\cmd.exe'
@@ -1296,9 +1309,9 @@ function Get-BuildResultDetails {
     foreach ($job in $Jobs) {
         if ($job.Id -eq 'windows') {
             $dist = Join-Path $script:Root 'windows\build\dist'
-            $msi = Get-ChildItem -LiteralPath $dist -Filter '*.msi' -ErrorAction SilentlyContinue |
+            $setup = Get-ChildItem -LiteralPath $dist -Filter '*-setup.exe' -ErrorAction SilentlyContinue |
                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
-            if ($msi) { $details += ('MSI: ' + $msi.FullName) }
+            if ($setup) { $details += ('NSIS 安装包: ' + $setup.FullName) }
         } elseif ($job.Id -eq 'android') {
             $apk = Join-Path $script:Root 'app\build\outputs\apk\debug\app-debug.apk'
             if (Test-Path -LiteralPath $apk) { $details += ('APK: ' + $apk) }

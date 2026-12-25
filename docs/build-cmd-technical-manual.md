@@ -9,7 +9,7 @@
 | --- | --- |
 | `build.cmd` | 极薄的批处理启动器：切换 UTF-8 代码页、定位脚本、以固定 Windows PowerShell 5.1 调用 `tools\build_gui.ps1` 并透传参数与退出码 |
 | `tools\build_gui.ps1` | 全部逻辑：WinForms UI、环境检测、自动安装、构建任务编排、日志与失败处理（约 1380 行，UTF-8 with BOM） |
-| `windows\package_msi.ps1` | Windows 构建任务实际调用的脚本（`-Test` 执行 Release 构建、测试与 MSI 打包） |
+| `windows\package_nsis.ps1` | Windows 构建任务实际调用的脚本（`-Test` 执行 Release 构建、测试与 NSIS 打包） |
 | `gradlew.bat` | Android 构建任务实际调用的 Gradle Wrapper（`assembleDebug`） |
 | `local.properties` | 可选，提供 Android SDK 目录（`sdk.dir`） |
 
@@ -36,7 +36,7 @@ build_gui.ps1
   │    └─ 图形模式 → 汇总弹窗 → 逐项：确认弹窗 → 安装进度窗口 → Install → 复检
   ├─ 环境不就绪 → exit 1
   ├─ Get-BuildJobs(Choice) → 顺序 Invoke-BuildJob
-  │    ├─ windows: powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_msi.ps1 -Test
+  │    ├─ windows: powershell -NoProfile -ExecutionPolicy Bypass -File windows\package_nsis.ps1 -Test
   │    └─ android: cmd /d /c ""gradlew.bat" assembleDebug"（会话内设置 ANDROID_HOME/ANDROID_SDK_ROOT）
   ├─ Get-BuildResultDetails / Get-BuildTargetFolders
   ├─ 图形模式 Show-ProgressSuccess（保持窗口，可打开目录/复制日志/关闭）
@@ -75,8 +75,8 @@ exit /b %EXIT_CODE%
 | 1–17 | 参数与全局状态 | `$Choice`、`$CheckOnly`、`$Root`（脚本父目录）、`$FromGui`、`$TempDir`、`$SdkDir`、`$FailureHandled`；启用 TLS 1.2；加载 WinForms/Drawing 程序集 |
 | 18–430 | UI 层 | `Show-ChoiceDialog`、`Show-ConfirmInstallDialog`、`Show-ManualInstructions`、`New-ProgressUi`、`Update-ProgressUi`、`Close-ProgressUi`、`Wait-ProgressUiClosed`、`Show-ProgressFailure`、`Show-ProgressSuccess`、`Open-TargetFolders` |
 | 431–670 | 进程与下载工具 | `Add-ToSessionPath`、`Quote-ProcessArg`、`Join-ProcessArguments`、`Read-LogTail`、`Invoke-WithProgress`、`Invoke-DownloadWithProgress`、`Invoke-QuickCapture`、`Find-ExecutablePath`、`Get-Cargo*` |
-| 671–873 | 环境检测 | `Test-RustToolchain`、`Test-RustTarget`、`Test-MsvcBuildTools`、`Get-WixDir`、`Test-WixToolset`、`Get-JavaMajorVersion`、`Get-JavaCandidates`、`Test-JavaJdk`、`Resolve-LocalPropertiesValue`、`Get-AndroidSdkDir`、`Get-SdkManagerPath`、`Test-AndroidCmdlineTools`、`Test-AndroidLicenses`、`Get-MissingAndroidPackages`、`Test-AndroidPackages` |
-| 874–1010 | 安装器 | `Install-RustToolchain`、`Install-RustTarget`、`Install-MsvcBuildTools`、`Install-WixToolset`、`Install-JavaJdk`、`Get-AndroidCmdlineToolsUrl`、`Install-AndroidCmdlineTools`、`New-YesResponseFile`、`Install-AndroidLicenses`、`Install-AndroidPackages` |
+| 671–873 | 环境检测 | `Test-RustToolchain`、`Test-RustTarget`、`Test-MsvcBuildTools`、`Test-NsisAmd64Dir`、`Get-NsisDir`、`Test-NsisToolset`、`Get-JavaMajorVersion`、`Get-JavaCandidates`、`Test-JavaJdk`、`Resolve-LocalPropertiesValue`、`Get-AndroidSdkDir`、`Get-SdkManagerPath`、`Test-AndroidCmdlineTools`、`Test-AndroidLicenses`、`Get-MissingAndroidPackages`、`Test-AndroidPackages` |
+| 874–1010 | 安装器 | `Install-RustToolchain`、`Install-RustTarget`、`Install-MsvcBuildTools`、`Install-NsisToolset`、`Install-JavaJdk`、`Get-AndroidCmdlineToolsUrl`、`Install-AndroidCmdlineTools`、`New-YesResponseFile`、`Install-AndroidLicenses`、`Install-AndroidPackages` |
 | 1011–1238 | 依赖清单与编排 | `Get-RequiredDependencies`、`Invoke-EnvironmentSetup` |
 | 1239–1323 | 构建任务 | `Get-BuildJobs`、`Invoke-BuildJob`、`Get-BuildResultDetails`、`Get-BuildTargetFolders` |
 | 1324–1384 | 主流程 | 参数分派、异常兜底、TempDir 清理、退出码 |
@@ -85,7 +85,7 @@ exit /b %EXIT_CODE%
 
 - **检测结果**：`@{ Ok = [bool]; Detail = [string] }`。
 - **依赖描述**（hashtable）：`Id`、`Name`、`Reason`、`InstallDescription`、`Estimate`、`RequiresAdmin`、`Manual`、`Check`（scriptblock，无参）、`Install`（scriptblock，参数 `$ui`）。
-- **构建任务**：`@{ Id = 'windows'|'android'; Title = [string]; OutputKind = 'msi'|'apk' }`。`OutputKind` 预留给产物类型识别，当前产物路径通过固定相对路径解析。
+- **构建任务**：`@{ Id = 'windows'|'android'; Title = [string]; OutputKind = 'nsis'|'apk' }`。`OutputKind` 预留给产物类型识别，当前产物路径通过固定相对路径解析。
 - **进度 UI 对象**（hashtable）：窗体与各控件引用、`TargetFolders`、`StartTime`、`Marquee`、`AllowClose`、`Failed`。通过控件 `Tag` 回传给按钮事件处理器，避免 PowerShell 闭包作用域问题。
 
 ### 4.2 目标与依赖映射
@@ -129,7 +129,7 @@ exit /b %EXIT_CODE%
 - 64 KB 缓冲流式写文件；每 120ms 刷新一次进度：已知总长时显示 MB 与百分比，未知总长显示已下载 MB 并保持跑马灯。
 - `try/finally` 保证关闭流与响应。
 - 脚本顶部设置 `ServicePointManager.SecurityProtocol = Tls12` 以兼容旧系统默认值。
-- 只有 WiX 下载执行 SHA256 校验（`6AC824E1...FF43D31`，与 3.14.1 官方压缩包一致）；其余安装器依赖 HTTPS 官方域名。
+- NSIS 安装程序（negrutiu-NSIS 3.13.7507.353 amd64）下载后执行 SHA256 校验（`22DA08F1...03FD75`）；其余安装器依赖 HTTPS 官方域名。
 
 ### 4.6 环境检测细节
 
@@ -147,7 +147,7 @@ exit /b %EXIT_CODE%
 | Rust 工具链 | `https://win.rustup.rs/x86_64` → `rustup-init.exe -y --default-toolchain stable --profile minimal` | 用户级 | 安装后 `Add-ToSessionPath` 把 `%USERPROFILE%\.cargo\bin` 加入当前进程 PATH，后续步骤立即可见 |
 | Rust target | `rustup target add <triple>` | 用户级 | 复用已定位的 `rustup.exe` |
 | MSVC Build Tools | `https://aka.ms/vs/17/release/vs_BuildTools.exe --quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended` | 提权 | 成功码 0/3010/1641 |
-| WiX | `https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip` | 用户级 | SHA256 校验；解压到仓库 `windows\build\tools\wix314`（先清空旧目录） |
+| NSIS | `https://github.com/negrutiu/nsis/releases/download/v3.13.7507.353/nsis-3.13.7507.353-negrutiu-amd64.exe` | 用户级 | SHA256 校验；以 `/S /D=...` 静默安装到仓库 `windows\build\tools\nsis`，提供原生 `amd64-unicode` stubs |
 | JDK 17 | `https://api.adoptium.net/v3/installer/latest/17/ga/windows/x64/jdk/hotspot/normal/eclipse?project=jdk` → `msiexec /i <msi> /qn /norestart` | 提权 | 安装后扫描常见目录并更新当前会话 `JAVA_HOME` 与 PATH |
 | Android cmdline-tools | 解析 `https://dl.google.com/android/repository/repository2-3.xml` 中 `cmdline-tools;latest` 的 Windows archive，失败回退 `commandlinetools-win-13114758_latest.zip` | 用户级 | 解压到 `<SDK>\cmdline-tools\latest` |
 | Android 许可 | `sdkmanager.bat --sdk_root=<SDK> --licenses < yes.txt`（经 `cmd.exe /d /c ""...""`） | 用户级 | 响应文件含 100 行 `y`，写入 `$TempDir` |
@@ -159,8 +159,8 @@ exit /b %EXIT_CODE%
 
 - **Windows**（`$Job.Id -eq 'windows'`）：
   - 文件：`$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe`
-  - 参数：`-NoProfile -ExecutionPolicy Bypass -File <root>\windows\package_msi.ps1 -Test`
-  - 工作目录：仓库根。产物：`windows\build\dist\*.msi`（取最新修改时间），无 dist 时回退到 `windows\build\bin`。
+  - 参数：`-NoProfile -ExecutionPolicy Bypass -File <root>\windows\package_nsis.ps1 -Test`
+  - 工作目录：仓库根。产物：`windows\build\dist\*-setup.exe`（取最新修改时间），无 dist 时回退到 `windows\build\bin`。
 - **Android**（`$Job.Id -eq 'android'`）：
   - 文件：`$env:SystemRoot\System32\cmd.exe`，参数 `/d /c ""<root>\gradlew.bat" assembleDebug"`
   - 执行前把 `$env:ANDROID_HOME` 与 `$env:ANDROID_SDK_ROOT` 设为解析出的 `$script:SdkDir`，确保 Gradle 与 Rust Android 构建使用同一 SDK。
@@ -202,7 +202,7 @@ exit $exitCode
 ### 5.1 新增一个构建目标
 
 1. 在 `Get-BuildJobs` 中根据新的 `$SelectedChoice` 追加任务（`Id`、`Title`、`OutputKind`）。
-2. 在 `Invoke-BuildJob` 中为新的 `Id` 配置可执行文件、参数、环境变量。复杂构建建议封装成独立脚本（参考 `windows\package_msi.ps1`），再以 `powershell -File` 调用。
+2. 在 `Invoke-BuildJob` 中为新的 `Id` 配置可执行文件、参数、环境变量。复杂构建建议封装成独立脚本（参考 `windows\package_nsis.ps1`），再以 `powershell -File` 调用。
 3. 在 `Get-BuildResultDetails` 与 `Get-BuildTargetFolders` 中补充产物路径与目录。
 4. 在 `Show-ChoiceDialog` 增加按钮，并在 `param` 的 `ValidateSet` 增加编号；同步更新 `IncludeWindows` / `IncludeAndroid` 判断。
 5. 更新文档与 `build.cmd` 用法说明。
@@ -241,7 +241,7 @@ exit $exitCode
 | JDK/MSVC 刚安装完复检仍失败 | 新装环境变量可能需要新终端/重启；查看弹出说明并重开 `build.cmd` |
 | gradlew 找不到 SDK | 检查 `local.properties` 的 `sdk.dir` 路径转义；`Invoke-BuildJob` 是否已设置 `ANDROID_HOME` / `ANDROID_SDK_ROOT` |
 | 构建失败但看不到原因 | 图形模式失败窗口保留完整尾部日志，可点「复制日志」；命令行模式最后 15 行输出会作为异常详情打印 |
-| 下载卡住或失败 | 检查网络/代理与对应官方域名连通性；`Invoke-DownloadWithProgress` 超时 60s/300s；WiX 校验失败会抛异常并打印实际哈希 |
+| 下载卡住或失败 | 检查网络/代理与对应官方域名连通性；`Invoke-DownloadWithProgress` 超时 60s/300s；NSIS 校验失败会抛异常并打印实际哈希 |
 | 提权安装器无输出 | 正常现象：`-Elevated` 分支不重定向输出，观察 UAC 与安装窗口/后续复检结果 |
 | 进度/完成窗口最小化后无法恢复 | 检查 `DoEvents()` 循环是否误用了 PowerShell `Start-Sleep`，应改为 `[System.Threading.Thread]::Sleep` |
 
@@ -260,12 +260,12 @@ exit $exitCode
 ```
 
 - 在环境齐全、缺失部分依赖、构建故意失败三种情况下分别确认退出码与 UI 终态。
-- 确认 `%TEMP%\conime-build-*` 已清理，`windows\build\dist\*.msi` 与 `app\build\outputs\apk\debug\app-debug.apk` 路径正确。
+- 确认 `%TEMP%\conime-build-*` 已清理，`windows\build\dist\*-setup.exe` 与 `app\build\outputs\apk\debug\app-debug.apk` 路径正确。
 - 路径含空格与中文时重复验证。
 
 ## 7. 安全与边界
 
-- 所有安装仅来自官方 HTTPS 地址；WiX 包校验 SHA256；提权操作弹出 UAC 由用户确认，脚本不绕过 UAC。
-- 仅写入仓库构建输出目录、`windows\build\tools\wix314` 工具缓存与系统临时目录；不修改用户文档、配置或数据库。
-- 删除操作仅限于本次创建的 `$TempDir` 与 WiX / cmdline-tools 的目标安装目录（覆盖前先清空自身工具缓存目录）。
+- 所有安装仅来自官方 HTTPS 地址；NSIS 安装程序校验 SHA256；提权操作弹出 UAC 由用户确认，脚本不绕过 UAC。
+- 仅写入仓库构建输出目录、`windows\build\tools\nsis` 工具缓存与系统临时目录；不修改用户文档、配置或数据库。
+- 删除操作仅限于本次创建的 `$TempDir` 与 NSIS / cmdline-tools 的目标安装目录（覆盖前先清空自身工具缓存目录）。
 - 不持久化修改机器级 `PATH` 或执行策略；环境变量调整仅作用于当前 PowerShell 进程（安装器自身写入的系统环境变量除外）。
