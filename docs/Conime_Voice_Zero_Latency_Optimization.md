@@ -140,6 +140,6 @@ fun warmUpRecognizer() {
 ## 6. 本轮落地记录（2026-12-25）
 
 - Android：`ConimeImeService` 移除 `onFinishInputView` 后的 120 秒释放任务；语音开启时 `onCreate()` 与开关变更即预加载，键盘展开时才启动 300 ms 麦克风预卷。`LocalSpeechRecognizer` 在加载后执行在线/离线/VAD 静音预热，关闭语音或服务销毁时置 `closed` 防止继续初始化，并在后台线程等待在途推理结束后释放模型，避免阻塞主线程或与原生推理竞态。
-- Windows：`DaemonConfig` 默认 `unload_after_idle: None`（测试仍可用 `Some` 验证闲置释放）；新增 `Preload` / `ReleaseModels` 守护消息；托盘启动与设置变更触发预加载/释放，并在托盘进程设置工作集配额。服务加载后执行在线/离线/VAD 静音预热。
+- Windows：`DaemonConfig` 默认 `unload_after_idle: None`（测试仍可用 `Some` 验证闲置释放）；新增 `Preload` / `ReleaseModels` 守护消息；托盘启动与设置变更触发预加载/释放，并在托盘进程设置工作集配额。模型加载移到后台线程（VAD 优先，Zipformer 与 SenseVoice 并行，再并行 0.5 秒静音预热）；加载期按热键进入 `Initializing` 状态并缓冲音频，就绪后回放识别，不再误报失败。登录自启项与 `ensure_tray_running()` 传入 `--autostart`，自启动预加载期间使用低于正常优先级，加载完成后恢复。
 - 存储代价：`.onnx` 不再压缩会增大 APK，同时首次启用/升级会在 `filesDir/asr_models` 保存约 290 MB 模型副本用于 mmap；这是“空间换时间”的明确取舍。
 - 验证：`cargo test --manifest-path Cargo.toml -p conime-voice`（12 单元 + 5 集成）通过；`windows\build.ps1 -Test`（Release 构建 + 全部工作区测试 + `engine_tests` + `com_smoke`）通过；Android `:app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 通过；Release APK 318,791,933 字节，确认 `assets/sherpa/*.onnx` 与 `conime_core.bin` 均为 stored（未压缩）打包。

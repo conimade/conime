@@ -329,3 +329,11 @@
     - IME UI 窗口（候选窗、提交动画浮层、虚拟键盘、语音胶囊）通过动态解析 `user32.dll` 的 `GetWindowBand` / `CreateWindowInBand`，在宿主进程当前前台窗口相同的窗口 Band 中创建；普通桌面窗口或 API 不可用时回退 `CreateWindowExW`，不改变既有样式与交互。
     - 宿主进程主动终止 TSF 组合时，若引擎仍有注音缓冲则保留缓冲与候选状态并标记组合不可用，后续定稿通过 `ITfInsertAtSelection` 直接插入文本；缓冲为空时保持原有重置行为。
   - **验收标准**：`windows\build.ps1 -Test` 全部通过；重新构建安装后，在 Windows 11 开始菜单/任务栏搜索框输入注音时可见候选窗并可正常选字上屏，记事本等普通应用输入行为不变。
+
+- [x] **T20: 修复 Windows 语音冷启动期内按热键误报失败并优化后台预加载**
+  - **目标文件**：`rust/conime-voice-protocol/src/lib.rs`、`rust/conime-voice/src/engine.rs`、`rust/conime-voice/tests/voice_daemon.rs`、`rust/conime-tsf-impl/src/lib.rs`、`rust/conime-ui/src/voice_capsule.rs`、`rust/conime-tray/src/main.rs`、`rust/conime-config/src/lib.rs`、`windows/install.ps1`、`windows/installer/Conime.wxs`
+  - **具体要求**：
+    - 协议新增 `Initializing` 状态与 UI 投影；守护进程后台加载模型，加载期间按热键进入初始化态并缓冲麦克风音频，就绪后回放继续识别；真正加载失败才返回 `ModelUnavailable`；胶囊与 TSF 显示「语音引擎加载中，请稍候…」，失焦/取消正常清理。
+    - 加载顺序先 Silero VAD，再并行加载 Zipformer 与 SenseVoice，随后并行执行 0.5 秒静音预热；预加载与首次 `Start` 共享同一加载任务。
+    - 托盘支持 `--autostart` 低优先级后台预加载（加载完成或 60 秒后恢复普通优先级），`ensure_tray_running()`、安装脚本与 WiX Run 项传入该参数。
+  - **验收标准**：`windows\build.ps1 -Test` 全部通过；`conime-voice` 集成测试 `start_while_models_load_emits_initializing_and_buffers_audio` 覆盖加载期初始化状态与缓冲音频完整识别；既有语音/胶囊/引擎测试保持通过。

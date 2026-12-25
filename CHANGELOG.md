@@ -43,6 +43,13 @@
 - Android 模型加载：`.onnx` 资源设为 `noCompress`；首次启用或版本升级时将模型释放到 `filesDir/asr_models`（临时文件 + fsync + 原子重命名 + 版本标记，失败自动回退 AssetManager），以绝对路径加载触发 ONNX Runtime 文件 mmap，减少 AssetManager 流式读取与堆内存峰值。
 - 文档：同步更新 `README.md`、`windows/README.md`、`docs/windows-voice-architecture.md` 与 `docs/Conime_Voice_Zero_Latency_Optimization.md` 的模型生命周期与落地状态。
 
+### 改进（Windows 语音冷启动初始化与后台预加载）
+
+- Windows：`conime-voice-protocol` 新增 `VoiceState::Initializing` 与 `VoiceUiFrame::Initializing`；语音守护进程把模型加载移到独立后台线程，热键在加载期间到达时不再阻塞消息循环或直接返回「语音模型不可用」，而是进入初始化态并继续缓冲麦克风音频（含预卷），模型就绪后自动回放缓冲并转入聆听/识别；真实加载失败才上报 `ModelUnavailable`。
+- Windows：模型加载改为先初始化 Silero VAD，再并行加载流式 Zipformer 与离线 SenseVoice，随后并行执行 0.5 秒静音全链路预热；预加载与首次 `Start` 共享同一加载任务，避免重复加载。
+- Windows：语音胶囊新增「语音引擎加载中，请稍候…」初始化状态（不触发失败提示、不自动隐藏），TSF 在初始化期间松手同样可进入识别并等待定稿；失焦/取消/设置关闭仍会清理会话。
+- Windows：托盘支持 `--autostart` 参数，登录自启项与 `ensure_tray_running()` 以 `--autostart` 启动；自启动且启用语音时先以降于正常优先级后台预加载模型，加载完成（或 60 秒兜底）后恢复普通优先级，避免影响登录与前台响应。
+
 ### 已知限制 / 后续项
 
 - Android `mlock` 未实施：模型 mmap 由 sherpa-onnx 内部持有，公开 API 无法取得映射地址，且普通应用 `RLIMIT_MEMLOCK` 通常不足以锁定 43 MB 流式模型，留待设备实测后处理。
@@ -51,7 +58,7 @@
 
 ### 验证
 
-- `cargo test --manifest-path Cargo.toml -p conime-voice`：12 项单元测试 + 5 项集成测试全部通过（含新增 `preload_keeps_models_resident_and_first_start_reuses_them`，覆盖启动预加载、常驻复用与禁用释放）。
+- `cargo test --manifest-path Cargo.toml -p conime-voice`：12 项单元测试 + 6 项集成测试全部通过（含 `preload_keeps_models_resident_and_first_start_reuses_them` 与新增 `start_while_models_load_emits_initializing_and_buffers_audio`，覆盖启动预加载、常驻复用与禁用释放、加载期 `Initializing` 状态及缓冲音频在模型就绪后的完整识别）。
 - `windows\build.ps1 -Test`：Rust x64 Release 构建通过，全部工作区单元/集成测试、`engine_tests`（含 Shift 单击模式切换状态机与英文模式 26 字母大小写/透传/长按禁用用例）与 `com_smoke`（含 `conime_tsf.dll` 内嵌品牌图标与实现 DLL 中/英文状态图标资源加载及差异检查）通过；本次开始菜单修复后重新构建并复跑全部测试通过。
 - Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 均通过（仅既有弃用警告）；Release APK 318,791,933 字节（约 304 MiB），检查确认 `assets/sherpa/*.onnx` 与 `conime_core.bin` 均以 stored（未压缩）方式打包。
 
