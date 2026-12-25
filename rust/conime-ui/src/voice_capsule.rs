@@ -176,6 +176,12 @@ pub struct VoiceCapsuleWindow {
     preview_text: String,
 }
 
+fn valid_anchor(anchor: Option<&RECT>) -> Option<RECT> {
+    anchor
+        .filter(|rect| rect.right > rect.left || rect.bottom > rect.top)
+        .copied()
+}
+
 impl VoiceCapsuleWindow {
     pub fn new() -> Self {
         Self {
@@ -380,8 +386,8 @@ impl VoiceCapsuleWindow {
             return;
         }
         self.state = CapsuleState::Listening;
-        if anchor.is_some() {
-            self.anchor = anchor.copied();
+        if let Some(rect) = valid_anchor(anchor) {
+            self.anchor = Some(rect);
         }
         self.target_level = 0.0;
         self.display_level = 0.0;
@@ -401,9 +407,10 @@ impl VoiceCapsuleWindow {
     }
 
     pub fn set_anchor(&mut self, anchor: Option<&RECT>) {
-        let Some(rect) = anchor else {
+        let Some(rect) = valid_anchor(anchor) else {
             return;
         };
+        let rect = &rect;
         let changed = match self.anchor {
             Some(old) => {
                 old.left != rect.left
@@ -435,8 +442,8 @@ impl VoiceCapsuleWindow {
             return;
         }
         self.state = CapsuleState::Preview;
-        if anchor.is_some() {
-            self.anchor = anchor.copied();
+        if let Some(rect) = valid_anchor(anchor) {
+            self.anchor = Some(rect);
         }
         self.preview_text = text.to_string();
         unsafe {
@@ -451,8 +458,8 @@ impl VoiceCapsuleWindow {
             return;
         }
         self.state = CapsuleState::Recognizing;
-        if anchor.is_some() {
-            self.anchor = anchor.copied();
+        if let Some(rect) = valid_anchor(anchor) {
+            self.anchor = Some(rect);
         }
         unsafe {
             KillTimer(self.hwnd, ANIMATION_TIMER_ID);
@@ -466,8 +473,8 @@ impl VoiceCapsuleWindow {
             return;
         }
         self.state = CapsuleState::Notice;
-        if anchor.is_some() {
-            self.anchor = anchor.copied();
+        if let Some(rect) = valid_anchor(anchor) {
+            self.anchor = Some(rect);
         }
         self.notice_text = text.to_string();
         unsafe {
@@ -599,7 +606,7 @@ impl VoiceCapsuleWindow {
     }
 
     fn placement(&self, width: i32, height: i32) -> (i32, i32) {
-        let anchor = match self.anchor {
+        let anchor = match valid_anchor(self.anchor.as_ref()) {
             Some(rect) => rect,
             None => unsafe {
                 let mut cursor = POINT { x: 0, y: 0 };
@@ -887,5 +894,17 @@ mod tests {
     fn scale_tracks_dpi() {
         assert_eq!(scale(14, 96), 14);
         assert_eq!(scale(14, 144), 21);
+    }
+
+    #[test]
+    fn valid_anchor_rejects_empty_and_zero_rects() {
+        let zero = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let empty = RECT { left: 10, top: 20, right: 10, bottom: 20 };
+        let caret = RECT { left: 100, top: 200, right: 101, bottom: 201 };
+        assert!(valid_anchor(Some(&zero)).is_none());
+        assert!(valid_anchor(Some(&empty)).is_none());
+        assert!(valid_anchor(None).is_none());
+        let resolved = valid_anchor(Some(&caret)).expect("caret anchor is valid");
+        assert_eq!((resolved.left, resolved.top, resolved.right, resolved.bottom), (100, 200, 101, 201));
     }
 }

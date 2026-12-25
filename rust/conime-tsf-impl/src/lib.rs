@@ -36,13 +36,14 @@ use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::System::Variant::{VariantClear, VariantInit, VARIANT, VT_BOOL, VT_I4};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus, GetKeyState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetCaretPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsWindow,
-    IsWindowVisible, LoadImageW, PostMessageW, GA_ROOT, IMAGE_ICON, LR_SHARED, SM_CXSMICON,
-    SM_CYSMICON,
+    GetAncestor, GetCaretPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadImageW, PostMessageW, GA_ROOT,
+    IMAGE_ICON, LR_SHARED, SM_CXSMICON, SM_CYSMICON,
 };
 
 const VK_BACK: u32 = 0x08;
@@ -93,6 +94,11 @@ static LIVE_OBJECTS: AtomicI32 = AtomicI32::new(0);
 static MODULE_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static TRAY_ENSURE_STARTED: AtomicBool = AtomicBool::new(false);
 static FONT_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+// The pipe server broadcasts voice events to every TSF client. Inside one
+// host process several ServiceObjects can be active at once, so only the
+// elected foreground instance is allowed to consume events and show the
+// shared voice capsule.
+static VOICE_UI_OWNER: AtomicUsize = AtomicUsize::new(0);
 
 fn is_shift_key(vk: u32) -> bool {
     vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT
@@ -704,7 +710,7 @@ impl Inner {
     }
 
     fn voice_anchor(&self) -> Option<RECT> {
-        if self.has_anchor {
+        if self.has_anchor && rect_has_extent(&self.anchor) {
             Some(self.anchor)
         } else {
             None
@@ -757,14 +763,86 @@ impl Inner {
         }
     }
 
+    fn voice_owner_key(&self) -> usize {
+        if self.owner.is_null() {
+            0
+        } else {
+            self.owner as usize
+        }
+    }
+
+    fn foreground_owns_host(&self) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return false;
+        }
+        if !self.host_hwnd.is_null() && unsafe { IsWindow(self.host_hwnd) } != 0 {
+            let fg_root = unsafe { GetAncestor(fg, GA_ROOT) };
+            let host_root = unsafe { GetAncestor(self.host_hwnd, GA_ROOT) };
+            if !fg_root.is_null() && fg_root == host_root {
+                return true;
+            }
+        }
+        let mut pid: u32 = 0;
+        let fg_thread = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+        fg_thread != 0 && fg_thread == unsafe { GetCurrentThreadId() }
+    }
+
+    fn context_matches_focus(&self) -> bool {
+        if self.thread_mgr.is_null() || self.context.is_null() {
+            return false;
+        }
+        unsafe {
+            let mut document: RawCom = ptr::null_mut();
+            let vt = &*vtbl_of::<ITfThreadMgrVtbl>(self.thread_mgr);
+            let hr = (vt.get_focus)(self.thread_mgr, &mut document);
+            if !succeeded(hr) || document.is_null() {
+                return false;
+            }
+            let mut context: RawCom = ptr::null_mut();
+            let doc_vt = &*vtbl_of::<ITfDocumentMgrVtbl>(document);
+            let hr2 = (doc_vt.get_top)(document, &mut context);
+            com_release(document);
+            if !succeeded(hr2) || context.is_null() {
+                return false;
+            }
+            let same = context == self.context;
+            com_release(context);
+            same
+        }
+    }
+
+    fn claim_voice_ui_owner(&self) -> bool {
+        let key = self.voice_owner_key();
+        if key == 0 {
+            return false;
+        }
+        match VOICE_UI_OWNER.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => true,
+            Err(current) => current == key,
+        }
+    }
+
+    fn release_voice_ui_owner(&self) {
+        let key = self.voice_owner_key();
+        if key != 0 {
+            let _ = VOICE_UI_OWNER.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    fn can_show_voice_ui(&self) -> bool {
+        self.active
+            && self.voice_foreground
+            && self.voice_enabled
+            && !self.context.is_null()
+            && !self.thread_mgr.is_null()
+            && self.foreground_owns_host()
+            && self.context_matches_focus()
+    }
+
     fn sync_voice_focus(&self) {
         if let Some(client) = &self.voice_client {
-            let focused = self.active
-                && self.voice_foreground
-                && self.voice_enabled
-                && !self.context.is_null()
-                && !self.thread_mgr.is_null();
-            client.set_focus(focused);
+            client.set_focus(self.can_show_voice_ui());
         }
     }
 
@@ -910,11 +988,17 @@ impl Inner {
     }
 
     fn voice_session_owner(&self) -> bool {
-        self.active
-            && self.voice_foreground
-            && self.voice_enabled
-            && !self.context.is_null()
-            && !self.thread_mgr.is_null()
+        self.can_show_voice_ui() && self.claim_voice_ui_owner()
+    }
+
+    fn ensure_voice_session(&mut self) {
+        if matches!(self.voice_phase, VoicePhase::Idle | VoicePhase::Notice)
+            && self.voice_session_owner()
+        {
+            self.voice_hotkey_held = false;
+            self.voice_companion_ctrl = false;
+            self.begin_voice_listening_state();
+        }
     }
 
     fn begin_voice_listening_state(&mut self) {
@@ -963,6 +1047,9 @@ impl Inner {
     }
 
     fn start_voice_session(&mut self, wparam_vk: u32) {
+        if !self.can_show_voice_ui() || !self.claim_voice_ui_owner() {
+            return;
+        }
         self.begin_voice_listening_state();
         self.voice_hotkey_held = true;
         self.voice_hotkey_wparam = wparam_vk;
@@ -1013,19 +1100,13 @@ impl Inner {
         }
     }
 
-    fn cancel_voice_session(&mut self, clear_composition: bool) {
-        let was_active = self.voice_active();
+    fn reset_voice_state_locally(&mut self, clear_composition: bool) {
         self.voice_phase = VoicePhase::Idle;
         self.voice_hotkey_held = false;
         self.voice_companion_ctrl = false;
         self.voice_partial.clear();
         self.stop_voice_caret_tracking();
         self.capsule.hide();
-        if was_active {
-            if let Some(client) = &self.voice_client {
-                client.send(Command::Cancel);
-            }
-        }
         if self.voice_composition {
             if clear_composition
                 && !self.composition.is_null()
@@ -1035,6 +1116,17 @@ impl Inner {
                 self.request_edit(&[], &[], false);
             }
             self.voice_composition = false;
+        }
+    }
+
+    fn cancel_voice_session(&mut self, clear_composition: bool) {
+        let was_active = self.voice_active();
+        self.reset_voice_state_locally(clear_composition);
+        self.release_voice_ui_owner();
+        if was_active {
+            if let Some(client) = &self.voice_client {
+                client.send(Command::Cancel);
+            }
         }
     }
 
@@ -1052,17 +1144,24 @@ impl Inner {
     }
 
     fn handle_voice_event(&mut self, event: VoiceEvent) {
+        if !self.can_show_voice_ui() {
+            if self.voice_phase != VoicePhase::Idle || self.capsule.is_visible() {
+                self.cancel_voice_session(true);
+            } else {
+                self.release_voice_ui_owner();
+            }
+            return;
+        }
+        if !self.claim_voice_ui_owner() {
+            if self.voice_phase != VoicePhase::Idle || self.capsule.is_visible() {
+                self.reset_voice_state_locally(true);
+            }
+            return;
+        }
         match event {
             VoiceEvent::State(state) => match state {
                 VoiceState::Listening => {
-                    if self.voice_phase != VoicePhase::Listening
-                        && matches!(self.voice_phase, VoicePhase::Idle | VoicePhase::Notice)
-                        && self.voice_session_owner()
-                    {
-                        self.voice_hotkey_held = false;
-                        self.voice_companion_ctrl = false;
-                        self.begin_voice_listening_state();
-                    }
+                    self.ensure_voice_session();
                     if self.voice_phase == VoicePhase::Listening {
                         self.refresh_voice_caret();
                         let anchor = self.voice_anchor();
@@ -1071,6 +1170,7 @@ impl Inner {
                     }
                 }
                 VoiceState::Recognizing => {
+                    self.ensure_voice_session();
                     if self.voice_phase == VoicePhase::Listening {
                         self.voice_hotkey_held = false;
                         self.voice_phase = VoicePhase::Recognizing;
@@ -1083,11 +1183,13 @@ impl Inner {
                 VoiceState::Idle => {}
             },
             VoiceEvent::Level(level) => {
+                self.ensure_voice_session();
                 if self.voice_phase == VoicePhase::Listening {
                     self.capsule.set_level(level);
                 }
             }
             VoiceEvent::Partial(text) => {
+                self.ensure_voice_session();
                 if self.voice_active() {
                     self.apply_voice_partial(&text);
                     if !text.is_empty() {
@@ -1098,11 +1200,13 @@ impl Inner {
                 }
             }
             VoiceEvent::Final(text) => {
+                self.ensure_voice_session();
                 if self.voice_active() {
                     self.finish_voice_final(text);
                 }
             }
             VoiceEvent::Error(error) => {
+                self.ensure_voice_session();
                 if self.voice_active() {
                     self.fail_voice_session(error);
                 }
@@ -1339,9 +1443,10 @@ impl Inner {
         }
 
         self.active = true;
-        self.voice_foreground = true;
+        self.voice_foreground = false;
         self.refresh_context_from_focus();
         self.sync_host_window(self.context);
+        self.voice_foreground = !self.context.is_null() && self.foreground_owns_host();
         self.reload_voice_settings();
         self.set_keyboard_open(true);
         self.sync_input_mode_compartment();
@@ -1372,6 +1477,8 @@ impl Inner {
             self.remove_langbar_item();
         }
         self.cancel_voice_session(false);
+        self.release_voice_ui_owner();
+        self.capsule.hide();
         self.stop_voice_caret_tracking();
         self.commit_pending_edit();
 
@@ -1451,6 +1558,7 @@ impl Inner {
         if foreground == 0 {
             self.mode_tracker.reset();
             self.cancel_voice_session(true);
+            self.capsule.hide();
             self.sync_voice_focus();
             self.commit_pending_edit();
             self.cancel_pending_long_press();
@@ -1462,11 +1570,11 @@ impl Inner {
         } else {
             self.engine.reload_script_mode();
             self.engine.reload_symbol_width();
-            self.reload_voice_settings();
             let _ = self.refresh_context_from_focus();
             if !self.context.is_null() {
                 self.sync_host_window(self.context);
             }
+            self.reload_voice_settings();
             self.update_candidate_window();
             self.sync_input_mode_compartment();
             self.notify_langbar();
@@ -1483,6 +1591,8 @@ impl Inner {
         if !self.context.is_null() {
             self.sync_host_window(self.context);
         }
+        // Key events are only delivered to the focused TSF thread.
+        self.voice_foreground = true;
     }
 
     fn on_test_key_down(
@@ -1583,6 +1693,20 @@ impl Inner {
             return;
         }
         if timer_id == VOICE_CARET_TIMER_ID {
+            if !self.can_show_voice_ui() {
+                if self.voice_phase != VoicePhase::Idle || self.capsule.is_visible() {
+                    self.cancel_voice_session(true);
+                }
+                self.stop_voice_caret_tracking();
+                return;
+            }
+            if !self.claim_voice_ui_owner() {
+                if self.voice_phase != VoicePhase::Idle || self.capsule.is_visible() {
+                    self.reset_voice_state_locally(true);
+                }
+                self.stop_voice_caret_tracking();
+                return;
+            }
             if !self.voice_active()
                 && (self.voice_phase != VoicePhase::Notice || !self.capsule.is_visible())
             {
@@ -2003,6 +2127,11 @@ impl Inner {
     }
 
     fn on_thread_set_focus(&mut self, focus: RawCom) -> HRESULT {
+        if focus.is_null() {
+            self.voice_foreground = false;
+            self.cancel_voice_session(true);
+            self.capsule.hide();
+        }
         let mut context: RawCom = ptr::null_mut();
         if !focus.is_null() {
             unsafe {
@@ -2025,6 +2154,12 @@ impl Inner {
             self.context = context;
             if !self.context.is_null() {
                 self.advise_layout_sink(self.context);
+                self.sync_host_window(self.context);
+                if self.foreground_owns_host() {
+                    self.voice_foreground = true;
+                }
+            } else {
+                self.voice_foreground = false;
             }
             self.engine.reset();
             self.anchor = RECT {
