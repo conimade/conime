@@ -116,6 +116,9 @@ enum DaemonMsg {
     Command(Command),
     Preload,
     ReleaseModels,
+    ModelsLoaded {
+        result: Option<Arc<RecognizerSet>>,
+    },
     FinalReady {
         generation: u64,
         result: Result<String, VoiceError>,
@@ -185,100 +188,129 @@ struct RecognizerSet {
     vad: Option<Mutex<VoiceActivityDetector>>,
 }
 
-impl RecognizerSet {
-    fn load(root: &Path) -> Option<Self> {
-        if !model_files_present(root) {
-            return None;
-        }
-        let sherpa = root.join("sherpa");
-        let sense = sherpa.join("sensevoice");
-        let encoder = sherpa.join("encoder.int8.onnx");
-        let decoder = sherpa.join("decoder.int8.onnx");
-        let joiner = sherpa.join("joiner.int8.onnx");
+fn create_online_recognizer(sherpa: &Path) -> Option<OnlineRecognizer> {
+    let encoder = sherpa.join("encoder.int8.onnx");
+    let decoder = sherpa.join("decoder.int8.onnx");
+    let joiner = sherpa.join("joiner.int8.onnx");
 
-        let mut online_config = OnlineRecognizerConfig::default();
-        online_config.model_config.transducer = OnlineTransducerModelConfig {
-            encoder: Some(encoder.to_string_lossy().into_owned()),
-            decoder: Some(decoder.to_string_lossy().into_owned()),
-            joiner: Some(joiner.to_string_lossy().into_owned()),
-        };
-        online_config.model_config.tokens =
-            Some(sherpa.join("tokens.txt").to_string_lossy().into_owned());
-        online_config.model_config.num_threads = 2;
-        online_config.model_config.provider = Some("cpu".into());
-        online_config.model_config.model_type = Some("zipformer".into());
-        online_config.decoding_method = Some("greedy_search".into());
-        online_config.enable_endpoint = false;
-        let online = OnlineRecognizer::create(&online_config)?;
-
-        let mut offline_config = OfflineRecognizerConfig::default();
-        offline_config.model_config.sense_voice = OfflineSenseVoiceModelConfig {
-            model: Some(
-                sense
-                    .join("model.int8.onnx")
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            language: Some("auto".into()),
-            use_itn: true,
-        };
-        offline_config.model_config.tokens =
-            Some(sense.join("tokens.txt").to_string_lossy().into_owned());
-        offline_config.model_config.num_threads = 2;
-        offline_config.model_config.provider = Some("cpu".into());
-        offline_config.model_config.model_type = Some("sense_voice".into());
-        let offline = OfflineRecognizer::create(&offline_config)?;
-
-        let vad = create_vad(&sherpa).map(Mutex::new);
-        let set = Self {
-            online,
-            offline,
-            vad,
-        };
-        warm_up_models(&set);
-        Some(set)
-    }
+    let mut online_config = OnlineRecognizerConfig::default();
+    online_config.model_config.transducer = OnlineTransducerModelConfig {
+        encoder: Some(encoder.to_string_lossy().into_owned()),
+        decoder: Some(decoder.to_string_lossy().into_owned()),
+        joiner: Some(joiner.to_string_lossy().into_owned()),
+    };
+    online_config.model_config.tokens =
+        Some(sherpa.join("tokens.txt").to_string_lossy().into_owned());
+    online_config.model_config.num_threads = 2;
+    online_config.model_config.provider = Some("cpu".into());
+    online_config.model_config.model_type = Some("zipformer".into());
+    online_config.decoding_method = Some("greedy_search".into());
+    online_config.enable_endpoint = false;
+    OnlineRecognizer::create(&online_config)
 }
 
-/// Run one silent pass through every model right after loading so ONNX
-/// Runtime allocates its arenas and initialises worker threads before the
-/// user's first hotkey press.
-fn warm_up_models(models: &RecognizerSet) {
-    let silence = vec![0.0f32; VOICE_SAMPLE_RATE as usize / 2];
-
-    let online_stream = models.online.create_stream();
-    online_stream.accept_waveform(VOICE_SAMPLE_RATE as i32, &silence);
-    while models.online.is_ready(&online_stream) {
-        models.online.decode(&online_stream);
-    }
-    let _ = models.online.get_result(&online_stream);
-    let offline_stream = models.offline.create_stream();
-    offline_stream.accept_waveform(VOICE_SAMPLE_RATE as i32, &silence);
-    models.offline.decode(&offline_stream);
-    let _ = offline_stream.get_result();
-    if let Some(vad) = models.vad.as_ref() {
-        let detector = vad.lock().unwrap_or_else(|e| e.into_inner());
-        detector.reset();
-        // Silero VAD expects fixed 512-sample windows; forward only complete
-        // frames from the 0.5 s silence buffer.
-        let full_windows = silence.len() / 512 * 512;
-        for chunk in silence[..full_windows].chunks(512) {
-            detector.accept_waveform(chunk);
-        }
-        detector.flush();
-        while detector.front().is_some() {
-            detector.pop();
-        }
-        detector.clear();
-        detector.reset();
-    }
+fn create_offline_recognizer(sherpa: &Path) -> Option<OfflineRecognizer> {
+    let sense = sherpa.join("sensevoice");
+    let mut offline_config = OfflineRecognizerConfig::default();
+    offline_config.model_config.sense_voice = OfflineSenseVoiceModelConfig {
+        model: Some(
+            sense
+                .join("model.int8.onnx")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        language: Some("auto".into()),
+        use_itn: true,
+    };
+    offline_config.model_config.tokens =
+        Some(sense.join("tokens.txt").to_string_lossy().into_owned());
+    offline_config.model_config.num_threads = 2;
+    offline_config.model_config.provider = Some("cpu".into());
+    offline_config.model_config.model_type = Some("sense_voice".into());
+    OfflineRecognizer::create(&offline_config)
 }
 
+/// Load the small VAD model first, then initialise the streaming Zipformer
+/// and offline SenseVoice recognizers concurrently, and finally run one silent
+/// pass through every model so ONNX Runtime allocates its arenas and
+/// initialises worker threads before the user's first hotkey press.
 fn load_recognizer_set(root: &Path, stats: &ModelStats) -> Option<Arc<RecognizerSet>> {
-    let set = Arc::new(RecognizerSet::load(root)?);
+    if !model_files_present(root) {
+        stats.loaded.store(false, Ordering::SeqCst);
+        return None;
+    }
+    let sherpa = root.join("sherpa");
+    let vad = create_vad(&sherpa).map(Mutex::new);
+    let (online, offline) = std::thread::scope(|scope| {
+        let online = scope.spawn(|| create_online_recognizer(&sherpa));
+        let offline = scope.spawn(|| create_offline_recognizer(&sherpa));
+        (
+            online.join().ok().flatten(),
+            offline.join().ok().flatten(),
+        )
+    });
+    let set = Arc::new(RecognizerSet {
+        online: online?,
+        offline: offline?,
+        vad,
+    });
+    warm_up_models(&set);
     stats.loaded.store(true, Ordering::SeqCst);
     stats.load_count.fetch_add(1, Ordering::SeqCst);
     Some(set)
+}
+
+fn warm_up_models(models: &RecognizerSet) {
+    let silence = vec![0.0f32; VOICE_SAMPLE_RATE as usize / 2];
+    let shared: &[f32] = &silence;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let online_stream = models.online.create_stream();
+            online_stream.accept_waveform(VOICE_SAMPLE_RATE as i32, shared);
+            while models.online.is_ready(&online_stream) {
+                models.online.decode(&online_stream);
+            }
+            let _ = models.online.get_result(&online_stream);
+        });
+        scope.spawn(move || {
+            let offline_stream = models.offline.create_stream();
+            offline_stream.accept_waveform(VOICE_SAMPLE_RATE as i32, shared);
+            models.offline.decode(&offline_stream);
+            let _ = offline_stream.get_result();
+        });
+        if let Some(vad) = models.vad.as_ref() {
+            scope.spawn(move || {
+                let detector = vad.lock().unwrap_or_else(|e| e.into_inner());
+                detector.reset();
+                // Silero VAD expects fixed 512-sample windows; forward only
+                // complete frames from the 0.5 s silence buffer.
+                let full_windows = shared.len() / 512 * 512;
+                for chunk in shared[..full_windows].chunks(512) {
+                    detector.accept_waveform(chunk);
+                }
+                detector.flush();
+                while detector.front().is_some() {
+                    detector.pop();
+                }
+                detector.clear();
+                detector.reset();
+            });
+        }
+    });
+}
+
+fn start_model_load(
+    root: PathBuf,
+    stats: Arc<ModelStats>,
+    control_tx: Sender<DaemonMsg>,
+) -> bool {
+    thread::Builder::new()
+        .name("conime-voice-model-loader".to_string())
+        .spawn(move || {
+            let result = load_recognizer_set(&root, &stats);
+            let _ = control_tx.send(DaemonMsg::ModelsLoaded { result });
+        })
+        .is_ok()
 }
 
 fn create_vad(sherpa: &Path) -> Option<VoiceActivityDetector> {
@@ -737,9 +769,35 @@ fn finalize_audio(
 struct ActiveSession {
     generation: u64,
     options: StartOptions,
-    stream: sherpa_onnx::OnlineStream,
+    /// `None` while the speech models are still loading. Microphone audio is
+    /// buffered in `pending_audio` and fed to the online stream once ready.
+    stream: Option<sherpa_onnx::OnlineStream>,
     last_partial: String,
     recognizing: bool,
+    pending_audio: Vec<f32>,
+    /// Complete utterance waiting for the still-loading models before offline
+    /// finalisation can start.
+    completed_audio: Option<Vec<f32>>,
+}
+
+fn spawn_finalize(
+    model: Arc<RecognizerSet>,
+    core: Arc<Vec<u8>>,
+    options: StartOptions,
+    captured: Vec<f32>,
+    generation: u64,
+    control_tx: Sender<DaemonMsg>,
+) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("conime-voice-finalize".to_string())
+        .spawn(move || {
+            let result = finalize_audio(&model, &core, options, &captured);
+            let _ = control_tx.send(DaemonMsg::FinalReady {
+                generation,
+                result,
+            });
+        })
+        .ok()
 }
 
 fn run_daemon(
@@ -757,6 +815,7 @@ fn run_daemon(
     let mut armed = false;
     let mut pipeline = VoiceCapturePipeline::new();
     let mut models: Option<Arc<RecognizerSet>> = None;
+    let mut loading = false;
     let mut release_requested = false;
     let mut last_use = Instant::now();
     let mut active: Option<ActiveSession> = None;
@@ -802,6 +861,7 @@ fn run_daemon(
                 continue;
             }
             let outcome = pipeline.push(&chunk);
+            let completed_happened = outcome.completed.is_some();
 
             if active.is_some() {
                 let now = Instant::now();
@@ -812,20 +872,35 @@ fn run_daemon(
             }
 
             let mut partial_event: Option<String> = None;
+            let mut completed_now: Option<(u64, StartOptions, Vec<f32>)> = None;
             if let Some(session) = active.as_mut() {
                 if !outcome.stream_samples.is_empty() {
-                    session
-                        .stream
-                        .accept_waveform(VOICE_SAMPLE_RATE as i32, &outcome.stream_samples);
-                    if !session.recognizing {
-                        if let Some(model) = models.as_ref() {
-                            if let Some(text) = online_partial(&model.online, &session.stream) {
-                                if text != session.last_partial {
-                                    session.last_partial = text.clone();
-                                    partial_event = Some(text);
+                    if let Some(stream) = session.stream.as_ref() {
+                        stream.accept_waveform(VOICE_SAMPLE_RATE as i32, &outcome.stream_samples);
+                        if !session.recognizing {
+                            if let Some(model) = models.as_ref() {
+                                if let Some(text) = online_partial(&model.online, stream) {
+                                    if text != session.last_partial {
+                                        session.last_partial = text.clone();
+                                        partial_event = Some(text);
+                                    }
                                 }
                             }
                         }
+                    } else {
+                        session
+                            .pending_audio
+                            .extend_from_slice(&outcome.stream_samples);
+                    }
+                }
+                if let Some(captured) = outcome.completed {
+                    if session.stream.is_some() && models.is_some() {
+                        completed_now = Some((session.generation, session.options, captured));
+                    } else {
+                        // Models are still loading: keep the complete
+                        // utterance and finalize it as soon as they arrive.
+                        session.completed_audio = Some(captured);
+                        session.pending_audio.clear();
                     }
                 }
             }
@@ -833,43 +908,37 @@ fn run_daemon(
                 emit(VoiceEvent::Partial(text));
             }
 
-            if let Some(captured) = outcome.completed {
-                let Some(session) = active.take() else {
-                    continue;
-                };
-                let Some(model) = models.as_ref().cloned() else {
-                    emit(VoiceEvent::Error(VoiceError::Internal));
-                    emit(VoiceEvent::State(VoiceState::Idle));
-                    continue;
-                };
-                let done_generation = session.generation;
-                pending_final = Some(done_generation);
-                final_in_flight += 1;
-                last_use = Instant::now();
-                let tx = control_tx.clone();
-                let core = core_bytes.clone();
-                let options = session.options;
-                let spawn_result = thread::Builder::new()
-                    .name("conime-voice-finalize".to_string())
-                    .spawn(move || {
-                        let result = finalize_audio(&model, &core, options, &captured);
-                        let _ = tx.send(DaemonMsg::FinalReady {
-                            generation: done_generation,
-                            result,
-                        });
-                    });
-                match spawn_result {
-                    Ok(handle) => final_handles.push(handle),
-                    Err(_) => {
-                        final_in_flight = final_in_flight.saturating_sub(1);
-                        pending_final = None;
+            if let Some((done_generation, options, captured)) = completed_now {
+                if active.take().is_some() {
+                    if let Some(model) = models.as_ref().cloned() {
+                        pending_final = Some(done_generation);
+                        final_in_flight += 1;
+                        last_use = Instant::now();
+                        let spawned = spawn_finalize(
+                            model,
+                            core_bytes.clone(),
+                            options,
+                            captured,
+                            done_generation,
+                            control_tx.clone(),
+                        );
+                        match spawned {
+                            Some(handle) => final_handles.push(handle),
+                            None => {
+                                final_in_flight = final_in_flight.saturating_sub(1);
+                                pending_final = None;
+                                emit(VoiceEvent::Error(VoiceError::Internal));
+                                emit(VoiceEvent::State(VoiceState::Idle));
+                            }
+                        }
+                    } else {
                         emit(VoiceEvent::Error(VoiceError::Internal));
                         emit(VoiceEvent::State(VoiceState::Idle));
                     }
                 }
-                if !armed {
-                    stop_capture(&mut capture, &mut capture_running);
-                }
+            }
+            if completed_happened && !armed {
+                stop_capture(&mut capture, &mut capture_running);
             }
         }
 
@@ -881,12 +950,100 @@ fn run_daemon(
                 }
                 DaemonMsg::Preload => {
                     release_requested = false;
-                    if (config.enabled)() && models.is_none() {
-                        models = load_recognizer_set(&config.assets_root, &stats);
+                    if (config.enabled)() && models.is_none() && !loading {
+                        loading = start_model_load(
+                            config.assets_root.clone(),
+                            stats.clone(),
+                            control_tx.clone(),
+                        );
                     }
                 }
                 DaemonMsg::ReleaseModels => {
                     release_requested = true;
+                }
+                DaemonMsg::ModelsLoaded { result } => {
+                    loading = false;
+                    match result {
+                        Some(set) => {
+                            models = Some(set);
+                            if let Some(model) = models.as_ref().cloned() {
+                                let waiting_completed = active
+                                    .as_ref()
+                                    .map(|session| session.completed_audio.is_some())
+                                    .unwrap_or(false);
+                                if waiting_completed {
+                                    if let Some(session) = active.take() {
+                                        let captured = session.completed_audio.unwrap_or_default();
+                                        pending_final = Some(session.generation);
+                                        final_in_flight += 1;
+                                        last_use = Instant::now();
+                                        match spawn_finalize(
+                                            model,
+                                            core_bytes.clone(),
+                                            session.options,
+                                            captured,
+                                            session.generation,
+                                            control_tx.clone(),
+                                        ) {
+                                            Some(handle) => final_handles.push(handle),
+                                            None => {
+                                                final_in_flight =
+                                                    final_in_flight.saturating_sub(1);
+                                                pending_final = None;
+                                                emit(VoiceEvent::Error(VoiceError::Internal));
+                                                emit(VoiceEvent::State(VoiceState::Idle));
+                                            }
+                                        }
+                                    }
+                                } else if active
+                                    .as_ref()
+                                    .map(|session| session.stream.is_none())
+                                    .unwrap_or(false)
+                                {
+                                    let mut partial_event = None;
+                                    let mut listening_now = false;
+                                    if let Some(session) = active.as_mut() {
+                                        let stream = model.online.create_stream();
+                                        if !session.pending_audio.is_empty() {
+                                            stream.accept_waveform(
+                                                VOICE_SAMPLE_RATE as i32,
+                                                &session.pending_audio,
+                                            );
+                                            session.pending_audio.clear();
+                                        }
+                                        if !session.recognizing {
+                                            if let Some(text) =
+                                                online_partial(&model.online, &stream)
+                                            {
+                                                session.last_partial = text.clone();
+                                                partial_event = Some(text);
+                                            }
+                                            listening_now = true;
+                                        }
+                                        session.stream = Some(stream);
+                                    }
+                                    if listening_now {
+                                        emit(VoiceEvent::State(VoiceState::Listening));
+                                        emit(VoiceEvent::Level(0));
+                                        if let Some(text) = partial_event {
+                                            emit(VoiceEvent::Partial(text));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            if active.take().is_some() {
+                                pipeline.reset();
+                                generation = generation.wrapping_add(1);
+                                emit(VoiceEvent::Error(VoiceError::ModelUnavailable));
+                                emit(VoiceEvent::State(VoiceState::Idle));
+                                if !armed {
+                                    stop_capture(&mut capture, &mut capture_running);
+                                }
+                            }
+                        }
+                    }
                 }
                 DaemonMsg::FinalReady {
                     generation: done_generation,
@@ -955,49 +1112,76 @@ fn run_daemon(
                             emit(VoiceEvent::State(VoiceState::Idle));
                             continue;
                         }
-                        if models.is_none() {
-                            match load_recognizer_set(&config.assets_root, &stats) {
-                                Some(set) => models = Some(set),
-                                None => {
-                                    emit(VoiceEvent::Error(VoiceError::ModelUnavailable));
-                                    emit(VoiceEvent::State(VoiceState::Idle));
-                                    if !armed {
-                                        stop_capture(&mut capture, &mut capture_running);
-                                    }
-                                    continue;
+                        if models.is_none() && !loading {
+                            loading = start_model_load(
+                                config.assets_root.clone(),
+                                stats.clone(),
+                                control_tx.clone(),
+                            );
+                            if !loading {
+                                emit(VoiceEvent::Error(VoiceError::ModelUnavailable));
+                                emit(VoiceEvent::State(VoiceState::Idle));
+                                if !armed {
+                                    stop_capture(&mut capture, &mut capture_running);
                                 }
+                                continue;
                             }
                         }
                         if pipeline.state() != VoiceCaptureState::PreRolling {
                             pipeline.reset();
                         }
-                        let model = match models.as_ref() {
-                            Some(model) => model.clone(),
-                            None => continue,
-                        };
                         generation = generation.wrapping_add(1);
                         let session_generation = generation;
                         let pre_roll = pipeline.begin_session();
-                        let stream = model.online.create_stream();
-                        let mut initial_partial = None;
-                        if !pre_roll.is_empty() {
-                            stream.accept_waveform(VOICE_SAMPLE_RATE as i32, &pre_roll);
-                            if let Some(text) = online_partial(&model.online, &stream) {
-                                initial_partial = Some(text);
+                        let active_session = if let Some(model) = models.as_ref() {
+                            let stream = model.online.create_stream();
+                            let mut initial_partial = None;
+                            if !pre_roll.is_empty() {
+                                stream.accept_waveform(VOICE_SAMPLE_RATE as i32, &pre_roll);
+                                if let Some(text) = online_partial(&model.online, &stream) {
+                                    initial_partial = Some(text);
+                                }
                             }
-                        }
-                        active = Some(ActiveSession {
-                            generation: session_generation,
-                            options,
-                            stream,
-                            last_partial: initial_partial.clone().unwrap_or_default(),
-                            recognizing: false,
-                        });
+                            ActiveSession {
+                                generation: session_generation,
+                                options,
+                                stream: Some(stream),
+                                last_partial: initial_partial.clone().unwrap_or_default(),
+                                recognizing: false,
+                                pending_audio: Vec::new(),
+                                completed_audio: None,
+                            }
+                        } else {
+                            ActiveSession {
+                                generation: session_generation,
+                                options,
+                                stream: None,
+                                last_partial: String::new(),
+                                recognizing: false,
+                                pending_audio: pre_roll,
+                                completed_audio: None,
+                            }
+                        };
+                        let initial_partial = if active_session.stream.is_some() {
+                            if active_session.last_partial.is_empty() {
+                                None
+                            } else {
+                                Some(active_session.last_partial.clone())
+                            }
+                        } else {
+                            None
+                        };
+                        let ready = active_session.stream.is_some();
+                        active = Some(active_session);
                         last_use = Instant::now();
-                        emit(VoiceEvent::State(VoiceState::Listening));
-                        emit(VoiceEvent::Level(0));
-                        if let Some(text) = initial_partial {
-                            emit(VoiceEvent::Partial(text));
+                        if ready {
+                            emit(VoiceEvent::State(VoiceState::Listening));
+                            emit(VoiceEvent::Level(0));
+                            if let Some(text) = initial_partial {
+                                emit(VoiceEvent::Partial(text));
+                            }
+                        } else {
+                            emit(VoiceEvent::State(VoiceState::Initializing));
                         }
                     }
                     Command::Stop => {
@@ -1066,6 +1250,7 @@ fn run_daemon(
             .map(|timeout| last_use.elapsed() >= timeout)
             .unwrap_or(false);
         if models.is_some()
+            && !loading
             && active.is_none()
             && pending_final.is_none()
             && final_in_flight == 0

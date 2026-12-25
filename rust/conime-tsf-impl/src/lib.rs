@@ -335,6 +335,7 @@ unsafe fn bstr_from_str(text: &str) -> windows_sys::core::BSTR {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VoicePhase {
     Idle,
+    Initializing,
     Listening,
     Recognizing,
     Notice,
@@ -781,7 +782,10 @@ impl Inner {
     }
 
     fn voice_active(&self) -> bool {
-        matches!(self.voice_phase, VoicePhase::Listening | VoicePhase::Recognizing)
+        matches!(
+            self.voice_phase,
+            VoicePhase::Initializing | VoicePhase::Listening | VoicePhase::Recognizing
+        )
     }
 
     fn hotkey_vk_matches(&self, vk: u32, lparam: LPARAM) -> bool {
@@ -1147,11 +1151,19 @@ impl Inner {
     }
 
     fn release_voice_hotkey(&mut self) {
-        if !self.voice_hotkey_held && self.voice_phase != VoicePhase::Listening {
+        if !self.voice_hotkey_held
+            && !matches!(
+                self.voice_phase,
+                VoicePhase::Initializing | VoicePhase::Listening
+            )
+        {
             return;
         }
         self.voice_hotkey_held = false;
-        if self.voice_phase == VoicePhase::Listening {
+        if matches!(
+            self.voice_phase,
+            VoicePhase::Initializing | VoicePhase::Listening
+        ) {
             self.voice_phase = VoicePhase::Recognizing;
             self.refresh_voice_caret();
             let anchor = self.voice_anchor();
@@ -1223,9 +1235,23 @@ impl Inner {
         }
         match event {
             VoiceEvent::State(state) => match state {
-                VoiceState::Listening => {
+                VoiceState::Initializing => {
                     self.ensure_voice_session();
                     if self.voice_phase == VoicePhase::Listening {
+                        self.voice_phase = VoicePhase::Initializing;
+                        self.refresh_voice_caret();
+                        let anchor = self.voice_anchor();
+                        self.capsule.show_initializing(anchor.as_ref());
+                        self.start_voice_caret_tracking();
+                    }
+                }
+                VoiceState::Listening => {
+                    self.ensure_voice_session();
+                    if matches!(
+                        self.voice_phase,
+                        VoicePhase::Initializing | VoicePhase::Listening
+                    ) {
+                        self.voice_phase = VoicePhase::Listening;
                         self.refresh_voice_caret();
                         let anchor = self.voice_anchor();
                         self.capsule.show_listening(anchor.as_ref());
@@ -1234,7 +1260,10 @@ impl Inner {
                 }
                 VoiceState::Recognizing => {
                     self.ensure_voice_session();
-                    if self.voice_phase == VoicePhase::Listening {
+                    if matches!(
+                        self.voice_phase,
+                        VoicePhase::Initializing | VoicePhase::Listening
+                    ) {
                         self.voice_hotkey_held = false;
                         self.voice_phase = VoicePhase::Recognizing;
                         self.refresh_voice_caret();

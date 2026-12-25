@@ -651,6 +651,69 @@ fn preload_keeps_models_resident_and_first_start_reuses_them() {
 }
 
 #[test]
+fn start_while_models_load_emits_initializing_and_buffers_audio() {
+    let _lock = guard();
+    let audio = SimulatedAudio::new();
+    let log = EventLog::new();
+    let log_sink = log.clone();
+    let config = DaemonConfig {
+        assets_root: assets_root(),
+        unload_after_idle: None,
+        audio: AudioBackend::Simulated(audio.clone()),
+        enabled: Arc::new(|| true),
+    };
+    let daemon = VoiceDaemon::spawn(config, move |event| log_sink.push(event));
+    let stats = daemon.stats();
+    let sender = daemon.sender();
+
+    let from = log.len();
+    assert!(sender.start(StartOptions {
+        chinese: true,
+        script_mode: ScriptMode::Simplified,
+    }));
+    log.wait_event(from, Duration::from_secs(10), |event| {
+        matches!(event, VoiceEvent::State(VoiceState::Initializing))
+    });
+    assert!(
+        !log.snapshot().iter().skip(from).any(|event| matches!(
+            event,
+            VoiceEvent::Error(_) | VoiceEvent::State(VoiceState::Listening)
+        )),
+        "start must not fail or claim ready before loading finishes: {:?}",
+        log.snapshot()
+    );
+
+    // Speak while the models are still loading; the daemon must buffer the
+    // audio and replay it into the recognizer once the models are ready.
+    let zh = test_wav("zh_filler.wav");
+    audio.inject_chunks(&zh, 1600);
+    log.wait_event(from, Duration::from_secs(120), |event| {
+        matches!(event, VoiceEvent::State(VoiceState::Listening))
+    });
+    assert!(
+        !log.snapshot()
+            .iter()
+            .skip(from)
+            .any(|event| matches!(event, VoiceEvent::Error(_))),
+        "loading should not surface as a failure: {:?}",
+        log.snapshot()
+    );
+
+    assert!(sender.stop());
+    log.wait_event(from, Duration::from_secs(10), |event| {
+        matches!(event, VoiceEvent::State(VoiceState::Recognizing))
+    });
+    audio.inject_chunks(&vec![0.0f32; POST_ROLL_SAMPLES], 1600);
+    let outcome = log.wait_outcome(from, Duration::from_secs(90));
+    assert_eq!(outcome, Outcome::Final("我觉得明天可以去公园".to_string()));
+    log.wait_event(from, Duration::from_secs(10), |event| {
+        matches!(event, VoiceEvent::State(VoiceState::Idle))
+    });
+    assert_eq!(stats.load_count(), 1);
+    assert!(stats.loaded());
+}
+
+#[test]
 fn vad_extracts_only_speech_segments() {
     let vad_path = assets_root()
         .join("sherpa")

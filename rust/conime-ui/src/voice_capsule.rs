@@ -43,12 +43,14 @@ const NOTICE_DURATION_MS: u32 = 1900;
 
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
+const INITIALIZING_TEXT: &str = "语音引擎加载中，请稍候…";
 const LISTENING_TEXT: &str = "正在聆听…";
 const RECOGNIZING_TEXT: &str = "识别中…";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CapsuleState {
     Hidden,
+    Initializing,
     Listening,
     Preview,
     Recognizing,
@@ -263,6 +265,11 @@ impl VoiceCapsuleWindow {
                     self.notice_text = notice;
                     self.preview_text = preview;
                 }
+                CapsuleState::Initializing => {
+                    self.show_initializing(anchor.as_ref());
+                    self.notice_text = notice;
+                    self.preview_text = preview;
+                }
                 CapsuleState::Listening => {
                     self.show_listening(anchor.as_ref());
                     if self.state == CapsuleState::Listening {
@@ -389,6 +396,21 @@ impl VoiceCapsuleWindow {
         self.old_bitmap = ptr::null_mut();
         self.mem_width = 0;
         self.mem_height = 0;
+    }
+
+    pub fn show_initializing(&mut self, anchor: Option<&RECT>) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        self.state = CapsuleState::Initializing;
+        if let Some(rect) = valid_anchor(anchor) {
+            self.anchor = Some(rect);
+        }
+        unsafe {
+            KillTimer(self.hwnd, ANIMATION_TIMER_ID);
+            KillTimer(self.hwnd, NOTICE_TIMER_ID);
+        }
+        self.render_present();
     }
 
     pub fn show_listening(&mut self, anchor: Option<&RECT>) {
@@ -675,6 +697,7 @@ impl VoiceCapsuleWindow {
             return;
         }
         let text = match self.state {
+            CapsuleState::Initializing => INITIALIZING_TEXT,
             CapsuleState::Listening => LISTENING_TEXT,
             CapsuleState::Preview => self.preview_text.as_str(),
             CapsuleState::Recognizing => RECOGNIZING_TEXT,
@@ -695,6 +718,7 @@ impl VoiceCapsuleWindow {
 
         let height = (text_h + pad_y * 2).max(scale(36, dpi));
         let width = match self.state {
+            CapsuleState::Initializing => pad_x * 2 + accent_w + gap + text_w,
             CapsuleState::Listening => pad_x * 2 + text_w + gap + bars_w,
             CapsuleState::Preview => pad_x * 2 + text_w,
             CapsuleState::Recognizing => pad_x * 2 + text_w,
@@ -764,8 +788,13 @@ impl VoiceCapsuleWindow {
                         DeleteObject(accent);
                     }
                 }
-                CapsuleState::Notice => {
-                    let accent = CreateSolidBrush(colors.notice);
+                CapsuleState::Initializing | CapsuleState::Notice => {
+                    let accent_color = if self.state == CapsuleState::Initializing {
+                        colors.accent
+                    } else {
+                        colors.notice
+                    };
+                    let accent = CreateSolidBrush(accent_color);
                     let bar_h = (height - pad_y * 2 - scale(4, dpi)).max(scale(6, dpi));
                     let bar_rect = RECT {
                         left: pad_x,

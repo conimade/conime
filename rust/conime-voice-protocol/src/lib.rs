@@ -107,6 +107,9 @@ pub enum Command {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceState {
+    /// Models are still loading; microphone audio is being buffered and the
+    /// session will move to `Listening` (or `Recognizing`) once ready.
+    Initializing,
     Listening,
     Recognizing,
     Idle,
@@ -115,6 +118,7 @@ pub enum VoiceState {
 impl VoiceState {
     pub fn as_str(self) -> &'static str {
         match self {
+            VoiceState::Initializing => "initializing",
             VoiceState::Listening => "listening",
             VoiceState::Recognizing => "recognizing",
             VoiceState::Idle => "idle",
@@ -123,6 +127,7 @@ impl VoiceState {
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "initializing" => Some(VoiceState::Initializing),
             "listening" => Some(VoiceState::Listening),
             "recognizing" => Some(VoiceState::Recognizing),
             "idle" => Some(VoiceState::Idle),
@@ -184,6 +189,7 @@ pub enum VoiceEvent {
 /// wire format.
 #[derive(Clone, Debug, PartialEq)]
 pub enum VoiceUiFrame {
+    Initializing,
     Listening { rms_level: f32 },
     StreamingPreview { text: String },
     Recognizing,
@@ -195,6 +201,7 @@ impl VoiceUiFrame {
     /// Maps one wire event onto the UI-facing status vocabulary.
     pub fn from_event(event: &VoiceEvent) -> Self {
         match event {
+            VoiceEvent::State(VoiceState::Initializing) => VoiceUiFrame::Initializing,
             VoiceEvent::State(VoiceState::Listening) => VoiceUiFrame::Listening { rms_level: 0.0 },
             VoiceEvent::State(VoiceState::Recognizing) => VoiceUiFrame::Recognizing,
             VoiceEvent::State(VoiceState::Idle) => VoiceUiFrame::Cancelled { reason: None },
@@ -884,6 +891,7 @@ mod tests {
     #[test]
     fn event_round_trip_preserves_unicode_and_spaces() {
         for event in [
+            VoiceEvent::State(VoiceState::Initializing),
             VoiceEvent::State(VoiceState::Listening),
             VoiceEvent::State(VoiceState::Recognizing),
             VoiceEvent::State(VoiceState::Idle),
@@ -901,6 +909,10 @@ mod tests {
 
     #[test]
     fn ui_frames_project_wire_events_without_ui_commands() {
+        assert_eq!(
+            VoiceUiFrame::from_event(&VoiceEvent::State(VoiceState::Initializing)),
+            VoiceUiFrame::Initializing
+        );
         assert_eq!(
             VoiceUiFrame::from_event(&VoiceEvent::State(VoiceState::Listening)),
             VoiceUiFrame::Listening { rms_level: 0.0 }
