@@ -8,8 +8,8 @@ use std::ffi::c_void;
 use std::ptr;
 
 use conime_config as config;
-use crate::host_window::create_ime_window;
 use crate::layered::{apply_rounded_alpha, create_dib, present_layered};
+use crate::window_band::{create_ime_window_for_band, BandAwareWindow};
 
 use windows_sys::Win32::Foundation::{
     GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -50,6 +50,7 @@ const RECOGNIZING_TEXT: &str = "识别中…";
 enum CapsuleState {
     Hidden,
     Listening,
+    Preview,
     Recognizing,
     Notice,
 }
@@ -150,9 +151,10 @@ fn palette() -> Palette {
     }
 }
 
-pub struct VoiceCapsule {
+pub struct VoiceCapsuleWindow {
     hwnd: HWND,
     class_name: Vec<u16>,
+    band_window: BandAwareWindow,
     instance: *mut c_void,
     mem_dc: HDC,
     mem_bitmap: *mut c_void,
@@ -171,13 +173,15 @@ pub struct VoiceCapsule {
     display_level: f32,
     phase: f32,
     notice_text: String,
+    preview_text: String,
 }
 
-impl VoiceCapsule {
+impl VoiceCapsuleWindow {
     pub fn new() -> Self {
         Self {
             hwnd: ptr::null_mut(),
             class_name: Vec::new(),
+            band_window: BandAwareWindow::new(),
             instance: ptr::null_mut(),
             mem_dc: ptr::null_mut(),
             mem_bitmap: ptr::null_mut(),
@@ -196,6 +200,7 @@ impl VoiceCapsule {
             display_level: 0.0,
             phase: 0.0,
             notice_text: String::new(),
+            preview_text: String::new(),
         }
     }
 
@@ -203,7 +208,73 @@ impl VoiceCapsule {
         self.hwnd
     }
 
-    pub fn create(&mut self, instance: *mut c_void) -> bool {
+    pub fn current_band(&self) -> u32 {
+        self.band_window.current_band()
+    }
+
+    pub fn create(&mut self, instance: *mut c_void, host_hwnd: HWND) -> bool {
+        if !self.hwnd.is_null() {
+            return true;
+        }
+        let target_band = BandAwareWindow::target_band_for_host(host_hwnd);
+        self.create_for_band(instance, target_band)
+    }
+
+    pub fn ensure_created_for_host(&mut self, instance: *mut c_void, host_hwnd: HWND) -> bool {
+        let target_band = BandAwareWindow::target_band_for_host(host_hwnd);
+        if !self.hwnd.is_null() && self.band_window.matches_target(target_band) {
+            return true;
+        }
+        let preserved = if self.is_visible() {
+            Some((
+                self.state,
+                self.anchor,
+                self.notice_text.clone(),
+                self.preview_text.clone(),
+                self.target_level,
+            ))
+        } else {
+            None
+        };
+        self.destroy();
+        if !self.create_for_band(instance, target_band) {
+            return false;
+        }
+        if let Some((state, anchor, notice, preview, level)) = preserved {
+            self.anchor = anchor;
+            match state {
+                CapsuleState::Hidden => {
+                    self.notice_text = notice;
+                    self.preview_text = preview;
+                }
+                CapsuleState::Listening => {
+                    self.show_listening(anchor.as_ref());
+                    if self.state == CapsuleState::Listening {
+                        self.target_level = level;
+                        self.display_level = level;
+                    }
+                    self.notice_text = notice;
+                    self.preview_text = preview;
+                }
+                CapsuleState::Preview => {
+                    self.notice_text = notice;
+                    self.show_preview(anchor.as_ref(), &preview);
+                }
+                CapsuleState::Recognizing => {
+                    self.show_recognizing(anchor.as_ref());
+                    self.notice_text = notice;
+                    self.preview_text = preview;
+                }
+                CapsuleState::Notice => {
+                    self.preview_text = preview;
+                    self.show_notice(anchor.as_ref(), &notice);
+                }
+            }
+        }
+        true
+    }
+
+    fn create_for_band(&mut self, instance: *mut c_void, target_band: u32) -> bool {
         if !self.hwnd.is_null() {
             return true;
         }
@@ -224,7 +295,8 @@ impl VoiceCapsule {
                 return false;
             }
             let empty = wide_nul("");
-            self.hwnd = create_ime_window(
+            self.hwnd = create_ime_window_for_band(
+                target_band,
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
                 class_w.as_ptr(),
                 empty.as_ptr(),
@@ -246,6 +318,12 @@ impl VoiceCapsule {
             }
             let dpi = GetDpiForWindow(self.hwnd) as i32;
             self.dpi = if dpi > 0 { dpi } else { 96 };
+            self.band_window.adopt(
+                self.hwnd,
+                target_band,
+                &self.class_name,
+                instance,
+            );
             true
         }
     }
@@ -275,6 +353,7 @@ impl VoiceCapsule {
                 self.class_name.clear();
             }
         }
+        self.band_window.clear();
         self.state = CapsuleState::Hidden;
         self.visible = false;
         self.anchor = None;
@@ -349,6 +428,22 @@ impl VoiceCapsule {
 
     pub fn is_visible(&self) -> bool {
         self.visible && self.state != CapsuleState::Hidden
+    }
+
+    pub fn show_preview(&mut self, anchor: Option<&RECT>, text: &str) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        self.state = CapsuleState::Preview;
+        if anchor.is_some() {
+            self.anchor = anchor.copied();
+        }
+        self.preview_text = text.to_string();
+        unsafe {
+            KillTimer(self.hwnd, ANIMATION_TIMER_ID);
+            KillTimer(self.hwnd, NOTICE_TIMER_ID);
+        }
+        self.render_present();
     }
 
     pub fn show_recognizing(&mut self, anchor: Option<&RECT>) {
@@ -566,6 +661,7 @@ impl VoiceCapsule {
         }
         let text = match self.state {
             CapsuleState::Listening => LISTENING_TEXT,
+            CapsuleState::Preview => self.preview_text.as_str(),
             CapsuleState::Recognizing => RECOGNIZING_TEXT,
             CapsuleState::Notice => self.notice_text.as_str(),
             CapsuleState::Hidden => return,
@@ -585,6 +681,7 @@ impl VoiceCapsule {
         let height = (text_h + pad_y * 2).max(scale(36, dpi));
         let width = match self.state {
             CapsuleState::Listening => pad_x * 2 + text_w + gap + bars_w,
+            CapsuleState::Preview => pad_x * 2 + text_w,
             CapsuleState::Recognizing => pad_x * 2 + text_w,
             CapsuleState::Notice => pad_x * 2 + accent_w + gap + text_w,
             CapsuleState::Hidden => return,
@@ -767,17 +864,20 @@ impl VoiceCapsule {
     }
 }
 
-impl Default for VoiceCapsule {
+impl Default for VoiceCapsuleWindow {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Drop for VoiceCapsule {
+impl Drop for VoiceCapsuleWindow {
     fn drop(&mut self) {
         self.destroy();
     }
 }
+
+/// Backwards-compatible name used by the TSF implementation.
+pub type VoiceCapsule = VoiceCapsuleWindow;
 
 #[cfg(test)]
 mod tests {

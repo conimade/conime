@@ -11,8 +11,8 @@ use crate::animation::{
     blend_color, fill_settle, flight_path_progress, flight_scale_factor, highlight_move,
     popup_fade_factor, scale_phase_factor, selection_reveal, sweep_progress,
 };
-use crate::host_window::create_ime_window;
 use crate::layered::{apply_rounded_alpha, create_dib, present_layered};
+use crate::window_band::{create_ime_window_for_band, BandAwareWindow};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -323,8 +323,10 @@ impl Default for CommitAnimation {
 pub struct CandidateWindow {
     class_name: Vec<u16>,
     hwnd: HWND,
+    band_window: BandAwareWindow,
     overlay_class_name: Vec<u16>,
     overlay_hwnd: HWND,
+    overlay_band_window: BandAwareWindow,
     instance: *mut c_void,
     mem_dc: HDC,
     mem_bitmap: HBITMAP,
@@ -411,8 +413,10 @@ impl CandidateWindow {
         Self {
             class_name: Vec::new(),
             hwnd: ptr::null_mut(),
+            band_window: BandAwareWindow::new(),
             overlay_class_name: Vec::new(),
             overlay_hwnd: ptr::null_mut(),
+            overlay_band_window: BandAwareWindow::new(),
             instance: ptr::null_mut(),
             mem_dc: ptr::null_mut(),
             mem_bitmap: ptr::null_mut(),
@@ -492,11 +496,30 @@ impl CandidateWindow {
         }
     }
 
-    pub fn create(&mut self, instance: *mut c_void) -> bool {
+    pub fn create(&mut self, instance: *mut c_void, host_hwnd: HWND) -> bool {
+        if !self.hwnd.is_null() {
+            return true;
+        }
+        let target_band = BandAwareWindow::target_band_for_host(host_hwnd);
+        self.create_for_band(instance, target_band)
+    }
+
+    pub fn ensure_created_for_host(&mut self, instance: *mut c_void, host_hwnd: HWND) -> bool {
+        let target_band = BandAwareWindow::target_band_for_host(host_hwnd);
+        if !self.hwnd.is_null() && self.band_window.matches_target(target_band) {
+            return true;
+        }
+        self.destroy();
+        self.create_for_band(instance, target_band)
+    }
+
+    fn create_for_band(&mut self, instance: *mut c_void, target_band: u32) -> bool {
         if !self.hwnd.is_null() {
             return true;
         }
         self.instance = instance;
+        self.visible = false;
+        self.window_shown = false;
         unsafe {
             self.background_brush = CreateSolidBrush(BACKGROUND_COLOR);
             self.cell_brush = CreateSolidBrush(CELL_COLOR);
@@ -520,7 +543,8 @@ impl CandidateWindow {
                 return false;
             }
             let empty = wide_nul("");
-            self.hwnd = create_ime_window(
+            self.hwnd = create_ime_window_for_band(
+                target_band,
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
                 class_w.as_ptr(),
                 empty.as_ptr(),
@@ -549,7 +573,8 @@ impl CandidateWindow {
             owc.lpszClassName = overlay_class_w.as_ptr();
             let overlay_registered = RegisterClassExW(&owc);
             if overlay_registered != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS {
-                self.overlay_hwnd = create_ime_window(
+                self.overlay_hwnd = create_ime_window_for_band(
+                    target_band,
                     WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED,
                     overlay_class_w.as_ptr(),
                     empty.as_ptr(),
@@ -570,6 +595,20 @@ impl CandidateWindow {
                 }
             }
 
+            self.band_window.adopt(
+                self.hwnd,
+                target_band,
+                &self.class_name,
+                instance,
+            );
+            if !self.overlay_hwnd.is_null() {
+                self.overlay_band_window.adopt(
+                    self.overlay_hwnd,
+                    target_band,
+                    &self.overlay_class_name,
+                    instance,
+                );
+            }
             self.candidate_font_size = config::load_candidate_font_size();
             self.candidate_font_family = config::load_candidate_font_family();
             self.candidate_badge_color = config::load_candidate_badge_color();
@@ -582,6 +621,10 @@ impl CandidateWindow {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn current_band(&self) -> u32 {
+        self.band_window.current_band()
     }
 
     pub fn destroy(&mut self) {
@@ -604,6 +647,7 @@ impl CandidateWindow {
                 DestroyWindow(self.overlay_hwnd);
                 self.overlay_hwnd = ptr::null_mut();
             }
+            self.overlay_band_window.clear();
             if !self.overlay_mem_dc.is_null() {
                 if !self.overlay_old_bitmap.is_null() {
                     SelectObject(self.overlay_mem_dc, self.overlay_old_bitmap);
@@ -624,6 +668,7 @@ impl CandidateWindow {
                 DestroyWindow(self.hwnd);
                 self.hwnd = ptr::null_mut();
             }
+            self.band_window.clear();
             if !self.mem_dc.is_null() {
                 if !self.old_bitmap.is_null() {
                     SelectObject(self.mem_dc, self.old_bitmap);

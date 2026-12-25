@@ -8,8 +8,8 @@ use conime_config as config;
 use crate::animation::{
     arrow_draw_progress, blend_color, key_color_mix, key_pop_scale, popup_fade_factor,
 };
-use crate::host_window::create_ime_window;
 use crate::layered::{apply_rounded_alpha, create_dib, present_layered};
+use crate::window_band::{create_ime_window_for_band, BandAwareWindow};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -399,6 +399,7 @@ fn scale_rect_about_center(rect: &RECT, scale: f64) -> RECT {
 pub struct VirtualKeyboard {
     class_name: Vec<u16>,
     hwnd: HWND,
+    band_window: BandAwareWindow,
     instance: *mut c_void,
     mem_dc: HDC,
     mem_bitmap: HBITMAP,
@@ -460,6 +461,7 @@ impl VirtualKeyboard {
         Self {
             class_name: Vec::new(),
             hwnd: ptr::null_mut(),
+            band_window: BandAwareWindow::new(),
             instance: ptr::null_mut(),
             mem_dc: ptr::null_mut(),
             mem_bitmap: ptr::null_mut(),
@@ -517,7 +519,24 @@ impl VirtualKeyboard {
         }
     }
 
-    pub fn create(&mut self, instance: *mut c_void) -> bool {
+    pub fn create(&mut self, instance: *mut c_void, host_hwnd: HWND) -> bool {
+        if !self.hwnd.is_null() {
+            return true;
+        }
+        let target_band = BandAwareWindow::target_band_for_host(host_hwnd);
+        self.create_for_band(instance, target_band)
+    }
+
+    pub fn ensure_created_for_host(&mut self, instance: *mut c_void, host_hwnd: HWND) -> bool {
+        let target_band = BandAwareWindow::target_band_for_host(host_hwnd);
+        if !self.hwnd.is_null() && self.band_window.matches_target(target_band) {
+            return true;
+        }
+        self.destroy();
+        self.create_for_band(instance, target_band)
+    }
+
+    fn create_for_band(&mut self, instance: *mut c_void, target_band: u32) -> bool {
         if !self.hwnd.is_null() {
             return true;
         }
@@ -534,6 +553,7 @@ impl VirtualKeyboard {
             class_w.push(0);
             wc.lpszClassName = class_w.as_ptr();
             if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                self.class_name.clear();
                 return false;
             }
             self.background_brush = CreateSolidBrush(BACKGROUND_COLOR_RGB);
@@ -544,7 +564,8 @@ impl VirtualKeyboard {
             }
             self.border_pen = CreatePen(PS_SOLID as i32, 1, BORDER_COLOR_RGB);
             self.key_pen = CreatePen(PS_SOLID as i32, 1, BORDER_COLOR_RGB);
-            let hwnd = create_ime_window(
+            let hwnd = create_ime_window_for_band(
+                target_band,
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
                 class_w.as_ptr(),
                 wide_nul("").as_ptr(),
@@ -563,6 +584,12 @@ impl VirtualKeyboard {
                 return false;
             }
             self.hwnd = hwnd;
+            self.band_window.adopt(
+                hwnd,
+                target_band,
+                &self.class_name,
+                instance,
+            );
             self.update_metrics(96, scale(412, 96));
             true
         }
@@ -570,6 +597,10 @@ impl VirtualKeyboard {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn current_band(&self) -> u32 {
+        self.band_window.current_band()
     }
 
     fn start_key_anim(&mut self, vk: u32, from_index: i32, to_index: i32, now: f64) {
@@ -706,6 +737,7 @@ impl VirtualKeyboard {
                 self.class_name.clear();
             }
         }
+        self.band_window.clear();
         self.attachment = Attachment::None;
         self.window_width = 0;
         self.window_height = 0;

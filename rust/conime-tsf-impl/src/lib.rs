@@ -37,10 +37,10 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Variant::{VariantClear, VariantInit, VARIANT, VT_BOOL, VT_I4};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus, GetKeyState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, GetWindowRect, IsWindowVisible, LoadImageW, PostMessageW, IMAGE_ICON,
-    LR_SHARED, SM_CXSMICON, SM_CYSMICON,
+    GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsWindow, IsWindowVisible, LoadImageW,
+    PostMessageW, IMAGE_ICON, LR_SHARED, SM_CXSMICON, SM_CYSMICON,
 };
 
 const VK_BACK: u32 = 0x08;
@@ -363,6 +363,7 @@ struct Inner {
     voice_composition: bool,
     voice_client: Option<VoiceClient>,
     capsule: VoiceCapsule,
+    host_hwnd: HWND,
 }
 
 impl Inner {
@@ -413,6 +414,137 @@ impl Inner {
             voice_composition: false,
             voice_client: None,
             capsule: VoiceCapsule::new(),
+            host_hwnd: ptr::null_mut(),
+        }
+    }
+
+    fn install_runtime_callbacks(&mut self) {
+        let owner = self.owner as usize;
+        self.window.set_settings_changed_callback(Box::new(move || unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.engine.reload_script_mode();
+            inner.engine.reload_symbol_width();
+            inner.reload_voice_settings();
+            inner.update_candidate_window();
+        }));
+        self.window.set_commit_delay_callback(Box::new(move || unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.commit_pending_edit();
+        }));
+        self.window.set_commit_grid_hidden_callback(Box::new(move || unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.keyboard.hide();
+            inner.keyboard.reset_highlights();
+        }));
+        self.window.set_timer_callback(Box::new(move |timer_id| unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.on_long_press_timer(timer_id);
+        }));
+        self.window.set_item_clicked_callback(Box::new(move |index| unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.on_item_clicked(index);
+        }));
+        self.window.set_stream_update_callback(Box::new(move || unsafe {
+            let object = owner as *mut ServiceObject;
+            if object.is_null() {
+                return;
+            }
+            let inner = &mut *(*object).inner.get();
+            inner.drain_candidate_stream();
+        }));
+
+        let queue = self.stream_queue.clone();
+        let hwnd_value = self.window.hwnd() as usize;
+        self.engine
+            .set_candidate_stream_callback(Box::new(move |batch| {
+                if let Ok(mut pending) = queue.lock() {
+                    pending.push_back(batch);
+                    while pending.len() > 32 {
+                        pending.pop_front();
+                    }
+                }
+                unsafe {
+                    PostMessageW(hwnd_value as HWND, CANDIDATE_STREAM_MESSAGE, 0, 0);
+                }
+            }));
+    }
+
+    fn recreate_ui_windows_for_host(&mut self) {
+        if !self.active {
+            return;
+        }
+        let module = unsafe { module_handle() } as *mut c_void;
+        let host = self.host_hwnd;
+
+        // Recreate the candidate window in the host band when needed. The
+        // candidate owns the message target for both streaming candidates and
+        // queued voice frames, so callbacks must be re-installed on the new
+        // HWND.
+        let previous_hwnd = self.window.hwnd();
+        let _ = self.window.ensure_created_for_host(module, host);
+        let new_hwnd = self.window.hwnd();
+        if new_hwnd != previous_hwnd {
+            if !new_hwnd.is_null() {
+                self.install_runtime_callbacks();
+            }
+            if let Some(client) = &self.voice_client {
+                client.set_notify_hwnd(new_hwnd);
+            }
+        }
+
+        // The virtual keyboard is lazily created on demand. Only rebuild it
+        // when it already exists, preserving its hidden state: the next
+        // update_candidate_window call positions and shows it again.
+        if !self.keyboard.hwnd().is_null() {
+            let _ = self.keyboard.ensure_created_for_host(module, host);
+        }
+
+        // The voice capsule is also lazily created, but keeps its visible
+        // phase, anchor and notice/preview text across band changes.
+        let _ = self.capsule.ensure_created_for_host(module, host);
+    }
+
+    fn sync_host_window(&mut self, context: RawCom) {
+        if !self.active {
+            return;
+        }
+        let host = unsafe { context_view_hwnd(context) };
+        let host_changed = host != self.host_hwnd;
+        if host_changed {
+            self.host_hwnd = host;
+        }
+        let target_band = conime_ui::host_window_band(host);
+        let candidate_mismatch = self.window.hwnd().is_null()
+            || self.window.current_band() != target_band
+            || unsafe { IsWindow(self.window.hwnd()) } == 0;
+        let keyboard_mismatch = !self.keyboard.hwnd().is_null()
+            && (self.keyboard.current_band() != target_band
+                || unsafe { IsWindow(self.keyboard.hwnd()) } == 0);
+        let capsule_mismatch = self.capsule.hwnd().is_null()
+            || self.capsule.current_band() != target_band
+            || unsafe { IsWindow(self.capsule.hwnd()) } == 0;
+        if candidate_mismatch || keyboard_mismatch || capsule_mismatch {
+            self.recreate_ui_windows_for_host();
         }
     }
 
@@ -829,6 +961,11 @@ impl Inner {
             VoiceEvent::Partial(text) => {
                 if self.voice_active() {
                     self.apply_voice_partial(&text);
+                    if !text.is_empty() {
+                        self.refresh_voice_caret();
+                        let anchor = self.voice_anchor();
+                        self.capsule.show_preview(anchor.as_ref(), &text);
+                    }
                 }
             }
             VoiceEvent::Final(text) => {
@@ -955,6 +1092,7 @@ impl Inner {
             release_slot(&mut self.context);
         }
         self.context = context;
+        self.sync_host_window(context);
         self.engine.reset();
         self.anchor = RECT {
             left: 0,
@@ -986,85 +1124,17 @@ impl Inner {
             return E_FAIL;
         }
         let module = unsafe { module_handle() };
-        if !self.window.create(module as *mut c_void) {
+        if !self.window.create(module as *mut c_void, self.host_hwnd) {
             self.deactivate();
             return E_FAIL;
         }
         if self.capsule.hwnd().is_null() {
-            let _ = self.capsule.create(module as *mut c_void);
+            let _ = self.capsule.create(module as *mut c_void, self.host_hwnd);
         }
         self.voice_client = VoiceClient::start(self.window.hwnd());
 
-        let owner = self.owner as usize;
-        self.window.set_settings_changed_callback(Box::new(move || unsafe {
-            let object = owner as *mut ServiceObject;
-            if object.is_null() {
-                return;
-            }
-            let inner = &mut *(*object).inner.get();
-            inner.engine.reload_script_mode();
-            inner.engine.reload_symbol_width();
-            inner.reload_voice_settings();
-            inner.update_candidate_window();
-        }));
-        self.window.set_commit_delay_callback(Box::new(move || unsafe {
-            let object = owner as *mut ServiceObject;
-            if object.is_null() {
-                return;
-            }
-            let inner = &mut *(*object).inner.get();
-            inner.commit_pending_edit();
-        }));
-        self.window.set_commit_grid_hidden_callback(Box::new(move || unsafe {
-            let object = owner as *mut ServiceObject;
-            if object.is_null() {
-                return;
-            }
-            let inner = &mut *(*object).inner.get();
-            inner.keyboard.hide();
-            inner.keyboard.reset_highlights();
-        }));
-        self.window.set_timer_callback(Box::new(move |timer_id| unsafe {
-            let object = owner as *mut ServiceObject;
-            if object.is_null() {
-                return;
-            }
-            let inner = &mut *(*object).inner.get();
-            inner.on_long_press_timer(timer_id);
-        }));
-        self.window.set_item_clicked_callback(Box::new(move |index| unsafe {
-            let object = owner as *mut ServiceObject;
-            if object.is_null() {
-                return;
-            }
-            let inner = &mut *(*object).inner.get();
-            inner.on_item_clicked(index);
-        }));
-
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        self.stream_queue = queue.clone();
-        let hwnd_value = self.window.hwnd() as usize;
-        self.engine
-            .set_candidate_stream_callback(Box::new(move |batch| {
-                if let Ok(mut pending) = queue.lock() {
-                    pending.push_back(batch);
-                    while pending.len() > 32 {
-                        pending.pop_front();
-                    }
-                }
-                unsafe {
-                    PostMessageW(hwnd_value as HWND, CANDIDATE_STREAM_MESSAGE, 0, 0);
-                }
-            }));
+        self.install_runtime_callbacks();
         self.engine.enable_candidate_streaming(&assets);
-        self.window.set_stream_update_callback(Box::new(move || unsafe {
-            let object = owner as *mut ServiceObject;
-            if object.is_null() {
-                return;
-            }
-            let inner = &mut *(*object).inner.get();
-            inner.drain_candidate_stream();
-        }));
 
         if !TRAY_ENSURE_STARTED.swap(true, Ordering::Relaxed) {
             if let Ok(join) = std::thread::Builder::new()
@@ -1091,6 +1161,7 @@ impl Inner {
         self.active = true;
         self.voice_foreground = true;
         self.refresh_context_from_focus();
+        self.sync_host_window(self.context);
         self.reload_voice_settings();
         self.set_keyboard_open(true);
         self.sync_input_mode_compartment();
@@ -1141,6 +1212,7 @@ impl Inner {
         }
         self.window.clear_callbacks();
         self.window.hide();
+        self.host_hwnd = ptr::null_mut();
         self.keyboard.hide();
         self.keyboard.reset_highlights();
         self.window.set_join_edge(WindowJoinEdge::None);
@@ -2340,12 +2412,13 @@ impl Inner {
             self.window.set_join_edge(WindowJoinEdge::None);
             return;
         }
-        if self.keyboard.hwnd().is_null() {
-            let module = unsafe { module_handle() };
-            if !self.keyboard.create(module as *mut c_void) {
-                self.window.set_join_edge(WindowJoinEdge::None);
-                return;
-            }
+        let module = unsafe { module_handle() };
+        if !self
+            .keyboard
+            .ensure_created_for_host(module as *mut c_void, self.host_hwnd)
+        {
+            self.window.set_join_edge(WindowJoinEdge::None);
+            return;
         }
         let mut candidate = RECT {
             left: 0,
@@ -2431,6 +2504,30 @@ unsafe fn release_object(object: *mut ServiceObject) -> u32 {
         drop(Box::from_raw(object));
     }
     count
+}
+
+unsafe fn context_view_hwnd(context: RawCom) -> HWND {
+    if !context.is_null() {
+        let mut view: RawCom = ptr::null_mut();
+        let ctx = &*vtbl_of::<ITfContextVtbl>(context);
+        let hr = (ctx.get_active_view)(context, &mut view);
+        if succeeded(hr) && !view.is_null() {
+            let mut hwnd: HWND = ptr::null_mut();
+            let view_vt = &*vtbl_of::<ITfContextViewVtbl>(view);
+            let wnd_hr = (view_vt.get_wnd)(view, &mut hwnd);
+            com_release(view);
+            if succeeded(wnd_hr) && !hwnd.is_null() {
+                return hwnd;
+            }
+        } else if !view.is_null() {
+            com_release(view);
+        }
+    }
+    let focus = GetFocus();
+    if !focus.is_null() {
+        return focus;
+    }
+    GetForegroundWindow()
 }
 
 unsafe fn request_edit_impl(
@@ -2592,6 +2689,7 @@ unsafe extern "system" fn edit_session_do(this: RawCom, ec: TfEditCookie) -> HRE
         let commit = &(*session).commit;
         let buffer = &(*session).buffer;
         let has_buffer = (*session).has_buffer;
+        inner.sync_host_window(context);
         inner.apply_edit_session(ec, context, commit, buffer, has_buffer);
         inner.update_candidate_window();
     }
@@ -2685,6 +2783,7 @@ unsafe extern "system" fn caret_session_do(this: RawCom, ec: TfEditCookie) -> HR
     if !service.is_null() {
         let inner = &mut *(*service).inner.get();
         if inner.active {
+            inner.sync_host_window(context);
             inner.update_live_anchor(context, ec);
         }
     }

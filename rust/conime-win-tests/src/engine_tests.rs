@@ -19,7 +19,14 @@ use conime_ui::animation::{
     FLIGHT_PATH_FRAMES, HIGHLIGHT_MOVE_FRAMES, KEY_COLOR_FRAMES, KEY_POP_FRAMES, POPUP_HIDE_FRAMES,
     POPUP_SHOW_FRAMES, SCALE_UP_FRAMES, SELECTION_REVEAL_FRAMES, SWEEP_FRAMES,
 };
-use conime_ui::{next_virtual_key_color, VirtualKeyboard};
+use conime_ui::{
+    next_virtual_key_color, query_window_band, CandidateWindow, VirtualKeyboard, VoiceCapsule,
+    ZBID_DESKTOP,
+};
+use std::ffi::c_void;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsWindow};
 
 static FAILURES: AtomicI32 = AtomicI32::new(0);
 
@@ -1677,6 +1684,134 @@ fn main() {
     let _ = std::fs::remove_file(&learned_file);
     let _ = std::fs::remove_dir(app_data_root.join("Conime"));
     let _ = std::fs::remove_dir(&app_data_root);
+
+    // Band-aware window lifecycle and hot-reload class cleanup smoke checks.
+    {
+        check(
+            query_window_band(std::ptr::null_mut()) == ZBID_DESKTOP,
+            "band null handle falls back to desktop",
+            line!(),
+        );
+        check(
+            query_window_band(0x1234 as HWND) == ZBID_DESKTOP,
+            "band invalid handle falls back to desktop",
+            line!(),
+        );
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) } as *mut c_void;
+        let class_of = |hwnd: HWND| -> String {
+            let mut buffer = [0u16; 256];
+            let len = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+            if len <= 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buffer[..len as usize])
+        };
+        for round in 0..10 {
+            let mut candidate = CandidateWindow::new();
+            check(
+                candidate.create(module, std::ptr::null_mut()),
+                "candidate band window create",
+                line!(),
+            );
+            let hwnd = candidate.hwnd();
+            check(!hwnd.is_null(), "candidate hwnd non-null", line!());
+            check(
+                unsafe { IsWindow(hwnd) } != 0,
+                "candidate hwnd alive",
+                line!(),
+            );
+            check(
+                candidate.current_band() == ZBID_DESKTOP,
+                "candidate desktop band",
+                line!(),
+            );
+            check(
+                class_of(hwnd).starts_with("ConimeCandidateWindowClass_"),
+                "candidate class has hash suffix",
+                line!(),
+            );
+            check(
+                candidate.ensure_created_for_host(module, std::ptr::null_mut()),
+                "candidate ensure same band",
+                line!(),
+            );
+            check(
+                candidate.hwnd() == hwnd,
+                "candidate same band reuses hwnd",
+                line!(),
+            );
+            candidate.destroy();
+            check(
+                unsafe { IsWindow(hwnd) } == 0,
+                "candidate destroy releases window",
+                line!(),
+            );
+
+            let mut keyboard = VirtualKeyboard::new();
+            check(
+                keyboard.create(module, std::ptr::null_mut()),
+                "keyboard band window create",
+                line!(),
+            );
+            let khwnd = keyboard.hwnd();
+            check(
+                !khwnd.is_null()
+                    && unsafe { IsWindow(khwnd) } != 0
+                    && class_of(khwnd).starts_with("ConimeVirtualKeyboardWindowClass_"),
+                "keyboard hwnd class has hash suffix",
+                line!(),
+            );
+            check(
+                keyboard.ensure_created_for_host(module, std::ptr::null_mut()),
+                "keyboard ensure same band",
+                line!(),
+            );
+            check(
+                keyboard.hwnd() == khwnd,
+                "keyboard same band reuses hwnd",
+                line!(),
+            );
+            keyboard.destroy();
+            check(
+                unsafe { IsWindow(khwnd) } == 0,
+                "keyboard destroy releases window",
+                line!(),
+            );
+
+            let mut capsule = VoiceCapsule::new();
+            check(
+                capsule.create(module, std::ptr::null_mut()),
+                "voice capsule band window create",
+                line!(),
+            );
+            let vhwnd = capsule.hwnd();
+            check(
+                !vhwnd.is_null()
+                    && unsafe { IsWindow(vhwnd) } != 0
+                    && class_of(vhwnd).starts_with("ConimeVoiceCapsuleWindowClass_"),
+                "voice capsule hwnd class has hash suffix",
+                line!(),
+            );
+            capsule.show_listening(None);
+            check(
+                capsule.ensure_created_for_host(module, std::ptr::null_mut()),
+                "voice capsule ensure same band",
+                line!(),
+            );
+            check(
+                capsule.hwnd() == vhwnd,
+                "voice capsule same band reuses hwnd",
+                line!(),
+            );
+            capsule.destroy();
+            check(
+                unsafe { IsWindow(vhwnd) } == 0,
+                "voice capsule destroy releases window",
+                line!(),
+            );
+            let _ = round;
+        }
+    }
 
     let failures = FAILURES.load(Ordering::SeqCst);
     if failures == 0 {

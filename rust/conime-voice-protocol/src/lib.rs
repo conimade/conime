@@ -176,6 +176,40 @@ pub enum VoiceEvent {
     Error(VoiceError),
 }
 
+/// Logical UI-status projection of the flat wire events above.
+///
+/// The named pipe intentionally carries only data/status frames; this enum
+/// documents the UI states consumed by the in-process TSF capsule without
+/// adding any window coordinates, screen positions or display commands to the
+/// wire format.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VoiceUiFrame {
+    Listening { rms_level: f32 },
+    StreamingPreview { text: String },
+    Recognizing,
+    Finalized { text: String },
+    Cancelled { reason: Option<String> },
+}
+
+impl VoiceUiFrame {
+    /// Maps one wire event onto the UI-facing status vocabulary.
+    pub fn from_event(event: &VoiceEvent) -> Self {
+        match event {
+            VoiceEvent::State(VoiceState::Listening) => VoiceUiFrame::Listening { rms_level: 0.0 },
+            VoiceEvent::State(VoiceState::Recognizing) => VoiceUiFrame::Recognizing,
+            VoiceEvent::State(VoiceState::Idle) => VoiceUiFrame::Cancelled { reason: None },
+            VoiceEvent::Level(level) => VoiceUiFrame::Listening {
+                rms_level: (*level).min(1000) as f32 / 1000.0,
+            },
+            VoiceEvent::Partial(text) => VoiceUiFrame::StreamingPreview { text: text.clone() },
+            VoiceEvent::Final(text) => VoiceUiFrame::Finalized { text: text.clone() },
+            VoiceEvent::Error(error) => VoiceUiFrame::Cancelled {
+                reason: Some(error.as_str().to_string()),
+            },
+        }
+    }
+}
+
 fn encode_text(text: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(text.len() * 2);
@@ -863,6 +897,44 @@ mod tests {
         }
         assert_eq!(decode_event("LEVEL 9999"), Some(VoiceEvent::Level(1000)));
         assert_eq!(decode_event("ERROR unknown"), None);
+    }
+
+    #[test]
+    fn ui_frames_project_wire_events_without_ui_commands() {
+        assert_eq!(
+            VoiceUiFrame::from_event(&VoiceEvent::State(VoiceState::Listening)),
+            VoiceUiFrame::Listening { rms_level: 0.0 }
+        );
+        assert_eq!(
+            VoiceUiFrame::from_event(&VoiceEvent::Level(500)),
+            VoiceUiFrame::Listening { rms_level: 0.5 }
+        );
+        assert_eq!(
+            VoiceUiFrame::from_event(&VoiceEvent::State(VoiceState::Recognizing)),
+            VoiceUiFrame::Recognizing
+        );
+        assert_eq!(
+            VoiceUiFrame::from_event(&VoiceEvent::Partial("preview".to_string())),
+            VoiceUiFrame::StreamingPreview {
+                text: "preview".to_string()
+            }
+        );
+        assert_eq!(
+            VoiceUiFrame::from_event(&VoiceEvent::Final("final".to_string())),
+            VoiceUiFrame::Finalized {
+                text: "final".to_string()
+            }
+        );
+        assert_eq!(
+            VoiceUiFrame::from_event(&VoiceEvent::Error(VoiceError::NoMatch)),
+            VoiceUiFrame::Cancelled {
+                reason: Some("nomatch".to_string())
+            }
+        );
+        assert_eq!(
+            VoiceUiFrame::from_event(&VoiceEvent::State(VoiceState::Idle)),
+            VoiceUiFrame::Cancelled { reason: None }
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use windows_sys::core::{BSTR, GUID, HRESULT};
-use windows_sys::Win32::Foundation::{BOOL, LPARAM, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 
 pub type RawCom = *mut c_void;
 pub type TfClientId = u32;
@@ -489,6 +489,8 @@ pub struct ITfContextViewVtbl {
         rect: *mut RECT,
         clipped: *mut BOOL,
     ) -> HRESULT,
+    pub get_screen_ext: unsafe extern "system" fn(this: RawCom, rect: *mut RECT) -> HRESULT,
+    pub get_wnd: unsafe extern "system" fn(this: RawCom, hwnd: *mut HWND) -> HRESULT,
 }
 
 #[repr(C)]

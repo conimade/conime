@@ -6,7 +6,7 @@
 //! candidate-window message loop through `CANDIDATE_STREAM_MESSAGE`.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -25,11 +25,15 @@ enum TransportMsg {
 }
 
 struct EventQueue {
-    hwnd: usize,
+    hwnd: AtomicUsize,
     events: Mutex<VecDeque<VoiceEvent>>,
 }
 
 impl EventQueue {
+    fn set_hwnd(&self, hwnd: HWND) {
+        self.hwnd.store(hwnd as usize, Ordering::Release);
+    }
+
     fn push(&self, event: VoiceEvent) {
         if let Ok(mut queue) = self.events.lock() {
             queue.push_back(event);
@@ -37,8 +41,11 @@ impl EventQueue {
                 queue.pop_front();
             }
         }
-        unsafe {
-            PostMessageW(self.hwnd as HWND, CANDIDATE_STREAM_MESSAGE, 0, 0);
+        let hwnd = self.hwnd.load(Ordering::Acquire);
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd as HWND, CANDIDATE_STREAM_MESSAGE, 0, 0);
+            }
         }
     }
 
@@ -64,7 +71,7 @@ impl VoiceClient {
         }
         let (tx, rx) = mpsc::channel::<TransportMsg>();
         let queue = Arc::new(EventQueue {
-            hwnd: hwnd as usize,
+            hwnd: AtomicUsize::new(hwnd as usize),
             events: Mutex::new(VecDeque::new()),
         });
         let focus = Arc::new(AtomicBool::new(false));
@@ -90,6 +97,10 @@ impl VoiceClient {
 
     pub fn set_focus(&self, focused: bool) {
         self.focus.store(focused, Ordering::Relaxed);
+    }
+
+    pub fn set_notify_hwnd(&self, hwnd: HWND) {
+        self.queue.set_hwnd(hwnd);
     }
 
     pub fn drain_events(&self) -> Vec<VoiceEvent> {
