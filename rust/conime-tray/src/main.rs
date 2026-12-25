@@ -495,6 +495,7 @@ fn main() {
             return;
         }
 
+        let _ = config::ensure_settings_snapshot();
         let instance: HINSTANCE = GetModuleHandleW(ptr::null());
         let class_name = to_wide_nul(TRAY_WINDOW_CLASS);
         let mut wc: WNDCLASSEXW = zeroed();

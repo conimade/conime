@@ -625,7 +625,7 @@ unsafe fn save_current_settings() {
         notify_settings_changed();
         set_window_text((*app).status, "已保存，设置立即生效。");
     } else {
-        let text = to_wide_nul("无法写入注册表设置，请检查当前用户权限。");
+        let text = to_wide_nul("无法写入用户配置文件，请检查当前用户权限。");
         let title = to_wide_nul(WINDOW_TITLE);
         MessageBoxW(
             (*app).window,
@@ -1513,6 +1513,7 @@ fn main() {
             return;
         }
 
+        let _ = conime_config::ensure_settings_snapshot();
         let _ = ensure_tray_running();
         SetProcessDPIAware();
         let mut icc: INITCOMMONCONTROLSEX = zeroed();
