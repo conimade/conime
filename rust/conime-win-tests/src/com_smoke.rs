@@ -176,6 +176,11 @@ fn main() {
                 .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, ConimeImplCreateFn>(p));
             let can_unload_impl = loaded_proc(impl_module, b"ConimeImplCanUnloadNow\0")
                 .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, ConimeImplCanUnloadNowFn>(p));
+            let zh_icon = LoadIconW(impl_module, 1 as *const u16);
+            let en_icon = LoadIconW(impl_module, 2 as *const u16);
+            check(!zh_icon.is_null(), "impl Chinese mode icon", line!());
+            check(!en_icon.is_null(), "impl English mode icon", line!());
+            check(zh_icon != en_icon, "impl mode icons distinct", line!());
             check(abi_version.is_some(), "abi version export", line!());
             check(create_impl.is_some(), "create export", line!());
             check(can_unload_impl.is_some(), "can unload export", line!());

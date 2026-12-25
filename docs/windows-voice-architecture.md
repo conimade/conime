@@ -65,7 +65,7 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 	• 复用 app/src/main/assets/sherpa/ 目录下的流式双语模型（zipformer-small-bilingual-zh-en int8）与定稿模型（sense-voice-zh-en-ja-ko-yue int8），SenseVoice 初始化 language 参数保持自动检测（"" / "auto"），支持纯中文、纯英文及中英混说。
 	• 定稿结果依次传入 conime_core::clean_voice_text()（剔除停顿处的“嗯、额”等语气词、折叠口吃重复词、保留句中逗号与问号、剥离句末多余句号）以及 conime-core 的简繁转换接口（跟随 Windows 设置中的「简繁四模式」）。
 • 启动预加载与常驻：`conime_tray.exe` 启动时若已启用语音输入，立即在后台加载流式 Zipformer、SenseVoice 与 Silero VAD，加载完成后立即执行 0.5 秒静音的 VAD / 流式 / 定稿全链路预热，并最佳努力调用 `SetProcessWorkingSetSize` 将工作集最小/最大配额设为 512 MB / 1 GB，降低后台闲置被裁剪的概率（该 API 设置工作集配额，并非 `VirtualLock` 硬锁页）。启用期间模型常驻内存、不设闲置卸载；仅在用户关闭语音输入或托盘进程退出时释放。
-• 中英文输入模式与语音协同（未发布）：TSF 以独立的 `Shift` 按下/松开检测切换注音/英文直输（组合键不切换），英文模式字母键直接提交 ASCII，不进入组字。离线语音输入不随键盘模式改变策略，TSF 兜底与托盘全局热键均固定构造 `StartOptions { chinese: true, ... }`，英文模式下同样支持中英文混说并保持与中文模式一致的标点清洗与简繁转换，定稿直接提交当前上下文。
+• 中英文输入模式与语音协同（未发布）：TSF 以独立的 `Shift` 按下/松开检测切换注音/英文直输（组合键不切换），英文模式字母键直接提交 ASCII，不进入组字。离线语音输入不随键盘模式改变策略，TSF 兜底与托盘全局热键均固定构造 `StartOptions { chinese: true, ... }`，英文模式下同样支持中英文混说并保持与中文模式一致的标点清洗与简繁转换，定稿直接提交当前上下文。输入法实现 DLL 同时注册 `GUID_LBI_INPUTMODE` 语言栏按钮项并实现 `ITfLangBarItemButton` / `ITfSource`，内嵌中文 `中` / 英文 `A` 状态图标；模式切换时写入线程 manager 的 `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`（`TF_CONVERSIONMODE_NATIVE` / `TF_CONVERSIONMODE_ALPHANUMERIC`）并调用 `ITfLangBarItemSink::OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP)`，使 Windows 系统托盘输入指示器与 `Shift` 单击同步更新，`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 保持开启。
 
 4. 录音状态浮层 UI（rust/conime-ui）
 

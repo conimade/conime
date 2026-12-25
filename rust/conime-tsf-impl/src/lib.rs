@@ -27,15 +27,21 @@ use conime_voice_protocol::{
 };
 use voice::VoiceClient;
 use windows_sys::core::{GUID, HRESULT};
-use windows_sys::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    BOOL, HMODULE, HWND, LPARAM, RECT, WPARAM, SysAllocString,
+};
 use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::Variant::{VariantClear, VariantInit, VARIANT, VT_BOOL, VT_I4};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible, PostMessageW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, GetWindowRect, IsWindowVisible, LoadImageW, PostMessageW, IMAGE_ICON,
+    LR_SHARED, SM_CXSMICON, SM_CYSMICON,
+};
 
 const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
@@ -74,6 +80,9 @@ const TF_ES_READ: u32 = 0x2;
 const TF_ES_READWRITE: u32 = 0x6;
 const TF_ES_ASYNCDONTCARE: u32 = 0;
 const TF_IAS_QUERYONLY: u32 = 0x2;
+
+const MODE_ICON_ZH: u32 = 1;
+const MODE_ICON_EN: u32 = 2;
 
 const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
@@ -212,6 +221,99 @@ unsafe fn object_from_sink(sink: RawCom) -> *mut ServiceObject {
     (sink as *mut u8).sub(SINK_OFFSET) as *mut ServiceObject
 }
 
+const ITEM_SOURCE_OFFSET: usize = std::mem::size_of::<usize>();
+
+#[repr(C)]
+struct LangBarItem {
+    button_vtbl: *const ITfLangBarItemButtonVtbl,
+    source_vtbl: *const ITfSourceVtbl,
+    refs: Cell<u32>,
+    owner: *mut ServiceObject,
+    sink: Cell<RawCom>,
+    sink_cookie: Cell<u32>,
+}
+
+impl LangBarItem {
+    unsafe fn create(owner: *mut ServiceObject) -> *mut LangBarItem {
+        Box::into_raw(Box::new(LangBarItem {
+            button_vtbl: &LANGBAR_BUTTON_VTBL,
+            source_vtbl: &LANGBAR_SOURCE_VTBL,
+            refs: Cell::new(1),
+            owner,
+            sink: Cell::new(ptr::null_mut()),
+            sink_cookie: Cell::new(0),
+        }))
+    }
+
+    unsafe fn inner(&self) -> Option<&mut Inner> {
+        if self.owner.is_null() {
+            return None;
+        }
+        let inner = &mut *(*self.owner).inner.get();
+        if inner.active {
+            Some(inner)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn is_english(&self) -> bool {
+        if self.owner.is_null() {
+            return false;
+        }
+        (*(*self.owner).inner.get()).engine.english_input()
+    }
+
+    unsafe fn notify(&self, flags: u32) {
+        let sink = self.sink.get();
+        if !sink.is_null() {
+            let vt = &*vtbl_of::<ITfLangBarItemSinkVtbl>(sink);
+            (vt.on_update)(sink, flags);
+        }
+    }
+}
+
+impl Drop for LangBarItem {
+    fn drop(&mut self) {
+        let sink = self.sink.replace(ptr::null_mut());
+        if !sink.is_null() {
+            unsafe { com_release(sink) };
+        }
+    }
+}
+
+fn langbar_source_ptr(item: *mut LangBarItem) -> RawCom {
+    (item as *mut u8).wrapping_add(ITEM_SOURCE_OFFSET) as RawCom
+}
+
+unsafe fn langbar_from_source(source: RawCom) -> *mut LangBarItem {
+    (source as *mut u8).sub(ITEM_SOURCE_OFFSET) as *mut LangBarItem
+}
+
+unsafe fn langbar_add_ref(item: *mut LangBarItem) -> u32 {
+    let count = (*item).refs.get().wrapping_add(1);
+    (*item).refs.set(count);
+    count
+}
+
+unsafe fn langbar_release(item: *mut LangBarItem) -> u32 {
+    let current = (*item).refs.get();
+    if current == 0 {
+        return 0;
+    }
+    let count = current - 1;
+    (*item).refs.set(count);
+    if count == 0 {
+        drop(Box::from_raw(item));
+    }
+    count
+}
+
+unsafe fn bstr_from_str(text: &str) -> windows_sys::core::BSTR {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    SysAllocString(wide.as_ptr())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VoicePhase {
     Idle,
@@ -224,6 +326,8 @@ struct Inner {
     owner: *mut ServiceObject,
     thread_mgr: RawCom,
     client_id: TfClientId,
+    langbar_item: *mut LangBarItem,
+    langbar_mgr: RawCom,
     context: RawCom,
     composition: RawCom,
     engine: Engine,
@@ -266,6 +370,8 @@ impl Inner {
             owner: ptr::null_mut(),
             thread_mgr: ptr::null_mut(),
             client_id: TF_CLIENTID_NULL,
+            langbar_item: ptr::null_mut(),
+            langbar_mgr: ptr::null_mut(),
             context: ptr::null_mut(),
             composition: ptr::null_mut(),
             engine: Engine::new(),
@@ -413,6 +519,118 @@ impl Inner {
             self.request_edit(&[], &[], false);
         }
         self.update_candidate_window();
+        self.sync_input_mode_compartment();
+        self.notify_langbar();
+    }
+
+    unsafe fn set_compartment_value(&self, guid: &GUID, vt: u16, value: i32) -> HRESULT {
+        if self.thread_mgr.is_null() || self.client_id == TF_CLIENTID_NULL {
+            return E_FAIL;
+        }
+        let mgr = match com_query_interface(self.thread_mgr, &IID_ITF_COMPARTMENT_MGR) {
+            Ok(p) => p,
+            Err(hr) => return hr,
+        };
+        let mut compartment: RawCom = ptr::null_mut();
+        let mgr_vt = &*vtbl_of::<ITfCompartmentMgrVtbl>(mgr);
+        let hr = (mgr_vt.get_compartment)(mgr, guid as *const GUID, &mut compartment);
+        com_release(mgr);
+        if !succeeded(hr) {
+            return hr;
+        }
+        if compartment.is_null() {
+            return E_FAIL;
+        }
+        let mut var: VARIANT = std::mem::zeroed();
+        VariantInit(&mut var);
+        var.Anonymous.Anonymous.vt = vt;
+        var.Anonymous.Anonymous.Anonymous.lVal = value;
+        let vtbl = &*vtbl_of::<ITfCompartmentVtbl>(compartment);
+        let set_hr = (vtbl.set_value)(
+            compartment,
+            self.client_id,
+            &var as *const VARIANT as *const c_void,
+        );
+        VariantClear(&mut var);
+        com_release(compartment);
+        set_hr
+    }
+
+    fn sync_input_mode_compartment(&self) {
+        let value = if self.engine.english_input() {
+            TF_CONVERSIONMODE_ALPHANUMERIC as i32
+        } else {
+            TF_CONVERSIONMODE_NATIVE as i32
+        };
+        unsafe {
+            self.set_compartment_value(
+                &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                VT_I4,
+                value,
+            );
+        }
+    }
+
+    fn set_keyboard_open(&self, open: bool) {
+        unsafe {
+            self.set_compartment_value(
+                &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+                VT_BOOL,
+                if open { -1 } else { 0 },
+            );
+        }
+    }
+
+    unsafe fn ensure_langbar_item(&mut self) {
+        if !self.langbar_item.is_null()
+            || self.thread_mgr.is_null()
+            || self.owner.is_null()
+        {
+            return;
+        }
+        let mgr = match com_query_interface(self.thread_mgr, &IID_ITF_LANGBAR_ITEM_MGR) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let item = LangBarItem::create(self.owner);
+        let vt = &*vtbl_of::<ITfLangBarItemMgrVtbl>(mgr);
+        let hr = (vt.add_item)(mgr, item as RawCom);
+        if succeeded(hr) {
+            self.langbar_item = item;
+            self.langbar_mgr = mgr;
+        } else {
+            com_release(mgr);
+            langbar_release(item);
+        }
+    }
+
+    unsafe fn remove_langbar_item(&mut self) {
+        let item = self.langbar_item;
+        let mgr = self.langbar_mgr;
+        self.langbar_item = ptr::null_mut();
+        self.langbar_mgr = ptr::null_mut();
+        if item.is_null() {
+            if !mgr.is_null() {
+                com_release(mgr);
+            }
+            return;
+        }
+        if !mgr.is_null() {
+            let vt = &*vtbl_of::<ITfLangBarItemMgrVtbl>(mgr);
+            langbar_add_ref(item);
+            let _ = (vt.remove_item)(mgr, item as RawCom);
+            langbar_release(item);
+            com_release(mgr);
+        }
+        langbar_release(item);
+    }
+
+    fn notify_langbar(&self) {
+        if !self.langbar_item.is_null() {
+            unsafe {
+                (*self.langbar_item).notify(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP);
+            }
+        }
     }
 
     fn reload_voice_settings(&mut self) {
@@ -872,6 +1090,12 @@ impl Inner {
         self.voice_foreground = true;
         self.refresh_context_from_focus();
         self.reload_voice_settings();
+        self.set_keyboard_open(true);
+        self.sync_input_mode_compartment();
+        unsafe {
+            self.ensure_langbar_item();
+        }
+        self.notify_langbar();
         S_OK
     }
 
@@ -889,6 +1113,9 @@ impl Inner {
         }
         self.active = false;
         self.mode_tracker.reset();
+        unsafe {
+            self.remove_langbar_item();
+        }
         self.cancel_voice_session(false);
         self.stop_voice_caret_tracking();
         self.commit_pending_edit();
@@ -980,6 +1207,8 @@ impl Inner {
             self.engine.reload_symbol_width();
             self.reload_voice_settings();
             self.update_candidate_window();
+            self.sync_input_mode_compartment();
+            self.notify_langbar();
         }
         S_OK
     }
@@ -2685,6 +2914,271 @@ static SINK_VTBL: ITfCompositionSinkVtbl = ITfCompositionSinkVtbl {
     add_ref: sink_add_ref,
     release: sink_release,
     on_composition_terminated: sink_on_composition_terminated,
+};
+
+// ---------------------------------------------------------------- ITfLangBarItemButton / ITfSource vtable
+
+unsafe extern "system" fn langbar_button_qi(
+    this: RawCom,
+    riid: *const GUID,
+    ppv: *mut RawCom,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = &*riid;
+    let item = this as *mut LangBarItem;
+    if guid_eq(iid, &IID_IUNKNOWN)
+        || guid_eq(iid, &IID_ITF_LANGBAR_ITEM)
+        || guid_eq(iid, &IID_ITF_LANGBAR_ITEM_BUTTON)
+    {
+        langbar_add_ref(item);
+        *ppv = this;
+        S_OK
+    } else if guid_eq(iid, &IID_ITF_SOURCE) {
+        langbar_add_ref(item);
+        *ppv = langbar_source_ptr(item);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn langbar_button_add_ref(this: RawCom) -> u32 {
+    langbar_add_ref(this as *mut LangBarItem)
+}
+
+unsafe extern "system" fn langbar_button_release(this: RawCom) -> u32 {
+    langbar_release(this as *mut LangBarItem)
+}
+
+unsafe extern "system" fn langbar_get_info(
+    _this: RawCom,
+    info: *mut TfLangBarItemInfo,
+) -> HRESULT {
+    if info.is_null() {
+        return E_POINTER;
+    }
+    let info = &mut *info;
+    info.clsid_service = CLSID_CONIME_TEXT_SERVICE;
+    info.guid_item = GUID_LBI_INPUTMODE;
+    info.dw_style = TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY;
+    info.ul_sort = 0;
+    info.sz_description = [0; TF_LBI_DESC_MAXLEN];
+    let description: Vec<u16> = "Conime 注音输入法"
+        .encode_utf16()
+        .take(TF_LBI_DESC_MAXLEN - 1)
+        .collect();
+    info.sz_description[..description.len()].copy_from_slice(&description);
+    S_OK
+}
+
+unsafe extern "system" fn langbar_get_status(_this: RawCom, status: *mut u32) -> HRESULT {
+    if status.is_null() {
+        return E_POINTER;
+    }
+    *status = 0;
+    S_OK
+}
+
+unsafe extern "system" fn langbar_show(_this: RawCom, _show: BOOL) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn langbar_get_tooltip_string(
+    this: RawCom,
+    text: *mut windows_sys::core::BSTR,
+) -> HRESULT {
+    if text.is_null() {
+        return E_POINTER;
+    }
+    *text = ptr::null_mut();
+    let english = (*(this as *mut LangBarItem)).is_english();
+    let label = if english {
+        "Conime 注音输入法 - 英文"
+    } else {
+        "Conime 注音输入法 - 中文"
+    };
+    let value = bstr_from_str(label);
+    if value.is_null() {
+        E_OUTOFMEMORY
+    } else {
+        *text = value;
+        S_OK
+    }
+}
+
+unsafe extern "system" fn langbar_on_click(
+    this: RawCom,
+    click: u32,
+    _pt: windows_sys::Win32::Foundation::POINT,
+    _area: *const RECT,
+) -> HRESULT {
+    if click != TF_LBI_CLK_LEFT {
+        return S_OK;
+    }
+    let item = &*(this as *mut LangBarItem);
+    if let Some(inner) = item.inner() {
+        inner.toggle_input_mode();
+    }
+    S_OK
+}
+
+unsafe extern "system" fn langbar_init_menu(_this: RawCom, _menu: RawCom) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn langbar_on_menu_select(_this: RawCom, _id: u32) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn langbar_get_icon(this: RawCom, icon: *mut RawCom) -> HRESULT {
+    if icon.is_null() {
+        return E_POINTER;
+    }
+    *icon = ptr::null_mut();
+    let english = (*(this as *mut LangBarItem)).is_english();
+    let resource_id = if english { MODE_ICON_EN } else { MODE_ICON_ZH };
+    let module = module_handle();
+    let loaded = LoadImageW(
+        module,
+        resource_id as usize as *const u16,
+        IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON),
+        LR_SHARED,
+    );
+    if loaded.is_null() {
+        E_FAIL
+    } else {
+        *icon = loaded;
+        S_OK
+    }
+}
+
+unsafe extern "system" fn langbar_get_text(
+    this: RawCom,
+    text: *mut windows_sys::core::BSTR,
+) -> HRESULT {
+    if text.is_null() {
+        return E_POINTER;
+    }
+    *text = ptr::null_mut();
+    let english = (*(this as *mut LangBarItem)).is_english();
+    let value = bstr_from_str(if english { "英" } else { "中" });
+    if value.is_null() {
+        E_OUTOFMEMORY
+    } else {
+        *text = value;
+        S_OK
+    }
+}
+
+unsafe extern "system" fn langbar_source_qi(
+    this: RawCom,
+    riid: *const GUID,
+    ppv: *mut RawCom,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = &*riid;
+    let item = langbar_from_source(this);
+    if guid_eq(iid, &IID_IUNKNOWN)
+        || guid_eq(iid, &IID_ITF_LANGBAR_ITEM)
+        || guid_eq(iid, &IID_ITF_LANGBAR_ITEM_BUTTON)
+    {
+        langbar_add_ref(item);
+        *ppv = item as RawCom;
+        S_OK
+    } else if guid_eq(iid, &IID_ITF_SOURCE) {
+        langbar_add_ref(item);
+        *ppv = this;
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn langbar_source_add_ref(this: RawCom) -> u32 {
+    langbar_add_ref(langbar_from_source(this))
+}
+
+unsafe extern "system" fn langbar_source_release(this: RawCom) -> u32 {
+    langbar_release(langbar_from_source(this))
+}
+
+unsafe extern "system" fn langbar_source_advise_sink(
+    this: RawCom,
+    riid: *const GUID,
+    unknown: RawCom,
+    cookie: *mut u32,
+) -> HRESULT {
+    if cookie.is_null() {
+        return E_POINTER;
+    }
+    *cookie = 0;
+    if riid.is_null() || unknown.is_null() {
+        return E_POINTER;
+    }
+    let iid = &*riid;
+    if !guid_eq(iid, &IID_ITF_LANGBAR_ITEM_SINK) {
+        return E_NOINTERFACE;
+    }
+    let item = &mut *(langbar_from_source(this));
+    if !item.sink.get().is_null() {
+        return E_FAIL;
+    }
+    com_add_ref(unknown);
+    item.sink.set(unknown);
+    item.sink_cookie.set(1);
+    *cookie = 1;
+    S_OK
+}
+
+unsafe extern "system" fn langbar_source_unadvise_sink(
+    this: RawCom,
+    cookie: u32,
+) -> HRESULT {
+    let item = &mut *(langbar_from_source(this));
+    if cookie == 0 || cookie != item.sink_cookie.get() || item.sink.get().is_null() {
+        return E_INVALIDARG;
+    }
+    let sink = item.sink.replace(ptr::null_mut());
+    item.sink_cookie.set(0);
+    com_release(sink);
+    S_OK
+}
+
+static LANGBAR_BUTTON_VTBL: ITfLangBarItemButtonVtbl = ITfLangBarItemButtonVtbl {
+    query_interface: langbar_button_qi,
+    add_ref: langbar_button_add_ref,
+    release: langbar_button_release,
+    get_info: langbar_get_info,
+    get_status: langbar_get_status,
+    show: langbar_show,
+    get_tooltip_string: langbar_get_tooltip_string,
+    on_click: langbar_on_click,
+    init_menu: langbar_init_menu,
+    on_menu_select: langbar_on_menu_select,
+    get_icon: langbar_get_icon,
+    get_text: langbar_get_text,
+};
+
+static LANGBAR_SOURCE_VTBL: ITfSourceVtbl = ITfSourceVtbl {
+    query_interface: langbar_source_qi,
+    add_ref: langbar_source_add_ref,
+    release: langbar_source_release,
+    advise_sink: langbar_source_advise_sink,
+    unadvise_sink: langbar_source_unadvise_sink,
 };
 
 // ---------------------------------------------------------------- exports

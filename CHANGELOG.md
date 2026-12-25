@@ -11,6 +11,10 @@
 
 - Windows：`conime_tsf.dll` 内嵌包含 16/20/24/32/40/48 像素的 `注` 品牌图标资源（构建时通过 Windows SDK `rc.exe` 编译进资源），TSF 注册补充 `GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT` 与 `GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT` 能力分类并在反注册时同步清理。修复系统仅保留简体中文、且仅安装 Conime 一个输入法时，Windows 托盘输入指示器不显示当前输入语言图标的问题；升级或重新运行安装脚本完成 TSF 注册后生效。
 
+### 改进（Windows 系统托盘输入指示器同步中英文模式）
+
+- Windows：实现 DLL 内嵌中文（蓝底 `中`）与英文（橙底 `A`）两套 16/20/24/32/40/48 像素状态图标，TSF 注册补充 `GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT` 能力分类；激活时通过 `ITfLangBarItemMgr::AddItem` 注册 `GUID_LBI_INPUTMODE` 语言栏按钮项，并实现 `ITfLangBarItemButton`、`ITfSource`（`ITfLangBarItemSink::OnUpdate`）。单击 `Shift` 或点击输入指示器切换模式时，同步写入 `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`（中文 `TF_CONVERSIONMODE_NATIVE` / 英文 `TF_CONVERSIONMODE_ALPHANUMERIC`）、刷新图标/文本/工具提示，并保持 `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 开启；停用时移除语言栏项并释放 sink。原有 `Shift` 组合与语音策略不变，不修改任何持久化用户数据。
+
 ### 改进（离线语音零延迟优化）
 
 - Windows：语音守护进程默认常驻模型（`unload_after_idle: None`），仅在关闭语音输入或托盘退出时释放；托盘启动与设置重新启用时立即后台预加载，加载后对 Silero VAD、流式 Zipformer 与 SenseVoice 执行 0.5 秒静音全链路预热，避免首次真实按键承担模型加载与 ORT 首次执行开销；托盘进程最佳努力调用 `SetProcessWorkingSetSize(512 MB, 1 GB)` 提升工作集配额，降低后台闲置被系统裁剪的概率（非 `VirtualLock` 硬锁页）。
@@ -27,7 +31,7 @@
 ### 验证
 
 - `cargo test --manifest-path Cargo.toml -p conime-voice`：12 项单元测试 + 5 项集成测试全部通过（含新增 `preload_keeps_models_resident_and_first_start_reuses_them`，覆盖启动预加载、常驻复用与禁用释放）。
-- `windows\build.ps1 -Test`：Rust x64 Release 构建通过，全部工作区单元/集成测试、`engine_tests`（含 Shift 单击模式切换状态机与英文模式 26 字母大小写/透传/长按禁用用例）与 `com_smoke`（含 `conime_tsf.dll` 内嵌输入指示器图标资源加载检查）通过。
+- `windows\build.ps1 -Test`：Rust x64 Release 构建通过，全部工作区单元/集成测试、`engine_tests`（含 Shift 单击模式切换状态机与英文模式 26 字母大小写/透传/长按禁用用例）与 `com_smoke`（含 `conime_tsf.dll` 内嵌品牌图标与实现 DLL 中/英文状态图标资源加载及差异检查）通过。
 - Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 均通过（仅既有弃用警告）；Release APK 318,791,933 字节（约 304 MiB），检查确认 `assets/sherpa/*.onnx` 与 `conime_core.bin` 均以 stored（未压缩）方式打包。
 
 ## v1.2.5 — 2026-12-24

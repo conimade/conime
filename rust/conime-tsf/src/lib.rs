@@ -1598,6 +1598,7 @@ unsafe fn register_tsf_profiles(icon_path: &[u16]) -> HRESULT {
             &GUID_TFCAT_TIP_KEYBOARD,
             &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
             &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+            &GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
         ] {
             let _ = (vt.register_category)(
                 category_mgr,
@@ -1729,6 +1730,7 @@ unsafe fn unregister_tsf_profiles() -> HRESULT {
             &GUID_TFCAT_TIP_KEYBOARD,
             &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
             &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+            &GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
         ] {
             let _ = (vt.unregister_category)(
                 category_mgr,

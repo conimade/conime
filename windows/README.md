@@ -43,6 +43,7 @@
 - 英文模式下 26 个字母键直接向应用提交半角 ASCII 字母（`a`–`z`；按住 `Shift` 或开启 `CapsLock` 时输出大写），不进入注音组字，也不显示候选窗、虚拟键盘或长按符号面板。数字、标点、空格、`Enter`、`Backspace`、方向键及 `Ctrl`/`Alt` 快捷键原样透传给应用。
 - `Shift` 与其他按键的组合保持原有语义：候选窗/符号面板显示时 `Shift+经纬数字` 选字、空闲/组字时 `Shift+Tab` 打开符号面板或切换上一个候选、`Shift+,` / `Shift+.` / `Shift+/` 输出标点，以及英文模式下 `Shift+字母` 输出大写字母，均不会触发模式切换。
 - 英文模式同样支持离线语音输入，行为与中文模式完全一致：固定使用 `StartOptions.chinese = true`，支持中文、英文及中英混说识别，采用中文标点清洗风格并跟随设置进行简繁转换，松开热键后定稿文本直接提交到当前输入上下文；输入模式仅影响键盘直接输入，不影响语音识别策略。
+- 系统托盘输入指示器会同步反映当前模式：实现 DLL 通过 `GUID_LBI_INPUTMODE` 语言栏按钮项提供中文（蓝底 `中`）与英文（橙底 `A`）状态图标，并在模式变化时写入 `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`、通知 `ITfLangBarItemSink::OnUpdate`；单击 `Shift` 或直接点击该指示器均可切换，且保持键盘开启状态。该能力需要重新执行安装脚本（或重新注册 TSF）以写入 `GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT` 分类。
 
 ### 8×8 候选窗（每页 64 个）
 
@@ -263,7 +264,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
 2. 停止正在运行的旧托盘程序，复制 `conime_tsf.dll`、`conime_settings.exe`、`conime_tray.exe`、`conime_core.bin`、`symbols.txt` 到 `C:\Program Files\Conime`（可用 `-InstallDir` 修改），并把 `conime_tsf_impl.dll` 安装为 `conime_tsf_impl_<hash>.dll`，更新 `HKLM\Software\Conime\IME\ImplementationDll` 指针。旧实现副本只会在未被占用时清理；若旧版 DLL/设置程序正被进程占用，脚本会先在 NTFS 上将其改名为 `*.old-*` 再写入新版。安装结束后广播 `ConimeSettingsChangedMessage` 让已加载新壳的进程尝试热重载（从旧单体 DLL 升级时，已启动进程仍需重启一次）。
 3. 调用 64 位 `regsvr32 /s` 执行 DLL 机器级自注册，再调用 `regsvr32 /n /i:user /s` 完成当前用户配置注册：
    - COM 类 `{529D6494-4925-46AA-A966-EA9BD225A763}`，Apartment 线程模型；
-   - TSF 类别 `GUID_TFCAT_TIP_KEYBOARD`、`GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT`、`GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT`；`conime_tsf.dll` 内嵌 `注` 输入法品牌图标资源（16/20/24/32/40/48 像素），用于 Windows 系统托盘输入指示器，仅保留一个输入法时也能显示当前输入语言图标；
+   - TSF 类别 `GUID_TFCAT_TIP_KEYBOARD`、`GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT`、`GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT`、`GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT`；`conime_tsf.dll` 内嵌 `注` 输入法品牌图标资源（16/20/24/32/40/48 像素），实现 DLL 内嵌中文 `中` / 英文 `A` 状态图标，用于 Windows 系统托盘输入指示器，仅保留一个输入法时也能显示并随中英文模式切换图标；
    - 只注册一个简体中文语言配置：中文（简体，中国）`0x0804`（配置 GUID `{64C62EC6-9A2B-4FC9-8EEE-D3CE78AEFFC8}`，显示名“Conime 注音输入法”）；简繁输出改由“Conime 设置”的四种模式控制，不再额外注册繁体台湾 `0x0404` 配置，系统语言列表中只会出现一个 Conime 键盘布局；
    - 从旧版升级时自动反注册并清理旧的繁体配置 `0x0404`（GUID `{371E2706-9033-47EA-BF6D-7A520C2951F3}`）、对应的 `HKLM` TSF 配置以及当前用户语言列表中的残留项；
    - 通过 `input.dll!InstallLayoutOrTip` 把简体配置加入当前用户的输入法列表并启用（`RegisterProfile` 使用 `bEnabledByDefault=FALSE`），同时保留已有的其他输入法。卸载时先使用 `InstallLayoutOrTip(..., 0x1)` 从当前用户列表移除，再反注册机器级配置。
@@ -306,7 +307,8 @@ rust/
                               以及语音状态胶囊浮层（正在聆听/识别中/提示，跟随输入光标）
   conime-tsf-impl/            可热重载实现 DLL：IConimeImpl、ITfCompositionSink、ITfEditSession、
                               引擎/候选窗/虚拟键盘衔接、语音管道收发、焦点同步与兜底热键、ITfComposition 流式预览、
-                              光标追踪胶囊，DllMain 与 ConimeImplAbiVersion/Create/CanUnloadNow 导出
+                              光标追踪胶囊、GUID_LBI_INPUTMODE 语言栏项与中/英文状态图标、模式 compartment 同步，
+                              DllMain 与 ConimeImplAbiVersion/Create/CanUnloadNow 导出
   conime-tsf/                 稳定壳 DLL：ShellTextService、TSF/COM 接收端、TSF sink 注册、IConimeImpl 转发、
                               设置广播监听窗口、热重载/延迟切换与退休 DLL 回收、DllRegisterServer/DllUnregisterServer/DllInstall
   conime-settings/            原生 Win32 设置界面（简繁模式、候选字体下拉、候选字大小滑块与预览、角标高亮色选择、
@@ -348,7 +350,7 @@ windows/
 
 已在本机（Windows 10/11 内核 10.0.26300，非管理员会话）完成：
 
-- **未发布（离线语音零延迟优化 + Windows 中英文模式切换 + 输入指示器图标）**：`windows\build.ps1 -Test` 通过：Rust x64 Release 构建无错误（`conime-tsf` 构建脚本调用 Windows SDK `rc.exe` 将 `conime.ico` 编译为资源并链接进 `conime_tsf.dll`），`conime-voice` 12 项单元 + 5 项集成测试（含启动预加载常驻/禁用释放与首次会话复用预加载模型）、全部工作区测试、`engine_tests` 与 `com_smoke`（新增内嵌输入指示器图标资源加载检查）全部通过；`engine_tests` 新增单击 Shift 状态机（独立切换/组合不切换）与英文模式 26 字母大小写直输、数字/标点/快捷键透传、长按禁用及切回注音用例；Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 通过。
+- **未发布（离线语音零延迟优化 + Windows 中英文模式切换 + 输入指示器图标与模式同步）**：`windows\build.ps1 -Test` 通过：Rust x64 Release 构建无错误（`conime-tsf` 与 `conime-tsf-impl` 构建脚本分别调用 Windows SDK `rc.exe` 将 `conime.ico` 与中/英文状态图标编译为资源并链接进对应 DLL），`conime-voice` 12 项单元 + 5 项集成测试（含启动预加载常驻/禁用释放与首次会话复用预加载模型）、全部工作区测试、`engine_tests` 与 `com_smoke`（检查 `conime_tsf.dll` 品牌图标及实现 DLL 中/英文状态图标资源可加载且互异）全部通过；`engine_tests` 新增单击 Shift 状态机（独立切换/组合不切换）与英文模式 26 字母大小写直输、数字/标点/快捷键透传、长按禁用及切回注音用例；Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 通过。
 - **v1.2.5**：`build.cmd 2` / `windows\package_msi.ps1 -Test` 构建与全部 Rust 单元/集成测试、`engine_tests`、`com_smoke` 通过，生成 `Conime-1.2.5-x64.msi`；Windows 11 记事本实测右 Alt 开始录音、胶囊切换「正在聆听…」→「识别中…」、流式组合预览、定稿提交、失焦取消与胶囊跟随输入光标正常；F2 / 右 Ctrl / 普通 Alt 与 AltGr 未受影响；设置页显示 `版本 v1.2.5`。
 - **v1.2.4**：`windows\build.ps1 -Test`：Cargo/Rust x64 Release 构建通过，无编译警告；`engine_tests` 与 `com_smoke` 全部通过，产物不依赖 `VCRUNTIME140.dll` / `MSVCP*.dll`。
 - MSI 验证：`windows\package_msi.ps1 -NoBuild -Version 1.2.4` 生成 `Conime-1.2.4-x64.msi`，MSI 元数据 `ProductVersion=1.2.4`、内嵌文件与版本化实现 DLL 哈希名一致，`msiexec /a` 管理安装解包内容完整；相同 WiX 定义的 `1.2.0` 包已在管理员权限下 `msiexec /i ... /qn` 静默安装成功，安装文件哈希与构建产物一致，CLSID/TIP 与 `Get-WinUserLanguageList` 中仅 `zh-Hans-CN` 出现一个 Conime 简体配置（旧版 `zh-Hant-TW`/`0x0404` 残留会被自动清理），开始菜单快捷方式、`HKCU\...\Run\ConimeTray` 与“应用和功能”条目正常；同版本覆盖升级后 ARP 仍只有一项且用户学习文件保留；`msiexec /x ... /qn` 卸载后安装目录、快捷方式、Run 项、CLSID/TIP 与输入法列表项均清理，`%APPDATA%\Conime` 与 `HKCU\Software\Conime\IME` 保留。另从普通权限会话以双击等价的 `/qb`（MSI_LUA 提权）验证修复、跨 ProductCode 升级、卸载与全新安装均成功，`RegisterTSF` 以提权方式运行、`RegisterTSFUser` 以用户身份运行，不再出现 `Error 1722`（`regsvr32` 返回 5）。MSI 安装后通过 `Win+Space` 切换到 Conime，在记事本输入 `1` `u` `4` 可显示候选窗并按 `Space` 上屏（`U+6BD4`）；手动启动 `conime_tray.exe` 与 `conime_settings.exe` 均正常。

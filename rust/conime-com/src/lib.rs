@@ -2,8 +2,8 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::c_void;
-use windows_sys::core::{GUID, HRESULT};
-use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT, WPARAM};
+use windows_sys::core::{BSTR, GUID, HRESULT};
+use windows_sys::Win32::Foundation::{BOOL, LPARAM, POINT, RECT, WPARAM};
 
 pub type RawCom = *mut c_void;
 pub type TfClientId = u32;
@@ -99,6 +99,43 @@ pub const GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT: GUID =
     guid(0x25504fb4, 0x7bab, 0x4bc1, [0x9c, 0x69, 0xcf, 0x81, 0x89, 0x0f, 0x0e, 0xf5]);
 pub const GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT: GUID =
     guid(0x13a016df, 0x560b, 0x46cd, [0x94, 0x7a, 0x4c, 0x3a, 0xf1, 0xe0, 0xe3, 0x5d]);
+pub const GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT: GUID =
+    guid(0xccf05dd7, 0x4a87, 0x11d7, [0xa6, 0xe2, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c]);
+
+pub const GUID_LBI_INPUTMODE: GUID =
+    guid(0x2c77a81e, 0x41cc, 0x4178, [0xa3, 0xa7, 0x5f, 0x8a, 0x98, 0x75, 0x68, 0xe6]);
+pub const GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION: GUID =
+    guid(0xccf05dd8, 0x4a87, 0x11d7, [0xa6, 0xe2, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c]);
+pub const GUID_COMPARTMENT_KEYBOARD_OPENCLOSE: GUID =
+    guid(0x58273aad, 0x01bb, 0x4164, [0x95, 0xc6, 0x75, 0x5b, 0xa0, 0xb5, 0x16, 0x2d]);
+
+pub const IID_ITF_LANGBAR_ITEM: GUID =
+    guid(0x73540d69, 0xedeb, 0x4ee9, [0x96, 0xc9, 0x23, 0xaa, 0x30, 0xb2, 0x59, 0x16]);
+pub const IID_ITF_LANGBAR_ITEM_BUTTON: GUID =
+    guid(0x28c7f1d0, 0xde25, 0x11d2, [0xaf, 0xdd, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5]);
+pub const IID_ITF_LANGBAR_ITEM_SINK: GUID =
+    guid(0x57dbe1a0, 0xde25, 0x11d2, [0xaf, 0xdd, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5]);
+pub const IID_ITF_LANGBAR_ITEM_MGR: GUID =
+    guid(0xba468c55, 0x9956, 0x4fb1, [0xa5, 0x9d, 0x52, 0xa7, 0xdd, 0x7c, 0xc6, 0xaa]);
+pub const IID_ITF_COMPARTMENT: GUID =
+    guid(0xbb08f7a9, 0x607a, 0x4384, [0x86, 0x23, 0x05, 0x68, 0x92, 0xb6, 0x43, 0x71]);
+pub const IID_ITF_COMPARTMENT_MGR: GUID =
+    guid(0x7dcf57ac, 0x18ad, 0x438b, [0x82, 0x4d, 0x97, 0x9b, 0xff, 0xb7, 0x4b, 0x7c]);
+
+pub const TF_CONVERSIONMODE_ALPHANUMERIC: u32 = 0;
+pub const TF_CONVERSIONMODE_NATIVE: u32 = 1;
+
+pub const TF_LBI_ICON: u32 = 0x0000_0001;
+pub const TF_LBI_TEXT: u32 = 0x0000_0002;
+pub const TF_LBI_TOOLTIP: u32 = 0x0000_0004;
+pub const TF_LBI_STATUS: u32 = 0x0001_0000;
+
+pub const TF_LBI_STYLE_SHOWNINTRAY: u32 = 0x0000_0002;
+pub const TF_LBI_STYLE_BTN_BUTTON: u32 = 0x0001_0000;
+
+pub const TF_LBI_CLK_LEFT: u32 = 2;
+
+pub const TF_LBI_DESC_MAXLEN: usize = 32;
 
 pub const CONIME_IMPL_ABI_VERSION: u32 = 1;
 
@@ -131,6 +168,16 @@ impl Default for TfSelection {
             style: TfSelectionStyle::default(),
         }
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TfLangBarItemInfo {
+    pub clsid_service: GUID,
+    pub guid_item: GUID,
+    pub dw_style: u32,
+    pub ul_sort: u32,
+    pub sz_description: [u16; TF_LBI_DESC_MAXLEN],
 }
 
 // ---------------------------------------------------------------- IUnknown
@@ -501,6 +548,104 @@ pub struct ITfSourceVtbl {
         cookie: *mut u32,
     ) -> HRESULT,
     pub unadvise_sink: unsafe extern "system" fn(this: RawCom, cookie: u32) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct ITfLangBarItemSinkVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT,
+    pub add_ref: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub release: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub on_update: unsafe extern "system" fn(this: RawCom, flags: u32) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct ITfLangBarItemVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT,
+    pub add_ref: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub release: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub get_info: unsafe extern "system" fn(
+        this: RawCom,
+        info: *mut TfLangBarItemInfo,
+    ) -> HRESULT,
+    pub get_status: unsafe extern "system" fn(this: RawCom, status: *mut u32) -> HRESULT,
+    pub show: unsafe extern "system" fn(this: RawCom, show: BOOL) -> HRESULT,
+    pub get_tooltip_string: unsafe extern "system" fn(this: RawCom, text: *mut BSTR) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct ITfLangBarItemButtonVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT,
+    pub add_ref: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub release: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub get_info: unsafe extern "system" fn(
+        this: RawCom,
+        info: *mut TfLangBarItemInfo,
+    ) -> HRESULT,
+    pub get_status: unsafe extern "system" fn(this: RawCom, status: *mut u32) -> HRESULT,
+    pub show: unsafe extern "system" fn(this: RawCom, show: BOOL) -> HRESULT,
+    pub get_tooltip_string: unsafe extern "system" fn(this: RawCom, text: *mut BSTR) -> HRESULT,
+    pub on_click: unsafe extern "system" fn(
+        this: RawCom,
+        click: u32,
+        pt: POINT,
+        area: *const RECT,
+    ) -> HRESULT,
+    pub init_menu: unsafe extern "system" fn(this: RawCom, menu: RawCom) -> HRESULT,
+    pub on_menu_select: unsafe extern "system" fn(this: RawCom, id: u32) -> HRESULT,
+    pub get_icon: unsafe extern "system" fn(this: RawCom, icon: *mut RawCom) -> HRESULT,
+    pub get_text: unsafe extern "system" fn(this: RawCom, text: *mut BSTR) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct ITfLangBarItemMgrVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT,
+    pub add_ref: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub release: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub enum_items: usize,
+    pub get_item: usize,
+    pub add_item: unsafe extern "system" fn(this: RawCom, item: RawCom) -> HRESULT,
+    pub remove_item: unsafe extern "system" fn(this: RawCom, item: RawCom) -> HRESULT,
+    pub advise_item_sink: usize,
+    pub unadvise_item_sink: usize,
+    pub get_item_floating_rect: usize,
+    pub get_items_status: usize,
+    pub get_item_num: usize,
+    pub get_items: usize,
+    pub advise_items_sink: usize,
+    pub unadvise_items_sink: usize,
+}
+
+#[repr(C)]
+pub struct ITfCompartmentVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT,
+    pub add_ref: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub release: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub set_value: unsafe extern "system" fn(
+        this: RawCom,
+        tid: TfClientId,
+        value: *const c_void,
+    ) -> HRESULT,
+    pub get_value: unsafe extern "system" fn(this: RawCom, value: *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct ITfCompartmentMgrVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(this: RawCom, riid: *const GUID, ppv: *mut RawCom) -> HRESULT,
+    pub add_ref: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub release: unsafe extern "system" fn(this: RawCom) -> u32,
+    pub get_compartment: unsafe extern "system" fn(
+        this: RawCom,
+        guid: *const GUID,
+        compartment: *mut RawCom,
+    ) -> HRESULT,
+    pub clear_compartment: usize,
+    pub enum_compartments: usize,
 }
 
 #[repr(C)]

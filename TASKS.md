@@ -194,3 +194,11 @@
     - 为 `conime_tsf.dll` 嵌入包含 16/20/24/32/40/48 像素尺寸的 `注` 品牌图标资源，注册表 `IconFile`/`IconIndex` 指向该图标，供 Windows 输入指示器读取。
     - 机器级 TSF 注册补充 `GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT` 与 `GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT` 分类，反注册同步清理；不修改任何用户持久化配置结构。
   - **验收标准**：`windows\build.ps1 -Test` 通过；`com_smoke` 验证 `conime_tsf.dll` 可通过资源 ID 1 加载内嵌图标；升级安装或重新执行 `windows\install.ps1` 完成 TSF 注册后，仅简体中文且仅 Conime 输入法时系统托盘显示输入语言图标。
+
+- [x] **T18: Windows 系统托盘输入指示器随中英文模式同步切换图标**
+  - **目标文件**：`rust/conime-com/src/lib.rs`、`rust/conime-tsf-impl/src/lib.rs`、`rust/conime-tsf-impl/build.rs`、`rust/conime-tsf-impl/conime_mode.rc`、`rust/conime-tsf-impl/conime_mode_zh.ico`、`rust/conime-tsf-impl/conime_mode_en.ico`、`rust/conime-tsf-impl/Cargo.toml`、`rust/conime-tsf/src/lib.rs`、`rust/conime-win-tests/src/com_smoke.rs`
+  - **具体要求**：
+    - 在 `conime-com` 补充 `GUID_LBI_INPUTMODE`、`GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT`、`GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`、`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 及语言栏项/compartment 接口与 vtable。
+    - 实现 DLL 内嵌中文/英文两套 16/20/24/32/40/48 像素状态图标；激活时通过 `ITfLangBarItemMgr::AddItem` 注册 `GUID_LBI_INPUTMODE` 语言栏按钮，实现 `ITfLangBarItemButton` 与 `ITfSource`，模式切换时同步写入输入模式 compartment 并通过 `ITfLangBarItemSink::OnUpdate` 刷新图标/文本/工具提示；停用时移除并释放，单击指示器也可切换模式。
+    - TSF 注册/反注册同步处理 `GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT`；不修改任何用户持久化数据结构。
+  - **验收标准**：`windows\build.ps1 -Test` 通过；`com_smoke` 验证实现 DLL 中文/英文状态图标资源均可加载且互异；重新执行安装脚本完成 TSF 分类注册后，单击 `Shift` 或点击输入指示器可切换系统托盘图标与输入模式，原 `Shift` 组合、长按与语音行为保持不变。
