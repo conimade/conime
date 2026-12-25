@@ -2,6 +2,10 @@
 
 ## 未发布 — 2026-12-25
 
+### 修复（`build.cmd` 图形进度窗口最小化后无法恢复）
+
+- 构建图形界面（`tools/build_gui.ps1`）在手动 `Application.DoEvents()` 消息泵循环中改用 `[System.Threading.Thread]::Sleep` 替代 PowerShell `Start-Sleep`。Windows PowerShell 5.1 的 `Start-Sleep` 会运行自己的管道/消息循环并吞掉任务栏点击/Alt+Tab 发送的 `WM_SYSCOMMAND`（`SC_MINIMIZE` / `SC_RESTORE`）消息，导致最小化后的进度/完成窗口无法通过任务栏或 Alt+Tab 恢复；`Invoke-WithProgress` 与 `Wait-ProgressUiClosed` 均已修正。
+
 ### 修复（Windows 11 开始菜单 / 搜索框仍显示繁体候选）
 
 - Windows：设置读取新增用户可读快照 `%APPDATA%\Conime\config\settings.ini`，`conime-config` 读取时快照优先、文件不存在时回退 `HKCU\Software\Conime\IME`；设置保存同时尽力写入注册表与快照，保持旧版兼容。Windows 11 开始菜单、任务栏搜索等 AppContainer/低完整性 TSF 宿主无法读取 `HKCU` 时，仍能读取到用户选择的简体模式与字体/动效等全部设置。

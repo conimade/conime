@@ -336,7 +336,10 @@ function Wait-ProgressUiClosed {
     if ($null -eq $Ui -or $null -eq $Ui.Form) { return }
     while (-not $Ui.Form.IsDisposed) {
         [System.Windows.Forms.Application]::DoEvents()
-        Start-Sleep -Milliseconds 50
+        # Do not use Start-Sleep here: in Windows PowerShell 5.1 it pumps its own
+        # pipeline/message loop and drops the taskbar WM_SYSCOMMAND restore
+        # messages, leaving minimized progress windows impossible to restore.
+        [System.Threading.Thread]::Sleep(50)
     }
     [System.Windows.Forms.Application]::DoEvents()
 }
@@ -502,7 +505,9 @@ function Invoke-WithProgress {
     $lastTail = ''
     $lastRefresh = [DateTime]::MinValue
     while (-not $process.HasExited) {
-        Start-Sleep -Milliseconds 150
+        # Thread.Sleep keeps taskbar/Alt-Tab restore messages intact while the
+        # progress form is pumped manually with DoEvents (Start-Sleep drops them).
+        [System.Threading.Thread]::Sleep(150)
         if ($null -ne $Ui) {
             $seconds = [int]((Get-Date) - $start).TotalSeconds
             $Ui.Elapsed.Text = '已用时 ' + $seconds + ' 秒'

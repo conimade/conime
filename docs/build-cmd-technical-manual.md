@@ -230,6 +230,7 @@ exit $exitCode
 - **路径与参数引号**：统一用 `-LiteralPath`；传给子进程的参数用 `Join-ProcessArguments` 转义；`cmd /c` 注意双层引号。
 - **`FileShare.ReadWrite`**：读取正在写入的日志文件时必须允许共享写，否则轮询会抛异常。
 - **`[System.Windows.Forms.Application]::DoEvents()`**：在长时间同步循环中防止窗口假死；不要在本流程中跨线程操作控件。
+- **DoEvents 循环中禁止使用 `Start-Sleep`**：Windows PowerShell 5.1 的 `Start-Sleep` 会运行自己的管道/消息循环，吞掉任务栏与 Alt+Tab 发送的 `WM_SYSCOMMAND`（`SC_MINIMIZE` / `SC_RESTORE`）消息，导致最小化后的进度/完成窗口无法恢复；轮询循环内应使用 `[System.Threading.Thread]::Sleep(...)`。
 
 ### 6.2 常见问题定位
 
@@ -242,6 +243,7 @@ exit $exitCode
 | 构建失败但看不到原因 | 图形模式失败窗口保留完整尾部日志，可点「复制日志」；命令行模式最后 15 行输出会作为异常详情打印 |
 | 下载卡住或失败 | 检查网络/代理与对应官方域名连通性；`Invoke-DownloadWithProgress` 超时 60s/300s；WiX 校验失败会抛异常并打印实际哈希 |
 | 提权安装器无输出 | 正常现象：`-Elevated` 分支不重定向输出，观察 UAC 与安装窗口/后续复检结果 |
+| 进度/完成窗口最小化后无法恢复 | 检查 `DoEvents()` 循环是否误用了 PowerShell `Start-Sleep`，应改为 `[System.Threading.Thread]::Sleep` |
 
 ### 6.3 验证清单
 
