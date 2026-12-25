@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::ptr;
 
 use conime_config as config;
+use crate::host_window::create_ime_window;
 use crate::layered::{apply_rounded_alpha, create_dib, present_layered};
 
 use windows_sys::Win32::Foundation::{
@@ -27,7 +28,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
+    DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, KillTimer, LoadCursorW, RegisterClassExW, SetTimer, SetWindowLongPtrW,
     ShowWindow, UnregisterClassW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     HTTRANSPARENT, IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SW_HIDE,
@@ -223,7 +224,7 @@ impl VoiceCapsule {
                 return false;
             }
             let empty = wide_nul("");
-            self.hwnd = CreateWindowExW(
+            self.hwnd = create_ime_window(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
                 class_w.as_ptr(),
                 empty.as_ptr(),

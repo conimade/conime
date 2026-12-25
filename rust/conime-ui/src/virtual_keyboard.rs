@@ -8,6 +8,7 @@ use conime_config as config;
 use crate::animation::{
     arrow_draw_progress, blend_color, key_color_mix, key_pop_scale, popup_fade_factor,
 };
+use crate::host_window::create_ime_window;
 use crate::layered::{apply_rounded_alpha, create_dib, present_layered};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -24,7 +25,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW,
+    DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW,
     IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW,
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
@@ -543,7 +544,7 @@ impl VirtualKeyboard {
             }
             self.border_pen = CreatePen(PS_SOLID as i32, 1, BORDER_COLOR_RGB);
             self.key_pen = CreatePen(PS_SOLID as i32, 1, BORDER_COLOR_RGB);
-            let hwnd = CreateWindowExW(
+            let hwnd = create_ime_window(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
                 class_w.as_ptr(),
                 wide_nul("").as_ptr(),

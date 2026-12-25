@@ -202,3 +202,10 @@
     - 实现 DLL 内嵌中文/英文两套 16/20/24/32/40/48 像素状态图标；激活时通过 `ITfLangBarItemMgr::AddItem` 注册 `GUID_LBI_INPUTMODE` 语言栏按钮，实现 `ITfLangBarItemButton` 与 `ITfSource`，模式切换时同步写入输入模式 compartment 并通过 `ITfLangBarItemSink::OnUpdate` 刷新图标/文本/工具提示；停用时移除并释放，单击指示器也可切换模式。
     - TSF 注册/反注册同步处理 `GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT`；不修改任何用户持久化数据结构。
   - **验收标准**：`windows\build.ps1 -Test` 通过；`com_smoke` 验证实现 DLL 中文/英文状态图标资源均可加载且互异；重新执行安装脚本完成 TSF 分类注册后，单击 `Shift` 或点击输入指示器可切换系统托盘图标与输入模式，原 `Shift` 组合、长按与语音行为保持不变。
+
+- [x] **T19: 修复 Windows 11 开始菜单/搜索框候选项被系统界面遮挡导致无法输入中文**
+  - **目标文件**：`rust/conime-ui/src/host_window.rs`、`rust/conime-ui/src/lib.rs`、`rust/conime-ui/src/candidate_window.rs`、`rust/conime-ui/src/virtual_keyboard.rs`、`rust/conime-ui/src/voice_capsule.rs`、`rust/conime-tsf-impl/src/lib.rs`
+  - **具体要求**：
+    - IME UI 窗口（候选窗、提交动画浮层、虚拟键盘、语音胶囊）通过动态解析 `user32.dll` 的 `GetWindowBand` / `CreateWindowInBand`，在宿主进程当前前台窗口相同的窗口 Band 中创建；普通桌面窗口或 API 不可用时回退 `CreateWindowExW`，不改变既有样式与交互。
+    - 宿主进程主动终止 TSF 组合时，若引擎仍有注音缓冲则保留缓冲与候选状态并标记组合不可用，后续定稿通过 `ITfInsertAtSelection` 直接插入文本；缓冲为空时保持原有重置行为。
+  - **验收标准**：`windows\build.ps1 -Test` 全部通过；重新构建安装后，在 Windows 11 开始菜单/任务栏搜索框输入注音时可见候选窗并可正常选字上屏，记事本等普通应用输入行为不变。

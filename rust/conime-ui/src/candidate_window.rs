@@ -11,6 +11,7 @@ use crate::animation::{
     blend_color, fill_settle, flight_path_progress, flight_scale_factor, highlight_move,
     popup_fade_factor, scale_phase_factor, selection_reveal, sweep_progress,
 };
+use crate::host_window::create_ime_window;
 use crate::layered::{apply_rounded_alpha, create_dib, present_layered};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -28,7 +29,7 @@ use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
+    DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW,
     UpdateLayeredWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
@@ -519,7 +520,7 @@ impl CandidateWindow {
                 return false;
             }
             let empty = wide_nul("");
-            self.hwnd = CreateWindowExW(
+            self.hwnd = create_ime_window(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
                 class_w.as_ptr(),
                 empty.as_ptr(),
@@ -548,7 +549,7 @@ impl CandidateWindow {
             owc.lpszClassName = overlay_class_w.as_ptr();
             let overlay_registered = RegisterClassExW(&owc);
             if overlay_registered != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS {
-                self.overlay_hwnd = CreateWindowExW(
+                self.overlay_hwnd = create_ime_window(
                     WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED,
                     overlay_class_w.as_ptr(),
                     empty.as_ptr(),

@@ -2,6 +2,7 @@
 
 pub mod animation;
 mod candidate_window;
+mod host_window;
 mod layered;
 mod virtual_keyboard;
 mod voice_capsule;

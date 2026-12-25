@@ -330,6 +330,7 @@ struct Inner {
     langbar_mgr: RawCom,
     context: RawCom,
     composition: RawCom,
+    composition_unavailable: bool,
     engine: Engine,
     window: CandidateWindow,
     keyboard: VirtualKeyboard,
@@ -374,6 +375,7 @@ impl Inner {
             langbar_mgr: ptr::null_mut(),
             context: ptr::null_mut(),
             composition: ptr::null_mut(),
+            composition_unavailable: false,
             engine: Engine::new(),
             window: CandidateWindow::new(),
             keyboard: VirtualKeyboard::new(),
@@ -1112,6 +1114,7 @@ impl Inner {
             return S_OK;
         }
         self.active = false;
+        self.composition_unavailable = false;
         self.mode_tracker.reset();
         unsafe {
             self.remove_langbar_item();
@@ -1740,6 +1743,7 @@ impl Inner {
             }
         }
         if context != self.context {
+            self.composition_unavailable = false;
             self.mode_tracker.reset();
             self.cancel_voice_session(true);
             self.commit_pending_edit();
@@ -1775,6 +1779,7 @@ impl Inner {
         if !context.is_null() {
             let changed = context != self.context;
             if changed {
+                self.composition_unavailable = false;
                 self.cancel_voice_session(true);
                 self.commit_pending_edit();
             }
@@ -1789,6 +1794,7 @@ impl Inner {
 
     fn on_pop_context(&mut self, context: RawCom) -> HRESULT {
         if !context.is_null() && context == self.context {
+            self.composition_unavailable = false;
             self.mode_tracker.reset();
             self.cancel_voice_session(true);
             self.commit_pending_edit();
@@ -1831,9 +1837,18 @@ impl Inner {
             self.commit_pending_edit();
             self.cancel_pending_long_press();
             self.badge_held_vk = 0;
-            self.engine.reset();
-            for key in self.eaten_keys.iter_mut() {
-                *key = false;
+            if self.engine.buffer().is_empty() {
+                self.engine.reset();
+                for key in self.eaten_keys.iter_mut() {
+                    *key = false;
+                }
+            } else {
+                // Restricted hosts (for example the Windows 11 search host)
+                // may end our composition right after it starts. Keeping the
+                // engine buffer lets the candidate window keep working and
+                // makes the eventual commit fall back to direct text insertion
+                // instead of silently dropping every key.
+                self.composition_unavailable = true;
             }
             self.update_candidate_window();
         }
@@ -2056,6 +2071,13 @@ impl Inner {
         has_buffer: bool,
     ) {
         if context.is_null() {
+            return;
+        }
+        if self.composition_unavailable {
+            if !commit_text.is_empty() {
+                self.insert_text_at_selection(context, ec, commit_text);
+            }
+            self.update_anchor(context, ec);
             return;
         }
         let had_composition = !self.composition.is_null();

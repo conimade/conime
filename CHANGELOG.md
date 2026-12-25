@@ -7,6 +7,11 @@
 - Windows：注音模式下单击 `Shift` 切换到英文直输模式，英文模式下再次单击 `Shift` 切回注音；仅无其他按键配合的独立 `Shift` 按下/松开触发切换，原有 `Shift+经纬数字` 选字、`Shift+Tab` 符号/候选、`Shift` 标点及长按行为保持不变。英文模式 26 个字母直接提交半角 ASCII（`Shift` 大写、`CapsLock` 生效），数字/标点/空格/退格/方向键与 `Ctrl`/`Alt` 快捷键透传，不进入组字、候选窗、虚拟键盘或长按面板。
 - Windows 语音：英文键盘模式下离线语音输入与中文模式保持一致，均固定按 `StartOptions.chinese=true` 进行中英文混说识别、中文标点风格清洗与简繁转换，定稿直接提交当前输入上下文；TSF 与托盘不再按输入模式切换语音语言或标点风格。
 
+### 修复（Windows 开始菜单 / 搜索框无法输入中文）
+
+- Windows：候选窗、提交动画浮层、虚拟键盘与语音胶囊改用 `GetWindowBand` / `CreateWindowInBand` 在宿主进程前台窗口相同的窗口 Band 中创建（不可用或普通桌面窗口时回退 `CreateWindowExW`），解决 Windows 11 开始菜单、任务栏搜索等高 Band 系统界面遮挡候选窗导致“无法输入中文”的问题；UI 仍在宿主进程内创建，无需额外后台渲染或提权。
+- Windows：当受限宿主（如开始菜单/搜索宿主）主动终止 TSF 组合时，保留引擎内的注音缓冲与候选状态，定稿时改用 `ITfInsertAtSelection` 直接插入文本，避免每次按键被重置导致中文无法累积上屏。
+
 ### 修复（Windows 系统托盘输入语言图标）
 
 - Windows：`conime_tsf.dll` 内嵌包含 16/20/24/32/40/48 像素的 `注` 品牌图标资源（构建时通过 Windows SDK `rc.exe` 编译进资源），TSF 注册补充 `GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT` 与 `GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT` 能力分类并在反注册时同步清理。修复系统仅保留简体中文、且仅安装 Conime 一个输入法时，Windows 托盘输入指示器不显示当前输入语言图标的问题；升级或重新运行安装脚本完成 TSF 注册后生效。
@@ -31,7 +36,7 @@
 ### 验证
 
 - `cargo test --manifest-path Cargo.toml -p conime-voice`：12 项单元测试 + 5 项集成测试全部通过（含新增 `preload_keeps_models_resident_and_first_start_reuses_them`，覆盖启动预加载、常驻复用与禁用释放）。
-- `windows\build.ps1 -Test`：Rust x64 Release 构建通过，全部工作区单元/集成测试、`engine_tests`（含 Shift 单击模式切换状态机与英文模式 26 字母大小写/透传/长按禁用用例）与 `com_smoke`（含 `conime_tsf.dll` 内嵌品牌图标与实现 DLL 中/英文状态图标资源加载及差异检查）通过。
+- `windows\build.ps1 -Test`：Rust x64 Release 构建通过，全部工作区单元/集成测试、`engine_tests`（含 Shift 单击模式切换状态机与英文模式 26 字母大小写/透传/长按禁用用例）与 `com_smoke`（含 `conime_tsf.dll` 内嵌品牌图标与实现 DLL 中/英文状态图标资源加载及差异检查）通过；本次开始菜单修复后重新构建并复跑全部测试通过。
 - Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 均通过（仅既有弃用警告）；Release APK 318,791,933 字节（约 304 MiB），检查确认 `assets/sherpa/*.onnx` 与 `conime_core.bin` 均以 stored（未压缩）方式打包。
 
 ## v1.2.5 — 2026-12-24
