@@ -23,10 +23,10 @@ class VoiceInputController(
     interface Listener {
         fun onListeningStarted()
         fun onLevel(level: Float)
-        fun onPartial(text: String)
-        fun onSegmentFinal(text: String)
+        fun onPartialResult(segmentId: Int, text: String)
+        fun onSegmentCommit(segmentId: Int, text: String)
         fun onProcessing(partial: String)
-        fun onFinal(text: String)
+        fun onFinalSessionComplete()
         fun onError(message: String)
         fun onPermissionRequired()
         fun onFinished()
@@ -37,12 +37,18 @@ class VoiceInputController(
     private var running = false
     private var stopping = false
     private var partial: String = ""
+    private var partialSegmentId: Int = -1
+    private var segmentCursor: Int = 0
+    private var lastCommittedSegmentId: Int = -1
     private var anySegment = false
 
     private val safetyTimeout = Runnable {
         if (running && stopping) {
             when {
-                partial.isNotBlank() -> finishWithResult(partial)
+                partial.isNotBlank() -> {
+                    listener.onSegmentCommit(partialSegmentId.coerceAtLeast(0), partial.trim())
+                    finishSilently()
+                }
                 anySegment -> finishSilently()
                 else -> finishWithError(context.getString(R.string.voice_no_match))
             }
@@ -89,6 +95,9 @@ class VoiceInputController(
         running = true
         stopping = false
         partial = ""
+        partialSegmentId = -1
+        segmentCursor = 0
+        lastCommittedSegmentId = -1
         anySegment = false
         listener.onListeningStarted()
 
@@ -114,6 +123,9 @@ class VoiceInputController(
         running = false
         stopping = false
         partial = ""
+        partialSegmentId = -1
+        segmentCursor = 0
+        lastCommittedSegmentId = -1
         anySegment = false
         local.cancel()
     }
@@ -130,21 +142,35 @@ class VoiceInputController(
 
     override fun onPartialResult(segmentId: Int, text: String) {
         if (!running) return
+        // Drop stale preview frames from an already finalized segment.
+        if (segmentId < segmentCursor) return
+        if (segmentId > segmentCursor) segmentCursor = segmentId
+        partialSegmentId = segmentId
         partial = text
-        if (!stopping) listener.onPartial(text)
+        if (!stopping) listener.onPartialResult(segmentId, text)
     }
 
     override fun onSegmentCommit(segmentId: Int, text: String) {
         if (!running) return
+        if (segmentId <= lastCommittedSegmentId) return
+        lastCommittedSegmentId = segmentId
+        segmentCursor = maxOf(segmentCursor, segmentId + 1)
+        partial = ""
+        partialSegmentId = -1
         if (text.isBlank()) return
         anySegment = true
-        partial = ""
-        listener.onSegmentFinal(text.trim())
+        // Even after release the tail segment must be delivered so it is not
+        // lost while the panel is in the processing state.
+        listener.onSegmentCommit(segmentId, text.trim())
     }
 
     override fun onFinalSessionComplete() {
         if (!running) return
-        finishSilently()
+        if (anySegment) {
+            finishSilently()
+        } else {
+            finishWithError(context.getString(R.string.voice_no_match))
+        }
     }
 
     override fun onError(message: String) {
@@ -155,23 +181,17 @@ class VoiceInputController(
         }
     }
 
-    private fun finishWithResult(text: String) {
-        if (!running) return
-        running = false
-        stopping = false
-        anySegment = false
-        clearTimeouts()
-        listener.onFinal(text.trim())
-        listener.onFinished()
-    }
-
     private fun finishSilently() {
         if (!running) return
         running = false
         stopping = false
         partial = ""
+        partialSegmentId = -1
+        segmentCursor = 0
+        lastCommittedSegmentId = -1
         anySegment = false
         clearTimeouts()
+        listener.onFinalSessionComplete()
         listener.onFinished()
     }
 
@@ -180,6 +200,9 @@ class VoiceInputController(
         running = false
         stopping = false
         partial = ""
+        partialSegmentId = -1
+        segmentCursor = 0
+        lastCommittedSegmentId = -1
         anySegment = false
         clearTimeouts()
         listener.onError(message)

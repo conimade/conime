@@ -544,7 +544,7 @@
     3. 若队列待处理任务超过 `2` 个，触发降级保护，直接使用流式兜底文本触发定稿回调，防止低端机 OOM 或卡顿。
   - **验收标准**：Android Studio / Gradle 编译通过，Logcat 无并发操作同一 `OnlineStream` 的原生崩溃。
 
-- [ ] **V13：新增分段定稿回调接口与 `VoiceInputController.kt` 状态机适配**
+- [x] **V13：新增分段定稿回调接口与 `VoiceInputController.kt` 状态机适配**
   - **目标文件**：`app/src/main/java/com/conime/ime/voice/VoiceInputController.kt`
   - **具体动作**：
     1. 在语音监听器接口中区分：

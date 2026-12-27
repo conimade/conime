@@ -857,7 +857,7 @@ class ConimeImeService : InputMethodService(),
         }
     }
 
-    override fun onPartial(text: String) {
+    override fun onPartialResult(segmentId: Int, text: String) {
         voicePartial = text
         val target = ic
         if (target != null) {
@@ -885,7 +885,7 @@ class ConimeImeService : InputMethodService(),
         }
     }
 
-    override fun onSegmentFinal(text: String) {
+    override fun onSegmentCommit(segmentId: Int, text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         voicePartial = ""
@@ -899,20 +899,10 @@ class ConimeImeService : InputMethodService(),
         if (::host.isInitialized) host.setVoiceState(VoiceUiState.Processing(partial))
     }
 
-    override fun onFinal(text: String) {
+    override fun onFinalSessionComplete() {
         voiceBusy = false
         voiceListening = false
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) {
-            // Empty final text after at least one committed segment is a
-            // successful dictation; only uncommitted silence is an error and
-            // arrives through onError instead.
-            clearVoiceComposing()
-            if (::host.isInitialized) host.setVoiceState(VoiceUiState.Idle)
-            refreshCandidateBar()
-            return
-        }
-        commitVoiceText(trimmed)
+        clearVoiceComposing()
         if (::host.isInitialized) host.setVoiceState(VoiceUiState.Idle)
         refreshCandidateBar()
     }
