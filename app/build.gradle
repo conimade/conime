@@ -62,6 +62,7 @@ android {
 dependencies {
     // Fully offline speech recognition (Apache-2.0), bundled as a local AAR.
     implementation files('libs/sherpa-onnx.aar')
+    testImplementation 'junit:junit:4.13.2'
 }
 
 def rustTarget = 'aarch64-linux-android'

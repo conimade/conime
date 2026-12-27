@@ -524,7 +524,7 @@
 
 ## 阶段四：Android 端流式分段定稿架构重构
 
-- [ ] **V11：抽取 Android 端音频切分accumulator `AudioSegmenter.kt`**
+- [x] **V11：抽取 Android 端音频切分accumulator `AudioSegmenter.kt`**
   - **目标文件**：`app/src/main/java/com/conime/ime/voice/AudioSegmenter.kt`（新建）
   - **具体动作**：
     1. 将原先散落在 `LocalSpeechRecognizer.kt` 中的停顿计时逻辑抽离为独立类，对齐阶段一的切分参数：
