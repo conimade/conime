@@ -135,6 +135,45 @@ class AudioSegmenterTest {
     }
 
     @Test
+    fun sixtySecondContinuousStreamStaysBounded() {
+        val segmenter = AudioSegmenter()
+        val frame = sine(frameLen)
+        val chunks = ArrayList<AudioSegmenter.AudioChunk>()
+        var maxPending = 0
+        repeat(60_000 / AudioSegmenter.FRAME_MS) {
+            segmenter.pushFrame(frame, 1f)?.let { chunks.add(it) }
+            maxPending = maxOf(maxPending, segmenter.pendingLengthSamples)
+        }
+        segmenter.flushSessionStop()?.let { chunks.add(it) }
+        assertTrue("chunks=${chunks.size}", chunks.size in 6..7)
+        assertTrue("maxPending=$maxPending", maxPending <= 10_500 * sampleRate / 1000 + frameLen)
+        assertTrue(chunks.dropLast(1).all { it.isForcedCut })
+        assertEquals(AudioSegmenter.FlushReason.SESSION_STOP, chunks.last().reason)
+        assertEquals(0, segmenter.pendingLengthSamples)
+    }
+
+    @Test
+    fun fiveShortSentencesSplitOnNaturalPauses() {
+        val segmenter = AudioSegmenter()
+        val speech = sine(frameLen)
+        val silence = FloatArray(frameLen)
+        val chunks = ArrayList<AudioSegmenter.AudioChunk>()
+        repeat(5) {
+            repeat(3_000 / AudioSegmenter.FRAME_MS) {
+                segmenter.pushFrame(speech, 0.9f)?.let { c -> chunks.add(c) }
+            }
+            repeat(800 / AudioSegmenter.FRAME_MS) {
+                segmenter.pushFrame(silence, 0f)?.let { c -> chunks.add(c) }
+            }
+        }
+        segmenter.flushSessionStop()?.let { chunks.add(it) }
+        assertEquals(5, chunks.size)
+        assertTrue(chunks.all { it.reason == AudioSegmenter.FlushReason.VAD_PAUSE })
+        assertTrue(chunks.all { !it.isForcedCut })
+        assertTrue(chunks.all { it.durationMs in 2_900..3_100 })
+    }
+
+    @Test
     fun sessionFuseStopsAcceptingAfterLimit() {
         val segmenter = AudioSegmenter()
         segmenter.setMaxSessionMs(1_000L)
