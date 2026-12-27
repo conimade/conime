@@ -880,7 +880,7 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
     );
     (*app).voice_enabled_check = add(
         "BUTTON",
-        "启用本地离线语音输入（按住说话，松开上屏）",
+        "启用本地离线语音输入（长按快捷键 3 秒开始，再按一次结束）",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         IDC_VOICE_ENABLED,
         30,
@@ -888,7 +888,7 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
         420,
         22,
     );
-    add("STATIC", "按住说话快捷键：", SS_LEFT as u32, 0, 30, 582, 120, 18);
+    add("STATIC", "语音输入快捷键：", SS_LEFT as u32, 0, 30, 582, 120, 18);
     (*app).voice_hotkey_combo = add(
         "COMBOBOX",
         "",

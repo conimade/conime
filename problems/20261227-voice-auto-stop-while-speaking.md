@@ -60,3 +60,13 @@
 - `ConimeImeService.kt`：新增 `voiceStreamHint` 在分段定稿间保留最近一次流式文本作为气泡提示；旧片段 `commitText` 完成后若存在更新片段的预览则立即 `setComposingText` 恢复，最终上屏仍以 SenseVoice 定稿文本为准。
 ### 验证
 - `.\gradlew.bat assembleDebug`：BUILD SUCCESSFUL，已 `adb install -r` 安装真机。
+
+## Windows 端同步修复（2026-12-27）：免手持长录音与持续流式提示
+### 交互与问题
+- Windows 原本按住语音快捷键开始、松开立即结束，不符合 Android 的免手持长录音交互；且分段 `SegmentCommit` 会清空流式预览，旧段定稿可能覆盖已经到达的新段预览，导致流式识别文本消失。
+### 修复
+- `conime-tray` 全局键盘钩子：按下热键进入 3 秒等待，未满 3 秒松开则取消；满 3 秒发送 Start 进入免手持录音并忽略后续松开与自动连发；录音中再次短按发送 FlushAndStop 排空剩余片段并结束。
+- `conime-tsf-impl` 兜底键盘路径：同样实现 3 秒长按计时、未满 3 秒松开取消、满 3 秒开始后松开不停止、再次短按结束；新增 `voice_stream_hint` 在分段定稿间保留最近一次流式文本作为胶囊提示，旧段提交时若更新段 `Partial` 已到达则提交后立即恢复其虚线 Composition 预览，最终上屏仍以 SenseVoice 定稿为准。
+- `conime-settings` 与文档同步更新为长按 3 秒开始、再按一次结束的描述。
+### 验证
+- `cargo build -p conime-tsf-impl -p conime-tray -p conime-settings`：编译通过无警告。
