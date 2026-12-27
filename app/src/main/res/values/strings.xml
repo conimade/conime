@@ -5,8 +5,8 @@
     <string name="subtype_zhuyin">中文（注音）</string>
     <string name="subtype_english">English (US)</string>
 
-    <string name="hint_zhuyin">长按空格键说中文</string>
-    <string name="hint_english">Hold space to talk</string>
+    <string name="hint_zhuyin">长按空格 3 秒开始语音输入</string>
+    <string name="hint_english">Hold space 3s to talk</string>
     <string name="hint_zhuyin_no_voice">点注音符号输入中文</string>
     <string name="hint_english_no_voice">Type in English</string>
     <string name="symbol_page_hint">%1$s %2$d/%3$d · 左右滑动翻页</string>
@@ -18,11 +18,11 @@
 
     <string name="voice_listening">正在聆听…</string>
     <string name="voice_listening_committed">正在聆听…（已上屏 %1$d 字）</string>
-    <string name="voice_hold_hint">松开结束</string>
+    <string name="voice_hold_hint">再点一次空格结束</string>
     <string name="voice_processing">识别中…</string>
     <string name="voice_no_service">此设备没有可用的语音识别服务</string>
     <string name="voice_permission_needed">需要麦克风权限才能使用语音输入</string>
-    <string name="voice_too_short">请按住空格键说话</string>
+    <string name="voice_too_short">请长按空格 3 秒开始语音输入</string>
     <string name="voice_no_match">没有听清，请再说一次</string>
     <string name="voice_network">网络异常，请检查网络连接</string>
     <string name="voice_busy">语音识别服务正忙，请稍后再试</string>
@@ -30,7 +30,7 @@
     <string name="voice_local_failed">本地语音模型加载失败，暂时无法使用语音输入</string>
 
     <string name="mic_permission_title">允许 Conime 使用麦克风</string>
-    <string name="mic_permission_message">语音输入需要录音权限。按住空格键开始录音，松开后自动识别并输入文字。</string>
+    <string name="mic_permission_message">语音输入需要录音权限。长按空格 3 秒进入长录音模式，松手后可继续说，再点一次空格结束并输入文字。</string>
     <string name="mic_permission_granted">麦克风权限已开启</string>
     <string name="mic_permission_denied">未获得麦克风权限，语音输入不可用</string>
     <string name="mic_permission_settings_hint">如果系统不再询问，请在「设置 → 应用 → Conime 输入法 → 权限」中手动开启麦克风权限。</string>
@@ -38,7 +38,7 @@
     <string name="cancel">取消</string>
 
     <string name="settings_title">Conime 输入法</string>
-    <string name="settings_subtitle">注音 · 英文 · 按住说话</string>
+    <string name="settings_subtitle">注音 · 英文 · 长按说话</string>
     <string name="settings_enable_title">启用输入法</string>
     <string name="settings_enable_desc">在系统设置中打开 Conime 输入法的开关</string>
     <string name="settings_enable_button">打开系统设置</string>
@@ -46,7 +46,7 @@
     <string name="settings_switch_desc">切换当前正在使用的键盘</string>
     <string name="settings_switch_button">选择输入法</string>
     <string name="settings_mic_title">麦克风权限</string>
-    <string name="settings_mic_granted">已授权，按住空格键即可说话</string>
+    <string name="settings_mic_granted">已授权，长按空格 3 秒即可开始说话</string>
     <string name="settings_mic_denied">未授权，语音输入不可用</string>
     <string name="settings_mic_button">授权麦克风</string>
     <string name="settings_script_title">中文简繁模式</string>
@@ -61,13 +61,13 @@
     <string name="settings_height_short">较矮</string>
     <string name="settings_height_tall">较高</string>
     <string name="settings_voice_title">语音识别</string>
-    <string name="settings_voice_desc">语音识别完全在本机离线运行，不会上传录音。中文键盘只识别中文，英文键盘只识别英文，其他语言会自动忽略。按住空格键说话时实时上屏，停顿或松手后由本地大模型重新识别并自动添加标点。键盘收起后会自动释放模型内存。</string>
+    <string name="settings_voice_desc">语音识别完全在本机离线运行，不会上传录音。中文键盘只识别中文，英文键盘只识别英文，其他语言会自动忽略。长按空格 3 秒进入长录音模式，松手后可继续说，停顿或满 10 秒会自动分段定稿，再点一次空格结束；本地大模型会重新识别并自动添加标点。键盘收起后会自动释放模型内存。</string>
     <string name="settings_voice_toggle">启用语音输入</string>
     <string name="settings_voice_toggle_desc">默认关闭。关闭时不加载本地语音模型，只保留注音与英文键盘，最省内存和电量；开启后才在键盘出现时后台加载模型。</string>
     <string name="settings_mic_voice_off">语音输入已关闭，无需麦克风权限</string>
     <string name="settings_test_hint_voice_off">点这里试用注音输入</string>
     <string name="settings_test_title">试用键盘</string>
-    <string name="settings_test_hint">点这里，然后长按空格键说话</string>
+    <string name="settings_test_hint">点这里，然后长按空格 3 秒说话</string>
     <string name="settings_version">版本 v%1$s</string>
     <string name="settings_footer">注音候选数据来自 CC-CEDICT，字符频率来自 Rime essay 语料。</string>
     <string name="ime_not_enabled">请先启用 Conime 输入法</string>
