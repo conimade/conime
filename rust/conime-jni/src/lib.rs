@@ -309,3 +309,25 @@ pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeCleanVoiceText
     let units: Vec<u16> = cleaned.encode_utf16().collect();
     new_jstring(&env, &units)
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeCleanVoiceSegment<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    text: JString<'local>,
+    chinese: jboolean,
+    is_forced_cut: jboolean,
+) -> jstring {
+    let cleaned = catch_unwind(AssertUnwindSafe(|| {
+        let units = jstring_to_utf16(&env, &text);
+        let input = String::from_utf16_lossy(&units);
+        conime_core::clean_voice_segment(
+            &input,
+            chinese != JNI_FALSE,
+            is_forced_cut != JNI_FALSE,
+        )
+    }))
+    .unwrap_or_default();
+    let units: Vec<u16> = cleaned.encode_utf16().collect();
+    new_jstring(&env, &units)
+}

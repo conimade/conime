@@ -133,6 +133,16 @@ internal object NativeCore {
         }
     }
 
+    /** Clean one committed voice segment; forced cuts drop trailing sentence punctuation. */
+    fun cleanVoiceSegment(text: String, chinese: Boolean, isForcedCut: Boolean): String {
+        if (text.isEmpty() || !loadLibrary()) return text
+        return try {
+            nativeCleanVoiceSegment(text, chinese, isForcedCut) ?: text
+        } catch (_: Throwable) {
+            text
+        }
+    }
+
     private external fun nativeCreate(buffer: ByteBuffer): Long
     private external fun nativeDestroy(handle: Long)
     private external fun nativeCandidates(handle: Long, prefix: String, traditional: Boolean): IntArray?
@@ -145,6 +155,7 @@ internal object NativeCore {
     private external fun nativeLearn(handle: Long, buffer: String, codePoint: Int)
     private external fun nativeSetLearningEnabled(handle: Long, enabled: Boolean)
     private external fun nativeCleanVoiceText(text: String, chinese: Boolean): String?
+    private external fun nativeCleanVoiceSegment(text: String, chinese: Boolean, isForcedCut: Boolean): String?
 
     private val EMPTY = IntArray(0)
 

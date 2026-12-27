@@ -369,7 +369,46 @@ fn ascii_punct_allows_space_after(c: char) -> bool {
     matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '%')
 }
 
-fn clean_punctuation(tokens: Vec<Token>, chinese_style: bool) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrailingPolicy {
+    /// Whole utterance / session final: drop trailing commas and non-emphatic
+    /// periods as before.
+    Final,
+    /// Segment closed by a natural pause: keep sentence-ending punctuation so
+    /// concatenated segments remain properly punctuated.
+    SegmentNatural,
+    /// Segment force-cut at the 10 s soft/hard limit: strip all sentence-ending
+    /// punctuation but preserve commas so a half-finished sentence is not
+    /// artificially terminated.
+    ForcedCut,
+}
+
+fn is_sentence_terminal(c: char) -> bool {
+    matches!(c, '。' | '！' | '？' | '.' | '!' | '?')
+}
+
+fn strip_terminal_sentence_punctuation(text: &str) -> String {
+    let mut out = text.trim_end().to_string();
+    loop {
+        let before = out.len();
+        if let Some(ch) = out.chars().last() {
+            if is_sentence_terminal(ch) {
+                out.pop();
+            }
+        }
+        out.truncate(out.trim_end().len());
+        if out.len() == before {
+            break;
+        }
+    }
+    out
+}
+
+fn clean_punctuation(
+    tokens: Vec<Token>,
+    chinese_style: bool,
+    trailing: TrailingPolicy,
+) -> String {
     // Merge adjacent clause punctuation.  A terminal mark replaces a comma
     // before it; duplicates collapse, with Chinese style preferring ?/! over
     // a preceding full stop.
@@ -433,10 +472,22 @@ fn clean_punctuation(tokens: Vec<Token>, chinese_style: bool) -> String {
         }
         if index > last_word {
             if let Token::Punct(punct) = token {
-                let strip = if chinese_style {
-                    is_clause_punct(punct) && !is_strong_end(punct)
-                } else {
-                    is_pause_punct(punct)
+                let strip = match trailing {
+                    TrailingPolicy::Final => {
+                        if chinese_style {
+                            is_clause_punct(punct) && !is_strong_end(punct)
+                        } else {
+                            is_pause_punct(punct)
+                        }
+                    }
+                    TrailingPolicy::SegmentNatural => {
+                        if chinese_style {
+                            is_clause_punct(punct) && !is_sentence_end(punct)
+                        } else {
+                            is_pause_punct(punct)
+                        }
+                    }
+                    TrailingPolicy::ForcedCut => is_sentence_terminal(punct),
                 };
                 if strip {
                     continue;
@@ -517,10 +568,15 @@ fn clean_punctuation(tokens: Vec<Token>, chinese_style: bool) -> String {
     out.trim().to_string()
 }
 
-fn clean_tokens(tokens: Vec<Token>, chinese_style: bool) -> String {
+fn clean_tokens(tokens: Vec<Token>, chinese_style: bool, trailing: TrailingPolicy) -> String {
     let tokens = remove_fillers(tokens);
     let tokens = fold_stutters(tokens);
-    clean_punctuation(tokens, chinese_style)
+    let cleaned = clean_punctuation(tokens, chinese_style, trailing);
+    if trailing == TrailingPolicy::ForcedCut {
+        strip_terminal_sentence_punctuation(&cleaned)
+    } else {
+        cleaned
+    }
 }
 
 /// Clean dictation output.  Both modes accept mixed Chinese and English; the
@@ -530,7 +586,26 @@ pub fn clean_voice_text(raw: &str, chinese: bool) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    clean_tokens(tokenize(raw, chinese), chinese)
+    clean_tokens(tokenize(raw, chinese), chinese, TrailingPolicy::Final)
+}
+
+/// Clean one committed voice segment.
+///
+/// * `is_forced_cut == false` (natural VAD pause): keep sentence-ending
+///   punctuation so consecutive segments join naturally.
+/// * `is_forced_cut == true` (10 s soft/hard limit): additionally strip
+///   trailing sentence-ending punctuation (`。！？.!?`), keeping commas or no
+///   punctuation so a mid-sentence cut is not turned into a hard stop.
+pub fn clean_voice_segment(raw: &str, chinese: bool, is_forced_cut: bool) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let policy = if is_forced_cut {
+        TrailingPolicy::ForcedCut
+    } else {
+        TrailingPolicy::SegmentNatural
+    };
+    clean_tokens(tokenize(raw, chinese), chinese, policy)
 }
 
 #[cfg(test)]
@@ -621,6 +696,27 @@ mod tests {
         assert_eq!(zh("帮我发一个PDF文件，可以吗？"), "帮我发一个 PDF 文件，可以吗？");
         assert_eq!(zh("请回复OK，谢谢。"), "请回复 OK，谢谢");
         assert_eq!(zh("Um, 今天去Apple Store."), "今天去 Apple Store");
+    }
+
+    #[test]
+    fn segment_natural_pause_keeps_sentence_punctuation() {
+        assert_eq!(clean_voice_segment("你好。", true, false), "你好。");
+        assert_eq!(clean_voice_segment("你好！", true, false), "你好！");
+        assert_eq!(clean_voice_segment("真的吗？", true, false), "真的吗？");
+        assert_eq!(clean_voice_segment("Hello world.", false, false), "Hello world.");
+        assert_eq!(clean_voice_segment("嗯，今天天气很好。", true, false), "今天天气很好。");
+    }
+
+    #[test]
+    fn segment_forced_cut_strips_terminal_sentence_punctuation() {
+        assert_eq!(clean_voice_segment("你好。", true, true), "你好");
+        assert_eq!(clean_voice_segment("你好！", true, true), "你好");
+        assert_eq!(clean_voice_segment("真的吗？？", true, true), "真的吗");
+        assert_eq!(clean_voice_segment("Hello world.", false, true), "Hello world");
+        assert_eq!(clean_voice_segment("Hello world!", false, true), "Hello world");
+        assert_eq!(clean_voice_segment("我想说的是，", true, true), "我想说的是，");
+        assert_eq!(clean_voice_segment("我想说的是，。", true, true), "我想说的是，");
+        assert_eq!(clean_voice_segment("没有标点", true, true), "没有标点");
     }
 
     #[test]
