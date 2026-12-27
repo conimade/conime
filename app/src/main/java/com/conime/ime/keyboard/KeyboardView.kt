@@ -670,9 +670,8 @@ class KeyboardView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                if (voiceCaptured) {
-                    activeSlot?.let { listener?.onLongPressEnd(it.key) }
-                }
+                // Voice long-press is hands-free: losing this touch must not stop
+                // the recording. The user ends it with a follow-up tap on space.
                 cancelPress()
                 peeking = false
                 animateSlideBack()
@@ -701,7 +700,12 @@ class KeyboardView(context: Context) : View(context) {
     private fun scheduleLongPress(slot: Slot) {
         val key = slot.key
         if (key.longPress == LongPressAction.NONE && !key.repeatOnLongPress) return
-        handler.postDelayed(longPressRunnable, 360L)
+        val delay = if (key.longPress == LongPressAction.VOICE) {
+            VOICE_LONG_PRESS_DELAY_MS
+        } else {
+            360L
+        }
+        handler.postDelayed(longPressRunnable, delay)
     }
 
     private fun startLongPress() {
@@ -724,9 +728,9 @@ class KeyboardView(context: Context) : View(context) {
         handler.removeCallbacks(repeatRunnable)
         val pressed = activeSlot
         when {
-            voiceCaptured -> {
-                listener?.onLongPressEnd(pressed?.key ?: upSlot?.key ?: Key("empty"))
-            }
+            // Releasing the finger after the 3s voice long-press keeps the
+            // hands-free session running; a later short tap on space ends it.
+            voiceCaptured -> Unit
             longPressFired -> Unit
             else -> {
                 val target = upSlot ?: pressed
@@ -768,5 +772,9 @@ class KeyboardView(context: Context) : View(context) {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         setWillNotDraw(false)
+    }
+
+    private companion object {
+        const val VOICE_LONG_PRESS_DELAY_MS = 3_000L
     }
 }

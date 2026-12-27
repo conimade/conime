@@ -34,3 +34,18 @@
   1. 长按空格持续说话超过 60 秒，确认录音面板保持“正在聆听…（已上屏 N 字）”，松手后才进入识别并结束。
   2. 长按后 200 ms 内松开，仍提示“说话时间太短”并取消。
   3. 分段上屏后点击其他应用使输入框失焦，确认录音取消且不向新窗口误上屏。
+
+## 追加修复（2026-12-27）：改为“3 秒长按进入免手持长录音，再点空格结束”
+
+### 进一步定位
+- 真机安装诊断日志版本后再次复现，`adb logcat` 显示 `onLongPressEnd` 与系统触摸 `ACTION_UP` 同一毫秒发生（`NoBackGesture: End gesture ACTION_UP ... x=591 y=2074`，录音仅持续 6.78 秒），并非应用定时器或识别线程主动停止。
+- 原设计是“按住空格说话、松手结束”，录音生命周期完全绑定在单指持续触摸上；手指轻微滑离/抬起、系统手势或多点触摸抖动都会立刻触发 `ACTION_UP`/`ACTION_CANCEL`，导致用户感觉“说着就自动停了”。
+
+### 修改方案
+1. `KeyboardView.kt`：`LongPressAction.VOICE` 的长按触发阈值从 360 ms 调整为 **3 秒**；触发后 `voiceCaptured` 状态下松手不再调用 `onLongPressEnd`，`ACTION_CANCEL` 也不再结束录音。
+2. `ConimeImeService.kt`：`onLongPressEnd` 不再停止语音；录音中（`voiceBusy && voiceListening`）短按空格通过 `onKey` 调用 `endVoice("toggleTap")` 正常收尾并上屏全部剩余片段。
+3. 仍保留 `VoicePanel` 麦克风按钮的按住说话回调，以及失焦/隐藏键盘时的取消逻辑。
+
+### 验证
+- `.\gradlew.bat assembleDebug`：BUILD SUCCESSFUL，已 `adb install -r` 安装到真机（保留数据）。
+- 预期交互：按住空格 3 秒听到触感/浮层出现后即可松手，之后可一直说话（后台按 VAD/10 秒滑窗持续分段上屏）；再短按一次空格即可结束并提交最后一段。

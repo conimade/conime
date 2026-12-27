@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
+import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -147,21 +148,24 @@ class ConimeImeService : InputMethodService(),
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
-        cancelVoiceSession()
+        Log.i(VOICE_LOG, "onFinishInputView finishing=$finishingInput")
+        cancelVoiceSession("onFinishInputView")
         voice?.stopPreRoll()
         resetComposingState()
         super.onFinishInputView(finishingInput)
     }
 
     override fun onFinishInput() {
-        cancelVoiceSession()
+        Log.i(VOICE_LOG, "onFinishInput")
+        cancelVoiceSession("onFinishInput")
         voice?.stopPreRoll()
         resetComposingState()
         super.onFinishInput()
     }
 
     override fun onWindowHidden() {
-        cancelVoiceSession()
+        Log.i(VOICE_LOG, "onWindowHidden")
+        cancelVoiceSession("onWindowHidden")
         voice?.stopPreRoll()
         super.onWindowHidden()
     }
@@ -240,7 +244,16 @@ class ConimeImeService : InputMethodService(),
     // ------------------------------------------------------------------ input
 
     override fun onKey(key: Key) {
-        if (voiceBusy || key.action == KeyAction.NONE) return
+        if (voiceBusy) {
+            // Hands-free long recording: one short tap on space ends the
+            // session and commits everything still in the queue.
+            if (voiceListening && key.action == KeyAction.SPACE) {
+                Log.i(VOICE_LOG, "tap space to stop hands-free voice")
+                endVoice("toggleTap")
+            }
+            return
+        }
+        if (key.action == KeyAction.NONE) return
         playClick()
         when (key.action) {
             KeyAction.INSERT -> when (mode) {
@@ -314,7 +327,11 @@ class ConimeImeService : InputMethodService(),
     }
 
     override fun onLongPressEnd(key: Key) {
-        if (key.longPress == LongPressAction.VOICE) endVoice()
+        // Voice long-press is hands-free now; releasing the finger keeps
+        // listening. Stopping is handled by onKey (short tap on space).
+        if (key.longPress == LongPressAction.VOICE) {
+            Log.i(VOICE_LOG, "onLongPressEnd ignored (hands-free) key=${key.id}")
+        }
     }
 
     override fun onCandidate(index: Int) {
@@ -367,7 +384,7 @@ class ConimeImeService : InputMethodService(),
     }
 
     override fun onVoiceHoldEnd() {
-        endVoice()
+        endVoice("voiceHoldEnd")
     }
 
     // ---------------------------------------------------------------- zhuyin
@@ -778,6 +795,7 @@ class ConimeImeService : InputMethodService(),
             else -> returnMode == Mode.ZHUYIN
         }
         val tag = VoiceInputController.languageTagFor(chinese, scriptMode.outputTraditional)
+        Log.i(VOICE_LOG, "beginVoice tag=$tag")
         voiceBusy = true
         voiceListening = true
         voiceStartTime = SystemClock.elapsedRealtime()
@@ -793,10 +811,11 @@ class ConimeImeService : InputMethodService(),
         }
     }
 
-    private fun endVoice() {
+    private fun endVoice(reason: String) {
         if (!voiceListening) return
         voiceListening = false
         val held = SystemClock.elapsedRealtime() - voiceStartTime
+        Log.i(VOICE_LOG, "endVoice reason=$reason held=${held}ms")
         if (held < VOICE_MIN_HOLD_MS) {
             voice?.cancel()
             voiceBusy = false
@@ -806,7 +825,8 @@ class ConimeImeService : InputMethodService(),
         voice?.stop()
     }
 
-    private fun cancelVoiceSession() {
+    private fun cancelVoiceSession(reason: String = "settingsOrDestroy") {
+        Log.i(VOICE_LOG, "cancelVoiceSession reason=$reason busy=$voiceBusy listening=$voiceListening")
         if (!voiceBusy && !voiceListening) {
             clearVoiceComposing()
             if (::host.isInitialized) host.setVoiceState(VoiceUiState.Idle)
@@ -939,6 +959,7 @@ class ConimeImeService : InputMethodService(),
     }
 
     override fun onFinalSessionComplete() {
+        Log.i(VOICE_LOG, "onFinalSessionComplete committed=$voiceCommittedChars")
         voiceBusy = false
         voiceListening = false
         voicePartial = ""
@@ -950,6 +971,7 @@ class ConimeImeService : InputMethodService(),
     }
 
     override fun onError(message: String) {
+        Log.i(VOICE_LOG, "onError message=$message")
         voiceBusy = false
         voiceListening = false
         clearVoiceComposing()
@@ -962,6 +984,7 @@ class ConimeImeService : InputMethodService(),
     }
 
     override fun onFinished() {
+        Log.i(VOICE_LOG, "onFinished busy=$voiceBusy listening=$voiceListening")
         voiceBusy = false
         voiceListening = false
         if (::host.isInitialized) {
@@ -988,5 +1011,6 @@ class ConimeImeService : InputMethodService(),
     private companion object {
         const val PREF_VOICE_INPUT = "voice_input"
         const val VOICE_MIN_HOLD_MS = 250L
+        const val VOICE_LOG = "ConimeVoiceDiag"
     }
 }
