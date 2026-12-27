@@ -101,6 +101,13 @@ impl DaemonSender {
         self.send_command(Command::Stop)
     }
 
+    /// Flush the last in-progress segment and end the session. The engine
+    /// drains queued SenseVoice chunks, emits the remaining `SegmentCommit`
+    /// events and only then sends `Final` + `State(Idle)`.
+    pub fn flush_and_stop(&self) -> bool {
+        self.send_command(Command::Stop)
+    }
+
     pub fn cancel(&self) -> bool {
         self.send_command(Command::Cancel)
     }

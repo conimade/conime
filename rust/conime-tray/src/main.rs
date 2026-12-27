@@ -159,7 +159,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
                 if is_up {
                     state.held.store(false, Ordering::SeqCst);
-                    state.sender.stop();
+                    // Flush and stop: the engine drains queued chunks and
+                    // emits SegmentCommit events before Final/Idle.
+                    state.sender.flush_and_stop();
                     return 1;
                 }
             }
