@@ -574,7 +574,7 @@
 
 ## 阶段五：双端全量回归测试与文档同步
 
-- [ ] **V16：补充 Android 端调试自测用例（`SelfTestActivity`）**
+- [x] **V16：补充 Android 端调试自测用例（`SelfTestActivity`）**
   - **目标文件**：`app/src/debug/java/com/conime/ime/SelfTestActivity.kt`
   - **具体动作**：
     1. 新增分段切分边界、强制切分去句号、简繁四模式下分段输出一致性的自动化断言测试。
