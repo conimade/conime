@@ -114,3 +114,15 @@
 - `.\gradlew.bat testDebugUnitTest`：BUILD SUCCESSFUL（`AudioSegmenterTest` 12 passed）；`assembleDebug` 通过并覆盖安装真机。
 - `windows\build.ps1 -Test`：全部通过（Rust 单测、`voice_daemon` 6 passed、`engine_tests`、`com_smoke`）。
 - Android 真机分段定稿实测通过（用户确认）。
+
+## 追加调整（2026-12-27）：双端改回「按住说话、松开结束」
+### 需求与原因
+- 用户明确要求改回经典长按说话交互：Windows 按住语音快捷键说话、松开结束；Android 长按空格说话、松开结束，不再使用「长按 1 秒进入免手持录音、再短按一次结束」的切换模式。
+### 修改方案
+1. `KeyboardView.kt`：移除 `VOICE_LONG_PRESS_DELAY_MS` 特化，语音长按阈值恢复与其他长按一致的 360 ms；`ACTION_UP` / `ACTION_CANCEL` 恢复调用 `onLongPressEnd`。
+2. `ConimeImeService.kt`：移除 `onKey` 中的 `toggleTap` 结束分支，`onLongPressEnd` 恢复调用 `endVoice()`；保留 `voiceStreamHint` 与分段定稿预览恢复逻辑。
+3. `rust/conime-tray/src/main.rs`：移除 1 秒等待定时器与 `pending`/`recording`/`key_down` 状态，恢复 `held` 标志：按下即 `Start`，松开即 `FlushAndStop`。
+4. `rust/conime-tsf-impl/src/lib.rs`：移除 `VOICE_HOTKEY_HOLD_TIMER_ID` 与 `voice_hotkey_pending`，恢复按下即 `start_voice_session`、松开即 `release_voice_hotkey`；保留 `voice_stream_hint` 与旧段提交时恢复新段 Composition 预览的处理。
+5. `conime-settings` 与 `strings.xml`、`README.md`、`windows/README.md`、`docs/windows-voice-architecture.md`、`CHANGELOG.md` 同步回「按住说话、松开上屏」文案。
+### 验证
+- 分段器、VAD 门禁、400 ms Overlap、边界去重、`SegmentCommit` 分段上屏与流式预览保持逻辑均不变。

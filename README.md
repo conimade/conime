@@ -16,7 +16,7 @@
 
 ## Windows 版（TSF）
 
-`windows/` 目录提供原生 Rust TSF 输入法 DLL，复用同一 Rust 字典核心（`rust/conime-core`）与 `conime_core.bin`，候选窗为 8×8 网格（每格右上角显示可配置颜色的经纬角标，横向经线 1–8、竖向纬线 1–8，支持 `Shift+数字` 按经纬角标选字，如 `Shift+16`；`Tab` / 方向键选择、`Space` 上屏、`-` / `=` 翻页、`Shift+Tab` 符号面板），并附带原生 Win32 设置界面（简繁四模式、候选字体选择、候选字大小 14–30 px、角标高亮色调节与可选紧贴候选窗同宽无缝拼接的虚拟键盘，按键循环高亮、`Backspace` 移除对应高亮与连线、候选窗隐藏或上屏后清空重置）和通知区域托盘图标（右键或候选窗右键打开设置），候选窗支持鼠标左键点字直接上屏；常用候选按使用次数自动排到前面。`conime_tsf.dll` 为稳定加载壳，输入逻辑位于版本化实现 DLL（`conime_tsf_impl_<hash>.dll`），更新实现并广播设置后可被已启动的宿主热重载；首次从旧单体 DLL 升级仍需重启旧宿主。TSF 注册只保留一个简体中文 Conime 语言配置（简繁输出在设置中切换，旧版繁体 0404 配置会自动清理）。运行 `windows\package_nsis.ps1` 可生成 `Conime-<version>-x64-setup.exe`（原生 x64 NSIS 安装包，支持覆盖升级、静默安装 `setup.exe /S` 与静默卸载 `uninstall.exe /S`；卸载时仅显式附加 `/PURGEDATA` 才清除用户数据，默认保留用户设置与学习数据；被占用文件改名让位并延迟到下次重启替换，不强制重启，可在安全模式下静默安装/卸载）。v1.2.5 起内置本地离线语音输入：默认长按右 Alt 1 秒（可在设置中改为右 Ctrl / F2 / F3）进入免手持长录音，松手继续、再短按一次结束，录音、VAD 与模型推理均在 `conime_tray.exe` 中运行，TSF 通过命名管道接收持续流式预览并写入 `ITfComposition`，按 VAD/10 秒滑窗分段提交定稿；录音/识别胶囊浮层跟随光标，失焦自动取消，设置页提供语音开关与快捷键选择并显示版本号 `v1.2.5`。Windows 版新增中英文输入模式：注音状态下单击 `Shift` 切到英文直输（26 个字母直接上屏、`Shift` 大写、`CapsLock` 生效），英文模式下再次单击 `Shift` 切回注音；`Shift+数字` 经纬选字与 `Shift+Tab` 等组合行为保持不变；英文模式下的语音输入与中文模式一致，均支持中英文混说；`conime_tsf.dll` 内嵌输入法图标并注册系统托盘支持分类，仅保留简体中文和 Conime 一个输入法时系统托盘仍显示当前输入语言图标；实现 DLL 额外内嵌中文/英文状态图标并注册 `GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT`，通过 `GUID_LBI_INPUTMODE` 语言栏项与 `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION` 随 `Shift` 单击同步切换系统托盘输入指示图标与中英文状态。构建、安装、NSIS 打包与按键说明见 [windows/README.md](windows/README.md)，语音架构见 [docs/windows-voice-architecture.md](docs/windows-voice-architecture.md)。Windows 版全部输入法浮层（候选窗、提交动画浮层、虚拟键盘、语音胶囊）均在注入宿主的实现 DLL 内通过 `BandAwareWindow` 按宿主窗口 Band 创建并支持跨 Band 自动重建，设置同时原子镜像到 `%APPDATA%\Conime\config\settings.ini`（并授予 AppContainer 只读权限），解决 Windows 11 开始菜单/搜索宿主无法读取 `HKCU` 而回退繁体候选的问题；`conime_tray.exe` 保持无语音 UI 的后台音频/ASR 守护进程。
+`windows/` 目录提供原生 Rust TSF 输入法 DLL，复用同一 Rust 字典核心（`rust/conime-core`）与 `conime_core.bin`，候选窗为 8×8 网格（每格右上角显示可配置颜色的经纬角标，横向经线 1–8、竖向纬线 1–8，支持 `Shift+数字` 按经纬角标选字，如 `Shift+16`；`Tab` / 方向键选择、`Space` 上屏、`-` / `=` 翻页、`Shift+Tab` 符号面板），并附带原生 Win32 设置界面（简繁四模式、候选字体选择、候选字大小 14–30 px、角标高亮色调节与可选紧贴候选窗同宽无缝拼接的虚拟键盘，按键循环高亮、`Backspace` 移除对应高亮与连线、候选窗隐藏或上屏后清空重置）和通知区域托盘图标（右键或候选窗右键打开设置），候选窗支持鼠标左键点字直接上屏；常用候选按使用次数自动排到前面。`conime_tsf.dll` 为稳定加载壳，输入逻辑位于版本化实现 DLL（`conime_tsf_impl_<hash>.dll`），更新实现并广播设置后可被已启动的宿主热重载；首次从旧单体 DLL 升级仍需重启旧宿主。TSF 注册只保留一个简体中文 Conime 语言配置（简繁输出在设置中切换，旧版繁体 0404 配置会自动清理）。运行 `windows\package_nsis.ps1` 可生成 `Conime-<version>-x64-setup.exe`（原生 x64 NSIS 安装包，支持覆盖升级、静默安装 `setup.exe /S` 与静默卸载 `uninstall.exe /S`；卸载时仅显式附加 `/PURGEDATA` 才清除用户数据，默认保留用户设置与学习数据；被占用文件改名让位并延迟到下次重启替换，不强制重启，可在安全模式下静默安装/卸载）。v1.2.5 起内置本地离线语音输入：默认按住右 Alt（可在设置中改为右 Ctrl / F2 / F3）说话、松开结束，录音、VAD 与模型推理均在 `conime_tray.exe` 中运行，TSF 通过命名管道接收持续流式预览并写入 `ITfComposition`，按 VAD/3 秒滑窗分段提交定稿；录音/识别胶囊浮层跟随光标，失焦自动取消，设置页提供语音开关与快捷键选择并显示版本号 `v1.2.5`。Windows 版新增中英文输入模式：注音状态下单击 `Shift` 切到英文直输（26 个字母直接上屏、`Shift` 大写、`CapsLock` 生效），英文模式下再次单击 `Shift` 切回注音；`Shift+数字` 经纬选字与 `Shift+Tab` 等组合行为保持不变；英文模式下的语音输入与中文模式一致，均支持中英文混说；`conime_tsf.dll` 内嵌输入法图标并注册系统托盘支持分类，仅保留简体中文和 Conime 一个输入法时系统托盘仍显示当前输入语言图标；实现 DLL 额外内嵌中文/英文状态图标并注册 `GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT`，通过 `GUID_LBI_INPUTMODE` 语言栏项与 `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION` 随 `Shift` 单击同步切换系统托盘输入指示图标与中英文状态。构建、安装、NSIS 打包与按键说明见 [windows/README.md](windows/README.md)，语音架构见 [docs/windows-voice-architecture.md](docs/windows-voice-architecture.md)。Windows 版全部输入法浮层（候选窗、提交动画浮层、虚拟键盘、语音胶囊）均在注入宿主的实现 DLL 内通过 `BandAwareWindow` 按宿主窗口 Band 创建并支持跨 Band 自动重建，设置同时原子镜像到 `%APPDATA%\Conime\config\settings.ini`（并授予 AppContainer 只读权限），解决 Windows 11 开始菜单/搜索宿主无法读取 `HKCU` 而回退繁体候选的问题；`conime_tray.exe` 保持无语音 UI 的后台音频/ASR 守护进程。
 
 ## 功能
 
@@ -87,7 +87,7 @@
 
 在设置页打开「启用语音输入」后：
 
-- 长按空格 1 秒进入免手持长录音，松手后继续录音，再短按一次空格结束并提交最后一段；开始时会补入最近 300 ms 的预卷音频，结束时再补采 300 ms 尾音，过快轻点（低于 250 ms）视为误触丢弃，避免吞首字或截断句尾。
+- 长按空格开始说话、松开即结束并提交最后一段；开始时会补入最近 300 ms 的预卷音频，结束时再补采 300 ms 尾音，过快轻点（低于 250 ms）视为误触丢弃，避免吞首字或截断句尾。
 - 录音期间流式模型把临时结果作为 composing 文本实时上屏；采用「VAD 自然停顿（700 ms）优先 + 3 秒滑窗自动分段」策略：检测到停顿或连续说话进入 2.7–3.0 秒窗口时立即在能量谷底切段，用内嵌 SenseVoice 串行队列重新识别该段、自动补标点并直接定稿上屏，随后流式预览从新段落重新开始，长语音不再等待整段结束。
 - 每段定稿前先由 Silero VAD 判断是否含有效人声，纯底噪不会触发误上屏；若没有有效语音则提示「没有听清，请再说一次」。VAD 只做门禁、不再裁剪片段首尾，3 秒强制切分保留切分点前 400 ms 音频作为下一段前缀重叠，并在提交时按上一段末尾去重合并，既避免边界丢字也避免重字；强制切分剥离句末终止标点（保留逗号），自然停顿则保留句末标点；SenseVoice 队列积压时自动降级为流式兜底文本，避免采集阻塞或内存上涨。
 - 中文与英文键盘都接受中文、英文及中英混说结果（日文假名、韩文等不支持的文字会被丢弃），键盘语言只影响标点与简繁风格；语音结果按识别内容原样保留语气词和重复词（不再剔除“嗯、额、like like”等），仅规范化标点、混排空格与简繁转换。
@@ -162,7 +162,7 @@ adb shell am start -n com.conime.ime/.SettingsActivity
 | 按声调键 | 替换当前音节尾调（无匹配时忽略） |
 | 输入新声母 | 自动提交上一音节首选字并开始新音节 |
 | 空格 | 有组字时提交首选；无组字时输入空格 |
-| 长按空格 1 秒 | 语音开启后进入免手持长录音，松手继续，再按一次结束并上屏 |
+| 长按空格 | 语音开启后按住说话、松开结束并上屏 |
 | 长按「，」 | 输入「。」 |
 | 长按 Shift | 锁定大写 |
 | 长按退格 | 连续删除 |

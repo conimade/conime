@@ -7,8 +7,6 @@ use std::mem::zeroed;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
-use std::time::Duration;
 
 use conime_config as config;
 use conime_config::{open_settings_app, to_wide, to_wide_nul};
@@ -62,21 +60,13 @@ static LAST_OPEN_TICK: AtomicU64 = AtomicU64::new(0);
 static VOICE_WORKING_SET_TUNED: AtomicBool = AtomicBool::new(false);
 static VOICE_HOOK_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
-const VOICE_HOTKEY_HOLD_MS: u64 = 1_000;
-
 struct VoiceHookState {
     sender: DaemonSender,
     ime_active: Arc<AtomicBool>,
     enabled: AtomicBool,
     hotkey_vk: AtomicU32,
-    /// Hotkey is physically held down (between an owned key-down and key-up).
-    key_down: AtomicBool,
-    /// Waiting for the 1-second hold delay before starting long recording.
-    pending: AtomicBool,
-    /// Hands-free long recording is active; the next fresh tap stops it.
-    recording: AtomicBool,
-    /// Generation counter used to cancel a pending hold timer.
-    hold_seq: AtomicU64,
+    /// Hotkey is held down; release stops and flushes the recording.
+    held: AtomicBool,
     companion_ctrl: AtomicBool,
     script_mode: Mutex<ScriptMode>,
 }
@@ -137,10 +127,7 @@ fn reload_voice_hook_settings(notify: bool) {
         state.sender.release_models();
     }
     if notify && (!enabled || previous_hotkey != hotkey) {
-        state.pending.store(false, Ordering::SeqCst);
-        state.recording.store(false, Ordering::SeqCst);
-        state.key_down.store(false, Ordering::SeqCst);
-        state.hold_seq.fetch_add(1, Ordering::SeqCst);
+        state.held.store(false, Ordering::SeqCst);
         state.companion_ctrl.store(false, Ordering::SeqCst);
         state.sender.cancel();
     }
@@ -163,83 +150,20 @@ unsafe extern "system" fn low_level_keyboard_proc(
             let configured = state.hotkey_vk.load(Ordering::SeqCst);
             let enabled = state.enabled.load(Ordering::SeqCst);
             let active = state.ime_active.load(Ordering::SeqCst);
-            let pending = state.pending.load(Ordering::SeqCst);
-            let recording = state.recording.load(Ordering::SeqCst);
-            let key_down = state.key_down.load(Ordering::SeqCst);
+            let held = state.held.load(Ordering::SeqCst);
 
             // Swallow repeats and the matching release once this hook owns the
             // press, even if the IME lost focus before the key was released.
-            if voice_hotkey_matches(configured, vk, extended) {
+            if held && voice_hotkey_matches(configured, vk, extended) {
                 if is_down {
-                    if pending || (recording && key_down) {
-                        // Auto-repeat while holding for the 1-second delay or
-                        // still holding after hands-free recording started.
-                        return 1;
-                    }
-                    if recording {
-                        // A fresh short tap while recording stops the session;
-                        // the engine drains queued chunks and emits
-                        // SegmentCommit before Final/Idle.
-                        state.key_down.store(true, Ordering::SeqCst);
-                        state.recording.store(false, Ordering::SeqCst);
-                        state.sender.flush_and_stop();
-                        return 1;
-                    }
-                    if key_down {
-                        return 1;
-                    }
-                    if active && enabled {
-                        state.key_down.store(true, Ordering::SeqCst);
-                        state.pending.store(true, Ordering::SeqCst);
-                        let seq = state.hold_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                        let hotkey = configured;
-                        thread::spawn(move || {
-                            thread::sleep(Duration::from_millis(VOICE_HOTKEY_HOLD_MS));
-                            let Some(state) = VOICE_HOOK.get() else {
-                                return;
-                            };
-                            if state.hold_seq.load(Ordering::SeqCst) != seq
-                                || !state.pending.load(Ordering::SeqCst)
-                                || !state.key_down.load(Ordering::SeqCst)
-                            {
-                                return;
-                            }
-                            state.pending.store(false, Ordering::SeqCst);
-                            if !state.enabled.load(Ordering::SeqCst)
-                                || state.hotkey_vk.load(Ordering::SeqCst) != hotkey
-                                || !state.ime_active.load(Ordering::SeqCst)
-                            {
-                                return;
-                            }
-                            let script_mode = *state
-                                .script_mode
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
-                            let options = StartOptions {
-                                chinese: true,
-                                script_mode,
-                            };
-                            if state.sender.start(options) {
-                                state.recording.store(true, Ordering::SeqCst);
-                            }
-                        });
-                        return 1;
-                    }
-                    return 0;
-                }
-                if is_up && (key_down || pending) {
-                    state.key_down.store(false, Ordering::SeqCst);
-                    if pending {
-                        state.pending.store(false, Ordering::SeqCst);
-                        state.hold_seq.fetch_add(1, Ordering::SeqCst);
-                    }
-                    // Release never stops an active hands-free session.
                     return 1;
                 }
                 if is_up {
-                    // The key-down was not owned by this hook (fallback path);
-                    // let TSF receive the release and finish its session.
-                    return 0;
+                    state.held.store(false, Ordering::SeqCst);
+                    // Flush and stop: the engine drains queued chunks and
+                    // emits SegmentCommit events before Final/Idle.
+                    state.sender.flush_and_stop();
+                    return 1;
                 }
             }
 
@@ -255,13 +179,35 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     }
                     return 1;
                 }
-                if is_down
-                    && (pending
-                        || recording
-                        || (active && enabled && right_alt_pressed()))
-                {
+                if is_down && (held || (active && enabled && right_alt_pressed())) {
                     state.companion_ctrl.store(true, Ordering::SeqCst);
                     return 1;
+                }
+            }
+
+            if active && enabled && voice_hotkey_matches(configured, vk, extended) {
+                if is_down {
+                    if state.held.swap(true, Ordering::SeqCst) {
+                        return 1;
+                    }
+                    let script_mode = *state
+                        .script_mode
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let options = StartOptions {
+                        chinese: true,
+                        script_mode,
+                    };
+                    if state.sender.start(options) {
+                        return 1;
+                    }
+                    state.held.store(false, Ordering::SeqCst);
+                    return 0;
+                }
+                if is_up {
+                    // The key-down was not owned by this hook (fallback path);
+                    // let TSF receive the release and finish its session.
+                    return 0;
                 }
             }
         }
@@ -276,10 +222,7 @@ fn install_voice_keyboard_hook(host: &conime_voice::VoiceHost) -> bool {
             ime_active: host.ime_active(),
             enabled: AtomicBool::new(false),
             hotkey_vk: AtomicU32::new(config::DEFAULT_VOICE_HOTKEY_VK),
-            key_down: AtomicBool::new(false),
-            pending: AtomicBool::new(false),
-            recording: AtomicBool::new(false),
-            hold_seq: AtomicU64::new(0),
+            held: AtomicBool::new(false),
             companion_ctrl: AtomicBool::new(false),
             script_mode: Mutex::new(ScriptMode::Traditional),
         };

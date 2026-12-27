@@ -2,7 +2,7 @@ Windows 版（TSF）本地离线语音识别架构设计
 
 • 适用版本：Conime v1.2.5+
 • 关联模块：rust/conime-core、rust/conime-config、rust/conime-voice、rust/conime-tray、rust/conime-tsf-impl、rust/conime-ui、rust/conime-settings、windows/
-• 默认交互：长按右 Alt（VK_RMENU）1 秒进入免手持长录音，松手继续录音，实时展示流式预览并由 VAD/3 秒滑窗分段定稿上屏；再短按一次同一快捷键结束并提交最后一段，随后执行口语顺滑与简繁转换。
+• 默认交互：按住右 Alt（VK_RMENU）说话，松开结束录音，实时展示流式预览并由 VAD/3 秒滑窗分段定稿上屏；松手后提交最后一段，随后执行口语顺滑与简繁转换。
 
 一、 进程隔离与总体架构
 
@@ -36,20 +36,20 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 热键拦截由 conime-tray 的全局低级键盘钩子（WH_KEYBOARD_LL）统一执行，仅在 voice_enabled == true 且存在已聚焦的 Conime TSF 上下文（TSF 通过管道上报 Command::Focus）时生效，从而覆盖 Windows 11 记事本等不会把右 Alt 送入 ITfKeyEventSink 的现代宿主，同时不影响普通菜单 Alt 与其他应用。TSF 文本服务的 ITfKeyEventSink 仍保留同样的热键兜底处理与焦点同步：
 • 托盘 WH_KEYBOARD_LL 钩子（主路径）：
 	• 匹配配置的右 Alt / 右 Ctrl / F2 / F3；右 Alt 同时兼容 VK_RMENU 与带扩展位（bit 24）的 VK_MENU，并吞掉可能伴随合成的 VK_LCONTROL，防止 AltGr 激活宿主菜单。
-	• 吞掉热键按下、自动连发（重复 keydown）与松开事件；首次按下进入 1 秒等待，保持按下满 1 秒才向 conime-voice 发送 Start 进入免手持长录音，未满 1 秒松开则取消等待；录音期间松开不停止，之后再次短按才发送 FlushAndStop（Command::Stop），等待引擎排空串行 SenseVoice 队列中剩余片段并发出 `SegmentCommit` 与 `Final`、回到空闲状态后再切回托盘空闲态，焦点切换或设置变更时发送 Cancel。
+	• 吞掉热键按下、自动连发（重复 keydown）与松开事件；首次按下直接向 conime-voice 发送 Start，松开时发送 FlushAndStop（Command::Stop），等待引擎排空串行 SenseVoice 队列中剩余片段并发出 `SegmentCommit` 与 `Final`、回到空闲状态后再切回托盘空闲态，焦点切换或设置变更时发送 Cancel。
 	• 钩子回调运行在 conime-tray 的消息循环线程，通过 KBDLLHOOKSTRUCT 的 LLKHF_UP / LLKHF_EXTENDED 标志区分按下、松开与扩展键，非热键事件始终 CallNextHookEx 透传。
 • TSF OnTestKeyDown / OnKeyDown / OnTestKeyUp / OnKeyUp（兜底与状态同步）：
 	• OnTestKeyDown / OnTestKeyUp 只判定并设置 *pfEaten = TRUE，不在测试回调中改变录音状态；真正的状态转换在 OnKeyDown / OnKeyUp 中完成。
 	• 校验 voice_enabled == true 且当前处于空闲状态。
 	• 精确匹配配置的热键（默认 wParam == VK_RMENU 时，必须在 lParam 中校验扩展键标志位 bit 24 == 1，以严格区分左 Alt 与右 Alt）。
 	• 拦截自动连发（Auto-Repeat）：长按按键期间 Windows 会持续触发重复的 WM_KEYDOWN（lParam 的 bit 30 == 1），必须过滤掉重复按下事件，仅在首次按下时触发录音。
-	• 返回 *pfEaten = TRUE 吞掉该按键事件，防止触发宿主窗口菜单栏焦点激活；首次按下启动 1 秒长按计时，满 1 秒才向 conime-tray 发送 StartVoice 指令并显示录音状态浮层，松开继续录音，再次短按结束并发送 FlushAndStop。
+	• 返回 *pfEaten = TRUE 吞掉该按键事件，防止触发宿主窗口菜单栏焦点激活；首次按下立即向 conime-tray 发送 StartVoice 指令并显示录音状态浮层，松开结束并发送 FlushAndStop。
 • 分段预览与定稿更新：
 	• 收到 `Partial { segment_id, text }` 后，丢弃 `segment_id` 小于当前活跃段号的过期包，记录最新非空流式文本作为胶囊持续提示，并通过 TSF EditSession 创建或更新当前 ITfComposition 范围，在光标处展示正在组字的虚线预览文本。
 	• 收到 `SegmentCommit { seq, text }` 后，将活跃段号推进到 `seq + 1`，用 EditSession 将当前 ITfComposition 内容替换为定稿文本并调用 EndComposition 完成正式上屏；胶囊在分段定稿后继续保留最近一次流式文本提示，若更新段的 `Partial` 已先到达则在提交旧段后立即恢复其 Composition 预览，随后保持录音态等待下一段 `Partial`。
 	• 管道事件在后台线程接收后通过 PostMessageW 投递到 TSF UI 线程，再在 UI 线程中执行 RequestEditSession，避免跨线程调用 TSF 编辑接口。
 • OnTestKeyUp / OnKeyUp：
-	• 未满 1 秒时检测到热键抬起仅取消等待；免手持录音期间抬起不结束录音。录音中再次短按热键时立即将浮层切换为「识别中…」，并向 conime-tray 发送 FlushAndStop 指令（后台会自动补采 300ms 尾音、切出最后一段并由串行队列定稿）。
+	• 检测到目标热键抬起时，立即将浮层切换为「识别中…」，并向 conime-tray 发送 FlushAndStop 指令（后台会自动补采 300ms 尾音、切出最后一段并由串行队列定稿）。
 	• 收到 `Final(text)` 后，通过 EditSession 将最后一段定稿文本替换当前 Composition 内容并调用 EndComposition 完成正式上屏（若无激活的 Composition，则通过 ITfInsertAtSelection 直接插入光标处；若该文本已作为最后一个 `SegmentCommit` 上屏则只结束会话），随后隐藏录音浮层。
 
 3. 音频前端（前后 300ms 缓冲 + Silero VAD）与推理引擎（rust/conime-voice & rust/conime-tray）

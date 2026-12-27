@@ -245,16 +245,7 @@ class ConimeImeService : InputMethodService(),
     // ------------------------------------------------------------------ input
 
     override fun onKey(key: Key) {
-        if (voiceBusy) {
-            // Hands-free long recording: one short tap on space ends the
-            // session and commits everything still in the queue.
-            if (voiceListening && key.action == KeyAction.SPACE) {
-                Log.i(VOICE_LOG, "tap space to stop hands-free voice")
-                endVoice("toggleTap")
-            }
-            return
-        }
-        if (key.action == KeyAction.NONE) return
+        if (voiceBusy || key.action == KeyAction.NONE) return
         playClick()
         when (key.action) {
             KeyAction.INSERT -> when (mode) {
@@ -328,11 +319,7 @@ class ConimeImeService : InputMethodService(),
     }
 
     override fun onLongPressEnd(key: Key) {
-        // Voice long-press is hands-free now; releasing the finger keeps
-        // listening. Stopping is handled by onKey (short tap on space).
-        if (key.longPress == LongPressAction.VOICE) {
-            Log.i(VOICE_LOG, "onLongPressEnd ignored (hands-free) key=${key.id}")
-        }
+        if (key.longPress == LongPressAction.VOICE) endVoice("voiceLongPressEnd")
     }
 
     override fun onCandidate(index: Int) {

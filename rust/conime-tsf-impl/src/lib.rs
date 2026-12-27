@@ -75,11 +75,9 @@ const VOICE_NOTICE_DISABLED: &str = "语音输入已关闭";
 const LONG_PRESS_START_TIMER_ID: i32 = 2;
 const LONG_PRESS_CYCLE_TIMER_ID: i32 = 3;
 const VOICE_CARET_TIMER_ID: i32 = 4;
-const VOICE_HOTKEY_HOLD_TIMER_ID: i32 = 5;
 const LONG_PRESS_DELAY_MS: u32 = 450;
 const LONG_PRESS_CYCLE_MS: u32 = 500;
 const VOICE_CARET_INTERVAL_MS: u32 = 60;
-const VOICE_HOTKEY_HOLD_MS: u32 = 1_000;
 
 const TF_ES_SYNC: u32 = 0x1;
 const TF_ES_READ: u32 = 0x2;
@@ -386,7 +384,6 @@ struct Inner {
     voice_hotkey_vk: u32,
     voice_foreground: bool,
     voice_hotkey_held: bool,
-    voice_hotkey_pending: bool,
     voice_hotkey_wparam: u32,
     voice_companion_ctrl: bool,
     voice_partial: String,
@@ -601,7 +598,6 @@ impl Inner {
             voice_hotkey_vk: config::DEFAULT_VOICE_HOTKEY_VK,
             voice_foreground: false,
             voice_hotkey_held: false,
-            voice_hotkey_pending: false,
             voice_hotkey_wparam: 0,
             voice_companion_ctrl: false,
             voice_partial: String::new(),
@@ -1111,8 +1107,6 @@ impl Inner {
             && self.voice_session_owner()
         {
             self.voice_hotkey_held = false;
-            self.voice_hotkey_pending = false;
-            self.window.stop_timer(VOICE_HOTKEY_HOLD_TIMER_ID);
             self.voice_companion_ctrl = false;
             self.begin_voice_listening_state();
         }
@@ -1168,15 +1162,11 @@ impl Inner {
     }
 
     fn start_voice_session(&mut self, wparam_vk: u32) {
-        self.voice_hotkey_pending = false;
-        self.window.stop_timer(VOICE_HOTKEY_HOLD_TIMER_ID);
         if !self.can_show_voice_ui() || !self.claim_voice_ui_owner() {
             return;
         }
         self.begin_voice_listening_state();
-        // Hands-free long recording: once started by holding the hotkey for
-        // 3 seconds, releasing it must not stop the session.
-        self.voice_hotkey_held = false;
+        self.voice_hotkey_held = true;
         self.voice_hotkey_wparam = wparam_vk;
         self.voice_companion_ctrl = false;
 
@@ -1208,42 +1198,28 @@ impl Inner {
         }
     }
 
-    /// Pressing the voice hotkey starts a 1-second hold timer. Only a sustained
-    /// hold enters hands-free long recording.
-    fn start_voice_hotkey_hold(&mut self, vk: u32) {
-        self.voice_hotkey_pending = true;
-        self.voice_hotkey_wparam = vk;
-        self.voice_companion_ctrl = false;
-        self.window.stop_timer(VOICE_HOTKEY_HOLD_TIMER_ID);
-        self.window
-            .start_timer(VOICE_HOTKEY_HOLD_TIMER_ID, VOICE_HOTKEY_HOLD_MS);
-    }
-
-    fn cancel_voice_hotkey_pending(&mut self) {
-        if self.voice_hotkey_pending {
-            self.window.stop_timer(VOICE_HOTKEY_HOLD_TIMER_ID);
-            self.voice_hotkey_pending = false;
+    fn release_voice_hotkey(&mut self) {
+        if !self.voice_hotkey_held
+            && !matches!(
+                self.voice_phase,
+                VoicePhase::Initializing | VoicePhase::Listening
+            )
+        {
+            return;
         }
-    }
-
-    /// A short tap on the hotkey during an active hands-free session stops it
-    /// and lets the daemon commit the remaining queued segments.
-    fn stop_voice_hotkey_toggle(&mut self) {
-        self.voice_hotkey_pending = false;
-        self.window.stop_timer(VOICE_HOTKEY_HOLD_TIMER_ID);
-        if !matches!(
+        self.voice_hotkey_held = false;
+        if matches!(
             self.voice_phase,
             VoicePhase::Initializing | VoicePhase::Listening
         ) {
-            return;
-        }
-        self.voice_phase = VoicePhase::Recognizing;
-        self.refresh_voice_caret();
-        let anchor = self.voice_anchor();
-        self.capsule.show_recognizing(anchor.as_ref());
-        self.start_voice_caret_tracking();
-        if let Some(client) = &self.voice_client {
-            client.send(Command::Stop);
+            self.voice_phase = VoicePhase::Recognizing;
+            self.refresh_voice_caret();
+            let anchor = self.voice_anchor();
+            self.capsule.show_recognizing(anchor.as_ref());
+            self.start_voice_caret_tracking();
+            if let Some(client) = &self.voice_client {
+                client.send(Command::Stop);
+            }
         }
     }
 
@@ -1260,8 +1236,6 @@ impl Inner {
     fn reset_voice_state_locally(&mut self, clear_composition: bool) {
         self.voice_phase = VoicePhase::Idle;
         self.voice_hotkey_held = false;
-        self.voice_hotkey_pending = false;
-        self.window.stop_timer(VOICE_HOTKEY_HOLD_TIMER_ID);
         self.voice_companion_ctrl = false;
         self.voice_partial.clear();
         self.voice_stream_hint.clear();
@@ -1478,8 +1452,6 @@ impl Inner {
 
     fn finish_voice_final(&mut self, text: String) {
         self.voice_hotkey_held = false;
-        self.voice_hotkey_pending = false;
-        self.window.stop_timer(VOICE_HOTKEY_HOLD_TIMER_ID);
         self.voice_partial.clear();
         self.voice_stream_hint.clear();
         // The daemon repeats the last committed segment in Final for legacy
@@ -1528,8 +1500,6 @@ impl Inner {
 
     fn fail_voice_session(&mut self, error: VoiceError) {
         self.voice_hotkey_held = false;
-        self.voice_hotkey_pending = false;
-        self.window.stop_timer(VOICE_HOTKEY_HOLD_TIMER_ID);
         self.voice_partial.clear();
         self.voice_stream_hint.clear();
         if self.voice_composition && !self.composition.is_null() {
@@ -1823,8 +1793,6 @@ impl Inner {
         self.voice_enabled = false;
         self.voice_foreground = false;
         self.voice_hotkey_held = false;
-        self.voice_hotkey_pending = false;
-        self.window.stop_timer(VOICE_HOTKEY_HOLD_TIMER_ID);
         self.voice_hotkey_wparam = 0;
         self.voice_companion_ctrl = false;
         self.voice_partial.clear();
@@ -1949,9 +1917,8 @@ impl Inner {
         let vk_num = wparam as u32;
         let vk = wparam as usize;
         let matched = vk < 256 && self.eaten_keys[vk];
-        let hotkey_release = self.active
-            && (self.voice_hotkey_held || self.voice_hotkey_pending)
-            && self.hotkey_matches_release(vk_num, lparam);
+        let hotkey_release =
+            self.active && self.voice_hotkey_held && self.hotkey_matches_release(vk_num, lparam);
         let shift_pending = self.active
             && self.engine.is_initialized()
             && is_shift_key(vk_num)
@@ -1988,18 +1955,6 @@ impl Inner {
 
     fn on_long_press_timer(&mut self, timer_id: i32) {
         if !self.active || !self.engine.is_initialized() {
-            return;
-        }
-        if timer_id == VOICE_HOTKEY_HOLD_TIMER_ID {
-            if !self.voice_hotkey_pending {
-                return;
-            }
-            self.window.stop_timer(VOICE_HOTKEY_HOLD_TIMER_ID);
-            self.voice_hotkey_pending = false;
-            let vk = self.voice_hotkey_wparam;
-            if matches!(self.voice_phase, VoicePhase::Idle | VoicePhase::Notice) {
-                self.start_voice_session(vk);
-            }
             return;
         }
         if timer_id == VOICE_CARET_TIMER_ID {
@@ -2244,14 +2199,10 @@ impl Inner {
         let repeated = (lparam & (1isize << 30)) != 0;
         self.mode_tracker.key_down(vk_num, repeated);
         if self.is_voice_hotkey(vk_num, lparam) {
-            if !repeated {
-                if self.voice_active() {
-                    // A short tap while hands-free recording is active stops the
-                    // session and commits the remaining queued segments.
-                    self.stop_voice_hotkey_toggle();
-                } else if matches!(self.voice_phase, VoicePhase::Idle | VoicePhase::Notice) {
-                    self.start_voice_hotkey_hold(vk_num);
-                }
+            if !repeated
+                && matches!(self.voice_phase, VoicePhase::Idle | VoicePhase::Notice)
+            {
+                self.start_voice_session(vk_num);
             }
             if (vk_num as usize) < 256 {
                 self.eaten_keys[vk_num as usize] = true;
@@ -2383,13 +2334,8 @@ impl Inner {
         focus_guard::clear_tested_key(&mut self.tested_key_eaten, vk_num);
         focus_guard::clear_tested_key_seen(&mut self.tested_key_seen, vk_num);
         let mut released = false;
-        if self.active
-            && self.voice_hotkey_pending
-            && self.hotkey_matches_release(vk_num, lparam)
-        {
-            // Released before the 1-second hold delay: discard the pending
-            // session instead of starting voice input.
-            self.cancel_voice_hotkey_pending();
+        if self.active && self.voice_hotkey_held && self.hotkey_matches_release(vk_num, lparam) {
+            self.release_voice_hotkey();
             released = true;
         }
         if vk_num == VK_LCONTROL && self.voice_companion_ctrl {
