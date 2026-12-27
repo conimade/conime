@@ -174,18 +174,25 @@ class AudioSegmenterTest {
     }
 
     @Test
-    fun sessionFuseStopsAcceptingAfterLimit() {
+    fun sessionFuseRollsOverWithoutStoppingCapture() {
         val segmenter = AudioSegmenter()
         segmenter.setMaxSessionMs(1_000L)
         val frame = sine(frameLen)
         val chunks = ArrayList<AudioSegmenter.AudioChunk>()
-        repeat(100) {
+        repeat(200) {
             segmenter.pushFrame(frame, 1f)?.let { chunks.add(it) }
         }
         assertTrue(segmenter.isSessionLimitReached)
+        assertTrue("chunks=${chunks.size}", chunks.size >= 4)
+        assertTrue(chunks.all { it.reason == AudioSegmenter.FlushReason.MAX_DURATION })
         val accepted = chunks.sumOf { it.pcm.size }
-        assertTrue("accepted=$accepted", accepted <= sampleRate)
-        assertNull(segmenter.pushFrame(frame, 1f))
+        assertTrue("accepted=$accepted", accepted > sampleRate * 4)
+        // Keep speaking past the 180 s-style fuse: audio must still be sliced.
+        repeat(100) {
+            segmenter.pushFrame(frame, 1f)?.let { chunks.add(it) }
+        }
+        assertTrue("chunks=${chunks.size}", chunks.size >= 6)
+        assertTrue(segmenter.pendingLengthSamples > 0)
     }
 
     @Test

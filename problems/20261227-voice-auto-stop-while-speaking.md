@@ -1,0 +1,36 @@
+# 问题记录：长语音说话过程中录音被自动终止
+
+## 现象
+- **环境**：Android 端（Conime IME 1.2.5）及 Windows 端长语音识别。
+- **操作步骤**：长按空格 / 右 Alt 持续说话超过 1 分钟，期间不停顿或持续连续语音。
+- **预期结果**：只要用户不松开按键，录音应持续进行；后台按 VAD 停顿（700 ms）或 10 秒滑窗自动切片并分批上屏，不打断当前录音。
+- **实际结果**：Android 端在持续说话 60 秒时被自动送入 `Recognizing` 并结束录音；此外 Android/Windows 的分段器在累计 180 秒后会永久拒绝后续音频，导致继续说话不再切分/上屏。
+
+## 根因
+- **核心原因**：Android `VoiceInputController` 在 `start()` 中注册了 60 秒的 `sessionTimeout`，到时无条件调用 `local.stop()`，把“长按说话”错误地限制为最多 60 秒；分段器的 180 秒熔断 `sessionLimitReached` 被设计成粘性终止标志，触发后 `pushFrame` 直接丢弃后续所有音频。
+- **代码定位**：
+  - `app/src/main/java/com/conime/ime/voice/VoiceInputController.kt`：`sessionTimeout` Runnable。
+  - `app/src/main/java/com/conime/ime/voice/AudioSegmenter.kt`：`sessionLimitReached` 的提前返回与 `maybeFlush` 终止条件。
+  - `rust/conime-voice/src/segmenter.rs`：`ChunkedAudioAccumulator::push_frame` 与 `session_limit_reached` 的终止逻辑。
+- **诊断佐证**：Android 端 `VoiceInputController.stop()` 只应因用户松键或失焦取消而被调用；定时器是唯一的非用户主动结束路径。分段器单测原先断言 180 秒后 `push_frame` 返回 `null`，确认了粘性停止行为。
+
+## 修复
+- **修改方案**：
+  1. 移除 Android `VoiceInputController` 的 60 秒自动停止定时器，录音只由松键、失焦/隐藏键盘或取消结束；释放后的 8 秒排空保护保留。
+  2. 将双端分段器的 180 秒保护改为滚动窗口：到达上限时仅强制切分当前窗口（保留 150 ms Overlap）并继续接收后续音频，不再丢弃用户语音。
+- **代码变更**：
+  - `VoiceInputController.kt`：删除 `sessionTimeout` 字段、`postDelayed` 与相关 `removeCallbacks`。
+  - `AudioSegmenter.kt` / `segmenter.rs`：新增 `nextSessionFuseMs` 与 `fuseFlushPending`，达到滚动上限时切出当前片段并推进下一窗口；`sessionLimitReached` 仅作已触发标记，不再阻断输入。
+  - 单元测试改为验证越过熔断后仍持续切片输出。
+- **边界处理**：短按 200 ms 误触丢弃逻辑未改动；焦点丢失/键盘隐藏仍通过 `cancel()` 立即取消；每个片段内存仍受 10.5 秒窗口约束，长时间说话不会无限增长。
+
+## 本机验证
+- **自动化测试**：
+  - `cargo test -p conime-voice --lib`：20 passed（含滚动熔断新用例）。
+  - `.\gradlew.bat testDebugUnitTest --tests "com.conime.ime.voice.AudioSegmenterTest"`：BUILD SUCCESSFUL。
+- **构建与部署**：
+  - `.\gradlew.bat assembleDebug` 通过并安装到真机。
+- **手动验证场景**：
+  1. 长按空格持续说话超过 60 秒，确认录音面板保持“正在聆听…（已上屏 N 字）”，松手后才进入识别并结束。
+  2. 长按后 200 ms 内松开，仍提示“说话时间太短”并取消。
+  3. 分段上屏后点击其他应用使输入框失焦，确认录音取消且不向新窗口误上屏。

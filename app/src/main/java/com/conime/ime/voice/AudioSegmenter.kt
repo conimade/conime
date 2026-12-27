@@ -45,12 +45,15 @@ class AudioSegmenter(
     private var lastVoiceEnd = 0
     private var sessionDurationMs = 0L
     private var maxSessionMs = DEFAULT_MAX_SESSION_MS
+    private var nextSessionFuseMs = DEFAULT_MAX_SESSION_MS
     private var sessionLimitReached = false
+    private var fuseFlushPending = false
 
     private val rate: Int = sampleRate.coerceAtLeast(1)
 
     fun setMaxSessionMs(maxSessionMs: Long) {
         this.maxSessionMs = maxSessionMs
+        this.nextSessionFuseMs = maxSessionMs
     }
 
     val pendingLengthSamples: Int
@@ -83,17 +86,20 @@ class AudioSegmenter(
      * chunk when a pause or duration limit is reached.
      */
     fun pushFrame(pcm: FloatArray, speechProbability: Float): AudioChunk? {
-        if (pcm.isEmpty() || sessionLimitReached) return null
+        if (pcm.isEmpty()) return null
         val sliceLen = msToSamples(FRAME_MS).coerceAtLeast(1)
         var offset = 0
         var emitted: AudioChunk? = null
         while (offset < pcm.size) {
-            if (sessionLimitReached) break
             val end = minOf(offset + sliceLen, pcm.size)
             val sliceLength = end - offset
             sessionDurationMs += sliceLength.toLong() * 1000L / rate
-            if (sessionDurationMs >= maxSessionMs) {
+            // The 180 s fuse is a rolling bound, not a recording stop: flush
+            // the current window once and keep accepting audio afterwards.
+            while (sessionDurationMs >= nextSessionFuseMs) {
                 sessionLimitReached = true
+                fuseFlushPending = true
+                nextSessionFuseMs += maxSessionMs.coerceAtLeast(1L)
             }
 
             append(pcm, offset, sliceLength)
@@ -127,6 +133,23 @@ class AudioSegmenter(
             }
         }
 
+        if (fuseFlushPending) {
+            fuseFlushPending = false
+            if (pendingLength > 0) {
+                val rawCut = pendingLength
+                val overlap = minOf(
+                    rate * OVERLAP_MS / 1000, OVERLAP_SAMPLES, rawCut
+                )
+                val pcm = copyRange(0, rawCut)
+                val rest = copyRange(rawCut - overlap, pendingLength)
+                setPending(rest, rest.size)
+                silenceDurationMs = 0
+                lastVoiceEnd = pendingLength
+                hasSpeech = true
+                return makeChunk(pcm, FlushReason.MAX_DURATION)
+            }
+        }
+
         val pendingMs = pendingDurationMs
         if (pendingMs >= SOFT_CUT_START_MS) {
             val scanEndMs = minOf(pendingMs, HARD_CUT_MS)
@@ -156,7 +179,7 @@ class AudioSegmenter(
                 return makeChunk(pcm, FlushReason.MAX_DURATION)
             }
 
-            if (pendingMs >= HARD_CUT_MS || sessionLimitReached) {
+            if (pendingMs >= HARD_CUT_MS) {
                 val rawCut = minOf(
                     msToSamples(HARD_CUT_MS), pendingLength
                 )
@@ -200,6 +223,8 @@ class AudioSegmenter(
         resetPending()
         sessionDurationMs = 0L
         sessionLimitReached = false
+        fuseFlushPending = false
+        nextSessionFuseMs = maxSessionMs
     }
 
     private fun resetPending() {

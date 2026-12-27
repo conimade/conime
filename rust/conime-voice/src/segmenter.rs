@@ -123,7 +123,9 @@ pub struct ChunkedAudioAccumulator {
     last_voice_end: usize,
     session_duration_ms: u64,
     max_session_ms: u64,
+    next_session_fuse_ms: u64,
     session_limit_reached: bool,
+    fuse_flush_pending: bool,
 }
 
 impl Default for ChunkedAudioAccumulator {
@@ -146,12 +148,15 @@ impl ChunkedAudioAccumulator {
             last_voice_end: 0,
             session_duration_ms: 0,
             max_session_ms: DEFAULT_MAX_SESSION_MS,
+            next_session_fuse_ms: DEFAULT_MAX_SESSION_MS,
             session_limit_reached: false,
+            fuse_flush_pending: false,
         }
     }
 
     pub fn set_max_session_ms(&mut self, max_session_ms: u64) {
         self.max_session_ms = max_session_ms;
+        self.next_session_fuse_ms = max_session_ms;
     }
 
     pub fn pending_len(&self) -> usize {
@@ -193,7 +198,7 @@ impl ChunkedAudioAccumulator {
     /// Feed another PCM chunk with its VAD speech probability. Returns a
     /// flushed chunk when a pause or duration limit is reached.
     pub fn push_frame(&mut self, pcm: &[f32], speech_probability: f32) -> Option<AudioChunk> {
-        if pcm.is_empty() || self.session_limit_reached {
+        if pcm.is_empty() {
             return None;
         }
         // Consume input in 20 ms slices so silence timing and cut points stay
@@ -202,16 +207,18 @@ impl ChunkedAudioAccumulator {
         let mut emitted: Option<AudioChunk> = None;
         let mut offset = 0usize;
         while offset < pcm.len() {
-            if self.session_limit_reached {
-                break;
-            }
             let end = (offset + slice_len).min(pcm.len());
             let slice = &pcm[offset..end];
             offset = end;
             self.session_duration_ms +=
                 (slice.len() as u64 * 1000) / self.sample_rate.max(1) as u64;
-            if self.session_duration_ms >= self.max_session_ms {
+            // The 180 s fuse is a rolling bound, not a recording stop: flush
+            // the current window once and keep accepting audio afterwards.
+            let step = self.max_session_ms.max(1);
+            while self.session_duration_ms >= self.next_session_fuse_ms {
                 self.session_limit_reached = true;
+                self.fuse_flush_pending = true;
+                self.next_session_fuse_ms = self.next_session_fuse_ms.saturating_add(step);
             }
 
             let voiced = speech_probability >= VAD_SPEECH_THRESHOLD;
@@ -247,6 +254,23 @@ impl ChunkedAudioAccumulator {
             }
         }
 
+        if self.fuse_flush_pending {
+            self.fuse_flush_pending = false;
+            if !self.pending_pcm.is_empty() {
+                let raw_cut = self.pending_pcm.len();
+                let overlap = (self.sample_rate * OVERLAP_MS / 1000)
+                    .min(OVERLAP_SAMPLES.max(1))
+                    .min(raw_cut);
+                let pcm = self.pending_pcm[..raw_cut].to_vec();
+                let rest = self.pending_pcm[raw_cut - overlap..].to_vec();
+                self.pending_pcm = rest;
+                self.silence_duration_ms = 0;
+                self.last_voice_end = self.pending_pcm.len();
+                self.has_speech = true;
+                return Some(self.make_chunk(pcm, FlushReason::MaxDurationHardCut));
+            }
+        }
+
         let pending_ms = self.pending_duration_ms();
         if pending_ms >= SOFT_CUT_START_MS {
             let scan_end_ms = pending_ms.min(HARD_CUT_MS);
@@ -276,7 +300,7 @@ impl ChunkedAudioAccumulator {
                 return Some(self.make_chunk(pcm, FlushReason::MaxDurationSoftCut));
             }
 
-            if pending_ms >= HARD_CUT_MS || self.session_limit_reached {
+            if pending_ms >= HARD_CUT_MS {
                 let raw_cut = self
                     .ms_to_samples(HARD_CUT_MS as usize)
                     .min(self.pending_pcm.len());
@@ -331,6 +355,8 @@ impl ChunkedAudioAccumulator {
         self.reset_pending();
         self.session_duration_ms = 0;
         self.session_limit_reached = false;
+        self.fuse_flush_pending = false;
+        self.next_session_fuse_ms = self.max_session_ms;
     }
 
     fn reset_pending(&mut self) {
@@ -490,20 +516,31 @@ mod tests {
     }
 
     #[test]
-    fn session_fuse_stops_accepting_after_180_seconds() {
+    fn session_fuse_rolls_over_without_stopping_capture() {
         let mut acc = ChunkedAudioAccumulator::new();
         acc.set_max_session_ms(1_000);
         let frame_len = VOICE_SAMPLE_RATE * FRAME_MS / 1000;
         let frame = sine(frame_len, 200.0, 0.3);
         let mut chunks = Vec::new();
-        for _ in 0..100 {
+        for _ in 0..200 {
             if let Some(chunk) = acc.push_frame(&frame, 1.0) {
                 chunks.push(chunk);
             }
         }
         assert!(acc.session_limit_reached());
+        assert!(chunks.len() >= 4, "chunks={}", chunks.len());
+        assert!(chunks
+            .iter()
+            .all(|c| c.reason == FlushReason::MaxDurationHardCut));
         let accepted: usize = chunks.iter().map(|c| c.pcm.len()).sum();
-        assert!(accepted <= VOICE_SAMPLE_RATE);
-        assert!(acc.push_frame(&frame, 1.0).is_none());
+        assert!(accepted > VOICE_SAMPLE_RATE * 4, "accepted={accepted}");
+        // Keep speaking past the fuse: audio must still be sliced.
+        for _ in 0..100 {
+            if let Some(chunk) = acc.push_frame(&frame, 1.0) {
+                chunks.push(chunk);
+            }
+        }
+        assert!(chunks.len() >= 6, "chunks={}", chunks.len());
+        assert!(acc.pending_len() > 0);
     }
 }

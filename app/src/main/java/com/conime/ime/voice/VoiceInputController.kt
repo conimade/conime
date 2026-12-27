@@ -54,14 +54,6 @@ class VoiceInputController(
             }
         }
     }
-    private val sessionTimeout = Runnable {
-        if (running) {
-            stopping = true
-            listener.onProcessing(partial)
-            local.stop()
-        }
-    }
-
     /**
      * Load the speech models in the background and keep them resident while
      * voice input stays enabled, so the first long-press is always instant.
@@ -105,7 +97,9 @@ class VoiceInputController(
             running = false
             return false
         }
-        handler.postDelayed(sessionTimeout, 60_000L)
+        // Hold-to-talk stays recording until the user releases the key or the
+        // session is cancelled (focus loss / keyboard hidden). Never stop on a
+        // fixed timer: long continuous speech is segmented in the background.
         return true
     }
 
@@ -119,7 +113,6 @@ class VoiceInputController(
 
     fun cancel() {
         handler.removeCallbacks(safetyTimeout)
-        handler.removeCallbacks(sessionTimeout)
         running = false
         stopping = false
         partial = ""
@@ -211,7 +204,6 @@ class VoiceInputController(
 
     private fun clearTimeouts() {
         handler.removeCallbacks(safetyTimeout)
-        handler.removeCallbacks(sessionTimeout)
     }
 
     companion object {

@@ -2,6 +2,11 @@
 
 ## 未发布 — 2026-12-25
 
+### 修复（长语音说话中途被自动停止录音）
+
+- Android：移除 `VoiceInputController` 中 60 秒自动调用 `stop()` 的会话定时器，长按录音只由松键、失焦/隐藏键盘或取消结束；后台继续按 700 ms 停顿与 10 秒滑窗切片分批定稿上屏，不打断持续说话。
+- 双端分段器（`AudioSegmenter.kt` / `conime-voice::segmenter`）：180 秒保护改为滚动窗口，到达上限时仅切分当前片段并保留 150 ms Overlap，随后继续接收音频，不再以粘性 `sessionLimitReached` 丢弃后续语音；补充越过熔断后仍持续切片输出的单元测试。
+
 ### 重构（双端长语音 VAD + 10 秒滑窗分段定稿）
 
 - 共用算法：`conime-core` 新增 `clean_voice_segment(text, chinese, is_forced_cut)`，自然停顿保留句末标点，10 秒强制切分剥离末尾 `。！？.!?` 且保留逗号，并暴露 JNI `nativeCleanVoiceSegment`；`conime-voice::segmenter` 实现 `FlushReason`、20 ms 短时 RMS 能量谷底查找、9.0–10.5 秒软切分、10.5 秒硬切分 150 ms（2400 采样点）Overlap、700 ms 自然停顿与 180 秒会话熔断。
