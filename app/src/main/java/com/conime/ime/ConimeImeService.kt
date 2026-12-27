@@ -96,6 +96,9 @@ class ConimeImeService : InputMethodService(),
     private var voiceLevel = 0f
     private var voicePartial = ""
     private var voiceComposing = false
+    private var voiceComposingSegmentId = -1
+    private var voiceLastCommittedSegmentId = -1
+    private var voiceCommittedChars = 0
 
     private val ic: InputConnection?
         get() = currentInputConnection
@@ -780,6 +783,9 @@ class ConimeImeService : InputMethodService(),
         voiceStartTime = SystemClock.elapsedRealtime()
         voiceLevel = 0f
         voicePartial = ""
+        voiceComposingSegmentId = -1
+        voiceLastCommittedSegmentId = -1
+        voiceCommittedChars = 0
         host.setVoiceState(VoiceUiState.Listening(0f, ""))
         if (!ensureVoice().start(tag, scriptMode.outputTraditional)) {
             voiceBusy = false
@@ -809,14 +815,18 @@ class ConimeImeService : InputMethodService(),
         voice?.cancel()
         voiceBusy = false
         voiceListening = false
+        voicePartial = ""
+        voiceComposingSegmentId = -1
+        voiceLastCommittedSegmentId = -1
+        voiceCommittedChars = 0
         clearVoiceComposing()
         if (::host.isInitialized) host.setVoiceState(VoiceUiState.Idle)
     }
 
     /** Replace the live composing region with nothing (cancel / error). */
     private fun clearVoiceComposing() {
-        if (!voiceComposing) return
         voiceComposing = false
+        voiceComposingSegmentId = -1
         try {
             ic?.setComposingText("", 1)
             ic?.finishComposingText()
@@ -827,6 +837,7 @@ class ConimeImeService : InputMethodService(),
 
     private fun commitVoiceText(text: String) {
         voiceComposing = false
+        voiceComposingSegmentId = -1
         ic?.commitText(text, 1)
         if (mode == Mode.ENGLISH) {
             ic?.commitText(" ", 1)
@@ -858,11 +869,15 @@ class ConimeImeService : InputMethodService(),
     }
 
     override fun onPartialResult(segmentId: Int, text: String) {
+        // Never let a delayed frame from an older segment overwrite the new
+        // segment's live composing region.
+        if (voiceComposing && segmentId < voiceComposingSegmentId) return
         voicePartial = text
         val target = ic
         if (target != null) {
             if (text.isNotEmpty()) {
                 voiceComposing = true
+                voiceComposingSegmentId = segmentId
                 try {
                     target.setComposingText(text, 1)
                 } catch (_: Exception) {
@@ -872,6 +887,7 @@ class ConimeImeService : InputMethodService(),
                 // The language gate rejected the live text; remove it instead
                 // of leaving English/Japanese characters in the editor.
                 voiceComposing = false
+                voiceComposingSegmentId = -1
                 try {
                     target.setComposingText("", 1)
                     target.finishComposingText()
@@ -886,10 +902,25 @@ class ConimeImeService : InputMethodService(),
     }
 
     override fun onSegmentCommit(segmentId: Int, text: String) {
+        if (segmentId <= voiceLastCommittedSegmentId) return
+        voiceLastCommittedSegmentId = segmentId
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
         voicePartial = ""
+        if (trimmed.isEmpty()) {
+            // VAD / language gate rejected this segment: clear its preview only.
+            if (voiceComposing && voiceComposingSegmentId <= segmentId) {
+                clearVoiceComposing()
+            }
+            if (voiceListening && ::host.isInitialized) {
+                host.setVoiceState(VoiceUiState.Listening(voiceLevel, ""))
+            }
+            return
+        }
+        // commitText replaces the current composing range with the finalized
+        // text and leaves the cursor at its end; the local composing flag is
+        // cleared so the next segment's partial starts a fresh range.
         commitVoiceText(trimmed)
+        voiceCommittedChars += trimmed.codePointCount(0, trimmed.length)
         if (voiceListening && ::host.isInitialized) {
             host.setVoiceState(VoiceUiState.Listening(voiceLevel, ""))
         }
@@ -902,7 +933,10 @@ class ConimeImeService : InputMethodService(),
     override fun onFinalSessionComplete() {
         voiceBusy = false
         voiceListening = false
+        voicePartial = ""
         clearVoiceComposing()
+        voiceLastCommittedSegmentId = -1
+        voiceCommittedChars = 0
         if (::host.isInitialized) host.setVoiceState(VoiceUiState.Idle)
         refreshCandidateBar()
     }

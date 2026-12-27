@@ -555,7 +555,7 @@
     3. 引入 `VoiceText.kt` 与 `VoiceS2T.kt` 处理每个分段定稿的语言门禁、强制切分去句号及简繁转换。
   - **验收标准**：状态机在 `LISTENING -> 中途多次 SegmentCommit -> 松开空格 -> RECOGNIZING -> IDLE` 路径下无死锁。
 
-- [ ] **V14：适配 `ConimeImeService.kt` 的 `InputConnection` 无缝分段上屏**
+- [x] **V14：适配 `ConimeImeService.kt` 的 `InputConnection` 无缝分段上屏**
   - **目标文件**：`app/src/main/java/com/conime/ime/ConimeImeService.kt`
   - **具体动作**：
     1. 收到 `onPartialResult` 时，调用 `currentInputConnection?.setComposingText(text, 1)`。
