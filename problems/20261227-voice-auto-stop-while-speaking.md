@@ -85,3 +85,16 @@
 ### 验证
 - `cargo test -p conime-core`：16 passed。
 - `cargo test -p conime-voice --test voice_daemon`：6 passed。
+
+## 追加修复（2026-12-27）：3 秒强制切分 Overlap 提升到 200 ms
+### 现象与原因
+- 用户反馈 3 秒切片本身正常，但切分边界处仍偶发丢字；原硬切只保留末尾 150 ms（2400 采样点）Overlap，且 150 ms 与 20 ms 帧长不对齐，下一段前缀会在 150/160 ms 间摆动，部分边界字在 SenseVoice/VAD 前处理中被裁掉。
+### 修复
+- 双端 `AudioSegmenter` / `conime-voice::segmenter` 将 `OVERLAP_MS` 由 150 提升为 **200**、`OVERLAP_SAMPLES` 由 2400 提升为 **3200**；硬切与 180 秒滚动熔断切分均保留末尾 200 ms 供下一段拼接，20 ms 帧对齐后每段前缀稳定为 200 ms。
+- 同步更新 `AudioSegmenterTest`、`SelfTestActivity`、`segmenter` 单测的 Overlap 常量与 25 秒连续流预期（8 段约 3 s + 尾段约 2.6 s，总时长约 26.6 s）。
+- 更新 README、`docs/windows-voice-architecture.md` 与 CHANGELOG 中的当前 Overlap 描述。
+### 验证
+- `.\gradlew.bat testDebugUnitTest --tests "com.conime.ime.voice.AudioSegmenterTest"`：BUILD SUCCESSFUL。
+- `cargo test -p conime-voice --lib`：20 passed（含 `hard_cut_keeps_exact_200ms_overlap` 与 25 秒九段切分断言）。
+- Android `assembleDebug` 通过并覆盖安装真机；`SelfTestActivity` 74392 项检查 0 失败。
+- Windows `windows\build.ps1 -Test` 全部通过（Rust 单测、`voice_daemon`、`engine_tests`、`com_smoke`）。

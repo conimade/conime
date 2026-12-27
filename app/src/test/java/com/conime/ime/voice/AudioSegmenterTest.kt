@@ -42,14 +42,14 @@ class AudioSegmenterTest {
     @Test
     fun constantsMatchSpec() {
         assertEquals(48_000, AudioSegmenter.MAX_SEGMENT_SAMPLES)
-        assertEquals(2_400, AudioSegmenter.OVERLAP_SAMPLES)
+        assertEquals(3_200, AudioSegmenter.OVERLAP_SAMPLES)
         assertEquals(700, AudioSegmenter.VAD_PAUSE_MS)
         assertEquals(2_700, AudioSegmenter.SOFT_CUT_START_MS)
         assertEquals(3_000, AudioSegmenter.HARD_CUT_MS)
     }
 
     @Test
-    fun hardCutKeepsExact150msOverlap() {
+    fun hardCutKeepsExact200msOverlap() {
         val segmenter = AudioSegmenter()
         val frame = sine(frameLen)
         var emitted: AudioSegmenter.AudioChunk? = null
@@ -128,11 +128,11 @@ class AudioSegmenterTest {
         segmenter.flushSessionStop()?.let { chunks.add(it) }
         assertEquals(9, chunks.size)
         val total = chunks.sumOf { it.durationMs }
-        assertTrue("total=$total", total in 26_000..26_400)
+        assertTrue("total=$total", total in 26_400..26_800)
         assertTrue(chunks.dropLast(1).all { it.reason == AudioSegmenter.FlushReason.MAX_DURATION })
         assertEquals(AudioSegmenter.FlushReason.SESSION_STOP, chunks.last().reason)
         assertTrue(chunks[0].durationMs in 3_000..3_060)
-        assertTrue(chunks.last().durationMs in 2_100..2_300)
+        assertTrue(chunks.last().durationMs in 2_500..2_700)
         assertEquals(0, segmenter.pendingLengthSamples)
     }
 

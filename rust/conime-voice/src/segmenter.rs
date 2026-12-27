@@ -3,7 +3,7 @@
 //!
 //! Samples are mono 16 kHz f32 PCM. A segment is flushed on a natural VAD pause
 //! (700 ms) or, for continuous speech, at an energy valley inside the
-//! 2.7–3.0 s window, with a hard cut at 3.0 s that keeps the last 150 ms as
+//! 2.7–3.0 s window, with a hard cut at 3.0 s that keeps the last 200 ms as
 //! overlap for the next segment.
 
 pub const VOICE_SAMPLE_RATE: usize = 16_000;
@@ -11,8 +11,8 @@ pub const FRAME_MS: usize = 20;
 pub const VAD_PAUSE_MS: u32 = 700;
 pub const SOFT_CUT_START_MS: u32 = 2_700;
 pub const HARD_CUT_MS: u32 = 3_000;
-pub const OVERLAP_MS: usize = 150;
-pub const OVERLAP_SAMPLES: usize = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000; // 2400
+pub const OVERLAP_MS: usize = 200;
+pub const OVERLAP_SAMPLES: usize = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000; // 3200
 pub const DEFAULT_MAX_SESSION_MS: u64 = 180_000;
 /// Short-time RMS below this threshold is treated as a silence valley.
 pub const SILENCE_RMS_THRESHOLD: f32 = 0.02;
@@ -418,8 +418,8 @@ mod tests {
     }
 
     #[test]
-    fn hard_cut_keeps_exact_150ms_overlap() {
-        assert_eq!(OVERLAP_SAMPLES, 2_400);
+    fn hard_cut_keeps_exact_200ms_overlap() {
+        assert_eq!(OVERLAP_SAMPLES, 3_200);
         let mut acc = ChunkedAudioAccumulator::new();
         let frame = sine(VOICE_SAMPLE_RATE * FRAME_MS / 1000, 200.0, 0.3);
         let mut emitted = None;
@@ -505,14 +505,14 @@ mod tests {
         }
         assert_eq!(chunks.len(), 9, "durations={:?}", chunks.iter().map(|c| c.duration_ms).collect::<Vec<_>>());
         let total: u32 = chunks.iter().map(|c| c.duration_ms).sum();
-        // Eight 150 ms overlaps are replayed across boundaries.
-        assert!(total >= 26_000 && total <= 26_400, "total={total}");
+        // Eight 200 ms overlaps are replayed across boundaries.
+        assert!(total >= 26_400 && total <= 26_800, "total={total}");
         assert!(chunks[..8]
             .iter()
             .all(|c| c.reason == FlushReason::MaxDurationHardCut));
         assert_eq!(chunks[8].reason, FlushReason::SessionStop);
         assert!(chunks[0].duration_ms >= 3_000 && chunks[0].duration_ms <= 3_060);
-        assert!(chunks[8].duration_ms >= 2_100 && chunks[8].duration_ms <= 2_300);
+        assert!(chunks[8].duration_ms >= 2_500 && chunks[8].duration_ms <= 2_700);
         assert!(acc.pending_len() == 0);
         assert!(acc.pending_pcm().is_empty());
     }
