@@ -176,7 +176,12 @@ pub enum VoiceEvent {
     State(VoiceState),
     /// Normalized microphone level in 0..=1000.
     Level(u32),
-    Partial(String),
+    /// Streaming preview for one segment. `segment_id` prevents delayed
+    /// packets from an already-committed segment overwriting the new preview.
+    Partial { segment_id: u64, text: String },
+    /// Mid-session committed segment; keeps listening state and the capsule
+    /// open while the next segment continues.
+    SegmentCommit { seq: u64, text: String },
     Final(String),
     Error(VoiceError),
 }
@@ -192,6 +197,7 @@ pub enum VoiceUiFrame {
     Initializing,
     Listening { rms_level: f32 },
     StreamingPreview { text: String },
+    SegmentCommitted { seq: u64, text: String },
     Recognizing,
     Finalized { text: String },
     Cancelled { reason: Option<String> },
@@ -208,7 +214,13 @@ impl VoiceUiFrame {
             VoiceEvent::Level(level) => VoiceUiFrame::Listening {
                 rms_level: (*level).min(1000) as f32 / 1000.0,
             },
-            VoiceEvent::Partial(text) => VoiceUiFrame::StreamingPreview { text: text.clone() },
+            VoiceEvent::Partial { text, .. } => {
+                VoiceUiFrame::StreamingPreview { text: text.clone() }
+            }
+            VoiceEvent::SegmentCommit { seq, text } => VoiceUiFrame::SegmentCommitted {
+                seq: *seq,
+                text: text.clone(),
+            },
             VoiceEvent::Final(text) => VoiceUiFrame::Finalized { text: text.clone() },
             VoiceEvent::Error(error) => VoiceUiFrame::Cancelled {
                 reason: Some(error.as_str().to_string()),
@@ -291,7 +303,12 @@ pub fn encode_event(event: &VoiceEvent) -> String {
     match event {
         VoiceEvent::State(state) => format!("STATE {}", state.as_str()),
         VoiceEvent::Level(level) => format!("LEVEL {}", level.min(&1000)),
-        VoiceEvent::Partial(text) => format!("PARTIAL {}", encode_text(text)),
+        VoiceEvent::Partial { segment_id, text } => {
+            format!("PARTIAL {} {}", segment_id, encode_text(text))
+        }
+        VoiceEvent::SegmentCommit { seq, text } => {
+            format!("SEGMENT {} {}", seq, encode_text(text))
+        }
         VoiceEvent::Final(text) => format!("FINAL {}", encode_text(text)),
         VoiceEvent::Error(error) => format!("ERROR {}", error.as_str()),
     }
@@ -307,7 +324,23 @@ pub fn decode_event(line: &str) -> Option<VoiceEvent> {
             .parse::<u32>()
             .ok()
             .map(|level| VoiceEvent::Level(level.min(1000))),
-        "PARTIAL" => decode_text(parts.next().unwrap_or("").trim()).map(VoiceEvent::Partial),
+        "PARTIAL" => {
+            let payload = parts.next().unwrap_or("").trim();
+            let (segment_id, encoded) = match payload.split_once(' ') {
+                Some((id, rest)) => match id.trim().parse::<u64>() {
+                    Ok(id) => (id, rest.trim()),
+                    Err(_) => (0, payload),
+                },
+                None => (0, payload),
+            };
+            decode_text(encoded).map(|text| VoiceEvent::Partial { segment_id, text })
+        }
+        "SEGMENT" => {
+            let payload = parts.next().unwrap_or("").trim();
+            let (seq, encoded) = payload.split_once(' ')?;
+            let seq = seq.trim().parse::<u64>().ok()?;
+            decode_text(encoded.trim()).map(|text| VoiceEvent::SegmentCommit { seq, text })
+        }
         "FINAL" => decode_text(parts.next().unwrap_or("").trim()).map(VoiceEvent::Final),
         "ERROR" => VoiceError::parse(parts.next()?.trim()).map(VoiceEvent::Error),
         "PONG" => Some(VoiceEvent::State(VoiceState::Idle)),
@@ -896,7 +929,14 @@ mod tests {
             VoiceEvent::State(VoiceState::Recognizing),
             VoiceEvent::State(VoiceState::Idle),
             VoiceEvent::Level(1000),
-            VoiceEvent::Partial("你好 hello，世界！".to_string()),
+            VoiceEvent::Partial {
+                segment_id: 2,
+                text: "你好 hello，世界！".to_string(),
+            },
+            VoiceEvent::SegmentCommit {
+                seq: 3,
+                text: "第一段。".to_string(),
+            },
             VoiceEvent::Final("这是 final text.".to_string()),
             VoiceEvent::Error(VoiceError::NoMatch),
         ] {
@@ -905,6 +945,15 @@ mod tests {
         }
         assert_eq!(decode_event("LEVEL 9999"), Some(VoiceEvent::Level(1000)));
         assert_eq!(decode_event("ERROR unknown"), None);
+        // Legacy PARTIAL frames without segment_id remain readable.
+        assert_eq!(
+            decode_event("PARTIAL 6162"),
+            Some(VoiceEvent::Partial {
+                segment_id: 0,
+                text: "ab".to_string()
+            })
+        );
+        assert_eq!(decode_event("SEGMENT bad 6162"), None);
     }
 
     #[test]
@@ -926,9 +975,22 @@ mod tests {
             VoiceUiFrame::Recognizing
         );
         assert_eq!(
-            VoiceUiFrame::from_event(&VoiceEvent::Partial("preview".to_string())),
+            VoiceUiFrame::from_event(&VoiceEvent::Partial {
+                segment_id: 1,
+                text: "preview".to_string()
+            }),
             VoiceUiFrame::StreamingPreview {
                 text: "preview".to_string()
+            }
+        );
+        assert_eq!(
+            VoiceUiFrame::from_event(&VoiceEvent::SegmentCommit {
+                seq: 2,
+                text: "committed".to_string()
+            }),
+            VoiceUiFrame::SegmentCommitted {
+                seq: 2,
+                text: "committed".to_string()
             }
         );
         assert_eq!(
@@ -989,7 +1051,10 @@ mod tests {
         while server.client_count() == 0 && Instant::now() < deadline {
             sleep_ms(5);
         }
-        server.broadcast(&VoiceEvent::Partial("你好".to_string()));
+        server.broadcast(&VoiceEvent::Partial {
+            segment_id: 0,
+            text: "你好".to_string(),
+        });
         server.broadcast(&VoiceEvent::Final("你好 world".to_string()));
 
         let mut events = Vec::new();
@@ -1004,7 +1069,10 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                VoiceEvent::Partial("你好".to_string()),
+                VoiceEvent::Partial {
+                    segment_id: 0,
+                    text: "你好".to_string()
+                },
                 VoiceEvent::Final("你好 world".to_string())
             ]
         );
