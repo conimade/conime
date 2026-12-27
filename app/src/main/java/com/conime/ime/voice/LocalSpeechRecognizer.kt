@@ -31,7 +31,14 @@ import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -56,9 +63,16 @@ class LocalSpeechRecognizer(private val context: Context) {
 
     interface Callback {
         fun onLevel(level: Float)
-        fun onPartial(text: String)
-        fun onSegmentFinal(text: String)
-        fun onFinal(text: String)
+
+        /** Live streaming preview for one segment; stale ids must be ignored. */
+        fun onPartialResult(segmentId: Int, text: String)
+
+        /** Finalized (SenseVoice or degraded streaming) text for one segment. */
+        fun onSegmentCommit(segmentId: Int, text: String)
+
+        /** All queued segments were delivered and the session is fully drained. */
+        fun onFinalSessionComplete()
+
         fun onError(message: String)
     }
 
@@ -672,18 +686,61 @@ class LocalSpeechRecognizer(private val context: Context) {
         }
         stream = onlineStream
 
-        val segment = SampleBuffer(SAMPLE_RATE * 60)
+        // SenseVoice finalization runs on its own single serial worker so the
+        // streaming preview / audio drain loop never blocks on offline ASR.
+        val refineExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "conime-asr-refine").apply { isDaemon = true }
+        }
+        session.refineExecutor = refineExecutor
+        val segmenter = AudioSegmenter()
+        val sequencer = CommitSequencer(session, callback)
         var lastText = ""
         var lastShown = ""
         var lastPartialAt = 0L
         var lastLevelAt = 0L
-        var committed = false
-        // End of the most recent frame that contained speech, relative to the
-        // start of [segment]. Used to drop the trailing pause that triggered an
-        // endpoint so the offline model never sees a second of silence.
-        var lastVoiceAt = 0
+        var currentSegmentId = 0
         var discarded = false
         var sessionEnded = false
+
+        fun enqueueSegment(
+            chunk: AudioSegmenter.AudioChunk,
+            fallbackRaw: String,
+            segmentId: Int
+        ) {
+            if (session.cancelRequested) return
+            val forced = chunk.isForcedCut
+            val fallbackText = finalizeFallbackText(
+                fallbackRaw, chinese, traditional, forced
+            )
+            // Backlog degradation: when two segments are already waiting for
+            // SenseVoice, commit the live streaming text instead of queueing
+            // more audio (prevents OOM / capture stalls on slow devices).
+            if (session.pendingRefines.get() >= BACKLOG_DEGRADE_THRESHOLD) {
+                Log.i(TAG, "refine backlog saturated; degrade segment=$segmentId")
+                sequencer.complete(segmentId, fallbackText)
+                return
+            }
+            session.pendingRefines.incrementAndGet()
+            try {
+                refineExecutor.execute {
+                    try {
+                        if (session.cancelRequested) return@execute
+                        val text = finalizeSegment(
+                            chunk.pcm, fallbackRaw, chinese, traditional, forced
+                        )
+                        sequencer.complete(segmentId, text)
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "segment $segmentId sensevoice failed", t)
+                        sequencer.complete(segmentId, fallbackText)
+                    } finally {
+                        session.pendingRefines.decrementAndGet()
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                session.pendingRefines.decrementAndGet()
+                sequencer.complete(segmentId, fallbackText)
+            }
+        }
 
         try {
             while (!sessionEnded) {
@@ -705,8 +762,7 @@ class LocalSpeechRecognizer(private val context: Context) {
                                 postIfActive(session) { callback.onLevel(event.level) }
                             }
                         }
-                        segment.append(samples, samples.size)
-                        if (!event.preRoll && event.db >= SPEECH_DB) lastVoiceAt = segment.size
+                        // Channel A: live streaming preview.
                         onlineStream.acceptWaveform(samples, SAMPLE_RATE)
                         while (engine.isReady(onlineStream)) engine.decode(onlineStream)
 
@@ -720,63 +776,34 @@ class LocalSpeechRecognizer(private val context: Context) {
                                 val shown = if (traditional) s2t.convert(filtered) else filtered
                                 if (shown != lastShown) {
                                     lastShown = shown
-                                    postIfActive(session) { callback.onPartial(shown) }
+                                    val segmentId = currentSegmentId
+                                    postIfActive(session) {
+                                        callback.onPartialResult(segmentId, shown)
+                                    }
                                 }
                             }
                         }
 
-                        if (engine.isEndpoint(onlineStream)) {
-                            // Keep at most 200 ms after the last speech frame.
-                            // The endpoint rule itself waits ~1.2 s, and feeding
-                            // that silence to SenseVoice makes it invent words.
-                            val speechEnd = if (lastVoiceAt > 0) {
-                                minOf(segment.size, lastVoiceAt + SAMPLE_RATE / 5)
+                        // Channel B: VAD pause / 10 s sliding-window segmenter.
+                        val probability =
+                            if (AudioSegmenter.frameRms(samples) >= SPEECH_RMS_THRESHOLD) {
+                                1f
                             } else {
-                                segment.size
+                                0f
                             }
-                            val audioSegment = segment.toArray(speechEnd)
-                            segment.clear()
-                            lastVoiceAt = 0
-                            val speech = if (audioSegment.isNotEmpty()) {
-                                extractSpeech(audioSegment)
-                            } else {
-                                FloatArray(0)
-                            }
-                            val noSpeech = speech != null && speech.isEmpty()
-                            val refined = when {
-                                speech != null && speech.isNotEmpty() -> refine(speech)
-                                speech == null && audioSegment.isNotEmpty() -> refine(audioSegment)
-                                else -> null
-                            }
-                            val filteredLast = VoiceText.filter(lastText, chinese)
-                            val accepted = refined == null ||
-                                VoiceText.languageAccepted(refined.lang)
-                            val text = when {
-                                noSpeech -> ""
-                                refined == null -> filteredLast
-                                !accepted -> ""
-                                else -> VoiceText.filter(refined.text, chinese)
-                                    .ifEmpty { filteredLast }
-                            }
-                            Log.i(
-                                TAG,
-                                "endpoint speech=${audioSegment.size / (SAMPLE_RATE / 1000)}ms " +
-                                    "vad=${speech?.size ?: -1} lang=${refined?.lang ?: "-"} " +
-                                    "accepted=$accepted refined=${refined?.text?.length ?: -1} " +
-                                    "streaming=${lastText.length} -> ${text.length}"
-                            )
-                            val hadShown = lastShown.isNotEmpty()
+                        val chunk = segmenter.pushFrame(samples, probability)
+                        if (chunk != null) {
+                            val fallback = lastText
+                            val committedId = currentSegmentId
+                            enqueueSegment(chunk, fallback, committedId)
+                            currentSegmentId = committedId + 1
                             lastText = ""
                             lastShown = ""
                             lastPartialAt = 0L
-                            engine.reset(onlineStream)
-                            if (text.isNotEmpty()) {
-                                committed = true
-                                val shown = if (traditional) s2t.convert(text) else text
-                                postIfActive(session) { callback.onSegmentFinal(shown) }
-                            } else if (hadShown) {
-                                // The VAD or language gate rejected the live text.
-                                postIfActive(session) { callback.onPartial("") }
+                            try {
+                                engine.reset(onlineStream)
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "Unable to reset streaming state", t)
                             }
                         }
                     }
@@ -798,57 +825,33 @@ class LocalSpeechRecognizer(private val context: Context) {
                 return
             }
 
-            onlineStream.inputFinished()
-            while (engine.isReady(onlineStream)) engine.decode(onlineStream)
-            var text = VoiceText.filter(
-                engine.getResult(onlineStream).text.trim(), chinese
-            )
-            var rejected = false
-            val remaining = segment.toArray()
-            segment.clear()
-            lastVoiceAt = 0
-            if (remaining.isNotEmpty()) {
-                val speech = extractSpeech(remaining)
-                if (speech != null && speech.isEmpty()) {
-                    // No real speech (silence / background noise): never fall
-                    // back to the streaming hallucination.
-                    rejected = true
-                    text = ""
-                } else {
-                    val refined = refine(speech ?: remaining)
-                    if (refined != null) {
-                        if (!VoiceText.languageAccepted(refined.lang)) {
-                            rejected = true
-                            text = ""
-                        } else {
-                            val filtered = VoiceText.filter(refined.text, chinese)
-                            if (filtered.isNotEmpty()) text = filtered
+            // Flush the tail after release, then wait for the serial queue to
+            // drain so the final segment is committed before SessionComplete.
+            val tail = segmenter.flushSessionStop()
+            if (tail != null) {
+                enqueueSegment(tail, lastText, currentSegmentId)
+            }
+            try {
+                refineExecutor.execute {
+                    try {
+                        if (!session.cancelRequested) {
+                            if (sequencer.hasCommitted()) {
+                                postIfActive(session) { callback.onFinalSessionComplete() }
+                            } else {
+                                postIfActive(session) {
+                                    callback.onError(context.getString(R.string.voice_no_match))
+                                }
+                            }
                         }
+                    } finally {
+                        session.finishLatch.countDown()
                     }
                 }
+            } catch (_: RejectedExecutionException) {
+                session.finishLatch.countDown()
             }
-            if (text.isEmpty() && !rejected) {
-                text = VoiceText.filter(lastText, chinese)
-            }
-            Log.i(
-                TAG,
-                "final speech=${remaining.size / (SAMPLE_RATE / 1000)}ms " +
-                    "held=${session.heldMs}ms rejected=$rejected " +
-                    "committed=$committed chars=${text.length}: $text"
-            )
-            if (traditional) text = s2t.convert(text)
-            val finalText = text
-
-            finishWorker(session)
-            if (!session.cancelRequested) {
-                main.post {
-                    if (session.cancelRequested) return@post
-                    when {
-                        finalText.isEmpty() && !committed ->
-                            callback.onError(context.getString(R.string.voice_no_match))
-                        else -> callback.onFinal(finalText)
-                    }
-                }
+            while (!session.finishLatch.await(100L, TimeUnit.MILLISECONDS)) {
+                if (session.cancelRequested) break
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Local ASR session failed", t)
@@ -857,6 +860,12 @@ class LocalSpeechRecognizer(private val context: Context) {
                 callback.onError(context.getString(R.string.voice_error_generic))
             }
         } finally {
+            try {
+                refineExecutor.shutdownNow()
+                refineExecutor.awaitTermination(15L, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
             finishWorker(session)
             stream = null
             try {
@@ -865,6 +874,89 @@ class LocalSpeechRecognizer(private val context: Context) {
                 // Ignore.
             }
         }
+    }
+
+    /**
+     * Commit segments strictly in segment-id order, even when a degraded
+     * fallback finishes on the capture thread before an earlier SenseVoice
+     * task completes on the serial worker.
+     */
+    private inner class CommitSequencer(
+        private val session: Session,
+        private val callback: Callback
+    ) {
+        private val lock = Any()
+        private var nextId = 0
+        private val ready = HashMap<Int, String>()
+
+        fun complete(segmentId: Int, text: String) {
+            synchronized(lock) {
+                ready[segmentId] = text
+                while (true) {
+                    val id = nextId
+                    val value = ready.remove(id) ?: break
+                    if (value.isNotEmpty()) {
+                        session.anythingCommitted.set(true)
+                        postIfActive(session) { callback.onSegmentCommit(id, value) }
+                    }
+                    nextId++
+                }
+            }
+        }
+
+        fun hasCommitted(): Boolean = session.anythingCommitted.get()
+    }
+
+    private fun finalizeFallbackText(
+        fallbackRaw: String,
+        chinese: Boolean,
+        traditional: Boolean,
+        isForcedCut: Boolean
+    ): String {
+        val cleaned = cleanedFallback(fallbackRaw, chinese, isForcedCut)
+        return if (traditional) s2t.convert(cleaned) else cleaned
+    }
+
+    private fun cleanedFallback(
+        fallbackRaw: String,
+        chinese: Boolean,
+        isForcedCut: Boolean
+    ): String {
+        if (fallbackRaw.isEmpty()) return ""
+        return VoiceText.filterSegment(fallbackRaw, chinese, isForcedCut)
+    }
+
+    private fun finalizeSegment(
+        pcm: FloatArray,
+        fallbackRaw: String,
+        chinese: Boolean,
+        traditional: Boolean,
+        isForcedCut: Boolean
+    ): String {
+        val fallback = cleanedFallback(fallbackRaw, chinese, isForcedCut)
+        var result = fallback
+        if (pcm.isNotEmpty()) {
+            val speech = extractSpeech(pcm)
+            if (speech != null && speech.isEmpty()) {
+                // No real speech (silence / background noise): never fall back
+                // to the streaming hallucination.
+                result = ""
+            } else {
+                val refined = refine(speech ?: pcm)
+                result = when {
+                    refined == null -> fallback
+                    !VoiceText.languageAccepted(refined.lang) -> ""
+                    else -> VoiceText.filterSegment(refined.text, chinese, isForcedCut)
+                        .ifEmpty { fallback }
+                }
+            }
+        }
+        Log.i(
+            TAG,
+            "segment speech=${pcm.size / (SAMPLE_RATE / 1000)}ms " +
+                "forced=$isForcedCut fallback=${fallback.length} -> ${result.length}"
+        )
+        return if (traditional) s2t.convert(result) else result
     }
 
     private fun postIfActive(session: Session, block: () -> Unit) {
@@ -998,6 +1090,12 @@ class LocalSpeechRecognizer(private val context: Context) {
         var heldMs = 0L
         var postRollStarted = false
         var postRollSamples = 0
+
+        @Volatile
+        var refineExecutor: ExecutorService? = null
+        val pendingRefines = AtomicInteger(0)
+        val anythingCommitted = AtomicBoolean(false)
+        val finishLatch = CountDownLatch(1)
     }
 
     private sealed interface SessionEvent {
@@ -1095,6 +1193,10 @@ class LocalSpeechRecognizer(private val context: Context) {
         private const val VAD_WINDOW_SIZE = 512
         private const val PAUSE_SECONDS = 1.2f
         private const val SPEECH_DB = -50.0
+        /** Linear RMS equivalent of -50 dBFS used to feed AudioSegmenter. */
+        private const val SPEECH_RMS_THRESHOLD = 0.0031622777f
+        /** Backlog at which SenseVoice is skipped in favour of streaming text. */
+        private const val BACKLOG_DEGRADE_THRESHOLD = 2
 
         private val MODEL_FILES = arrayOf(
             "sherpa/encoder.int8.onnx",

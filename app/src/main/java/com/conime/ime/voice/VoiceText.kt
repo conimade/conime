@@ -22,6 +22,16 @@ internal object VoiceText {
     }
 
     /**
+     * Clean one finalized voice segment. Natural pause cuts keep sentence
+     * punctuation; 10 s forced cuts strip trailing terminal punctuation.
+     */
+    fun filterSegment(text: String, chinese: Boolean, isForcedCut: Boolean): String {
+        val gated = supportedOnly(text)
+        if (gated.isEmpty()) return ""
+        return NativeCore.cleanVoiceSegment(gated, chinese, isForcedCut)
+    }
+
+    /**
      * SenseVoice reports the recognised language.  Chinese and English are
      * always accepted regardless of the active keyboard (mixed speech may be
      * tagged as either); Japanese, Korean and no-speech results are rejected.

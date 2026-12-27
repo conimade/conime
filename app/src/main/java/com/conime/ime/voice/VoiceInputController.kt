@@ -128,26 +128,23 @@ class VoiceInputController(
         if (running) listener.onLevel(level)
     }
 
-    override fun onPartial(text: String) {
+    override fun onPartialResult(segmentId: Int, text: String) {
         if (!running) return
         partial = text
         if (!stopping) listener.onPartial(text)
     }
 
-    override fun onSegmentFinal(text: String) {
+    override fun onSegmentCommit(segmentId: Int, text: String) {
         if (!running) return
+        if (text.isBlank()) return
         anySegment = true
         partial = ""
-        if (text.isNotBlank()) listener.onSegmentFinal(text.trim())
+        listener.onSegmentFinal(text.trim())
     }
 
-    override fun onFinal(text: String) {
+    override fun onFinalSessionComplete() {
         if (!running) return
-        if (text.isBlank() && anySegment) {
-            finishSilently()
-        } else {
-            finishWithResult(text)
-        }
+        finishSilently()
     }
 
     override fun onError(message: String) {

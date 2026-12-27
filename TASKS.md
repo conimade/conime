@@ -533,7 +533,7 @@
        - 明确区分 `FlushReason.VAD_PAUSE` 与 `FlushReason.MAX_DURATION`。
   - **验收标准**：编写 JUnit 本地单元测试，验证 10 秒切片边界与 Overlap 缓冲逻辑。
 
-- [ ] **V12：重构 `LocalSpeechRecognizer.kt` 为双协程异步推理管线**
+- [x] **V12：重构 `LocalSpeechRecognizer.kt` 为双协程异步推理管线**
   - **目标文件**：`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`
   - **具体动作**：
     1. 维护单线程 `ExecutorService`（或 `Dispatchers.Default.limitedParallelism(1)`）作为 SenseVoice 串行定稿队列。
