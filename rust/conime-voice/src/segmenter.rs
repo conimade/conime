@@ -1,0 +1,506 @@
+//! Long-utterance segmentation shared by the Windows and Android chunked
+//! commit pipelines.
+//!
+//! Samples are mono 16 kHz f32 PCM. A segment is flushed on a natural VAD pause
+//! (~700 ms) or, for continuous speech, at an energy valley inside the
+//! 9.0–10.5 s window, with a hard cut at 10.5 s that keeps the last 150 ms as
+//! overlap for the next segment.
+
+pub const VOICE_SAMPLE_RATE: usize = 16_000;
+pub const FRAME_MS: usize = 20;
+pub const VAD_PAUSE_MS: u32 = 700;
+pub const SOFT_CUT_START_MS: u32 = 9_000;
+pub const HARD_CUT_MS: u32 = 10_500;
+pub const OVERLAP_MS: usize = 150;
+pub const OVERLAP_SAMPLES: usize = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000; // 2400
+pub const DEFAULT_MAX_SESSION_MS: u64 = 180_000;
+/// Short-time RMS below this threshold is treated as a silence valley.
+pub const SILENCE_RMS_THRESHOLD: f32 = 0.02;
+/// VAD probability at/above which a frame counts as voiced.
+pub const VAD_SPEECH_THRESHOLD: f32 = 0.5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushReason {
+    /// Natural pause detected by VAD.
+    VadPause,
+    /// Continuous speech reached the 9 s window and an energy valley was cut.
+    MaxDurationSoftCut,
+    /// Continuous speech hit the 10.5 s hard limit.
+    MaxDurationHardCut,
+    /// The user released the hotkey / session stopped.
+    SessionStop,
+}
+
+impl FlushReason {
+    /// Whether the cut was caused by the 10 s limit rather than a natural
+    /// sentence boundary.
+    pub fn is_forced_cut(self) -> bool {
+        matches!(
+            self,
+            FlushReason::MaxDurationSoftCut | FlushReason::MaxDurationHardCut
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioChunk {
+    pub pcm: Vec<f32>,
+    pub reason: FlushReason,
+    /// True for 10 s soft/hard cuts so trailing sentence punctuation is
+    /// stripped from the committed text.
+    pub is_forced_cut: bool,
+    pub duration_ms: u32,
+}
+
+impl AudioChunk {
+    pub fn len(&self) -> usize {
+        self.pcm.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pcm.is_empty()
+    }
+}
+
+/// Short-time RMS energy of one frame.
+pub fn frame_rms(frame: &[f32]) -> f32 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = frame
+        .iter()
+        .map(|&sample| {
+            let value = sample.clamp(-1.0, 1.0) as f64;
+            value * value
+        })
+        .sum();
+    (sum / frame.len() as f64).sqrt() as f32
+}
+
+/// Find the lowest-energy 20 ms frame inside `[search_start_ms, search_end_ms)`
+/// and return its starting sample index. Ties keep the earliest frame.
+pub fn find_energy_valley(
+    pcm: &[f32],
+    sample_rate: usize,
+    search_start_ms: usize,
+    search_end_ms: usize,
+) -> usize {
+    if pcm.is_empty() || sample_rate == 0 {
+        return 0;
+    }
+    let frame_len = (sample_rate * FRAME_MS / 1000).max(1);
+    let total_ms = pcm.len() * 1000 / sample_rate;
+    let start_ms = search_start_ms.min(total_ms);
+    let end_ms = search_end_ms.max(start_ms).min(total_ms);
+    let start = (start_ms * sample_rate / 1000).min(pcm.len());
+    let end = (end_ms * sample_rate / 1000).min(pcm.len());
+    if end <= start {
+        return start;
+    }
+    let mut best_index = start;
+    let mut best_energy = f32::MAX;
+    let mut frame_start = start;
+    while frame_start < end {
+        let frame_end = (frame_start + frame_len).min(end);
+        let energy = frame_rms(&pcm[frame_start..frame_end]);
+        if energy < best_energy {
+            best_energy = energy;
+            best_index = frame_start;
+        }
+        frame_start += frame_len;
+    }
+    best_index
+}
+
+/// Stateful chunk accumulator receiving 16 kHz mono PCM frames and the VAD
+/// speech probability for each frame.
+pub struct ChunkedAudioAccumulator {
+    sample_rate: usize,
+    pending_pcm: Vec<f32>,
+    silence_duration_ms: u32,
+    has_speech: bool,
+    /// Sample offset in `pending_pcm` just past the latest voiced sample.
+    last_voice_end: usize,
+    session_duration_ms: u64,
+    max_session_ms: u64,
+    session_limit_reached: bool,
+}
+
+impl Default for ChunkedAudioAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChunkedAudioAccumulator {
+    pub fn new() -> Self {
+        Self::with_sample_rate(VOICE_SAMPLE_RATE)
+    }
+
+    pub fn with_sample_rate(sample_rate: usize) -> Self {
+        Self {
+            sample_rate: sample_rate.max(1),
+            pending_pcm: Vec::new(),
+            silence_duration_ms: 0,
+            has_speech: false,
+            last_voice_end: 0,
+            session_duration_ms: 0,
+            max_session_ms: DEFAULT_MAX_SESSION_MS,
+            session_limit_reached: false,
+        }
+    }
+
+    pub fn set_max_session_ms(&mut self, max_session_ms: u64) {
+        self.max_session_ms = max_session_ms;
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending_pcm.len()
+    }
+
+    pub fn pending_duration_ms(&self) -> u32 {
+        self.duration_ms(self.pending_pcm.len())
+    }
+
+    pub fn silence_duration_ms(&self) -> u32 {
+        self.silence_duration_ms
+    }
+
+    pub fn has_speech(&self) -> bool {
+        self.has_speech
+    }
+
+    pub fn session_duration_ms(&self) -> u64 {
+        self.session_duration_ms
+    }
+
+    pub fn session_limit_reached(&self) -> bool {
+        self.session_limit_reached
+    }
+
+    pub fn pending_pcm(&self) -> &[f32] {
+        &self.pending_pcm
+    }
+
+    fn duration_ms(&self, samples: usize) -> u32 {
+        ((samples as u64 * 1000) / self.sample_rate.max(1) as u64) as u32
+    }
+
+    fn ms_to_samples(&self, ms: usize) -> usize {
+        ms * self.sample_rate / 1000
+    }
+
+    /// Feed another PCM chunk with its VAD speech probability. Returns a
+    /// flushed chunk when a pause or duration limit is reached.
+    pub fn push_frame(&mut self, pcm: &[f32], speech_probability: f32) -> Option<AudioChunk> {
+        if pcm.is_empty() || self.session_limit_reached {
+            return None;
+        }
+        // Consume input in 20 ms slices so silence timing and cut points stay
+        // sample-accurate even when the capture callback delivers large blocks.
+        let slice_len = self.ms_to_samples(FRAME_MS).max(1);
+        let mut emitted: Option<AudioChunk> = None;
+        let mut offset = 0usize;
+        while offset < pcm.len() {
+            if self.session_limit_reached {
+                break;
+            }
+            let end = (offset + slice_len).min(pcm.len());
+            let slice = &pcm[offset..end];
+            offset = end;
+            self.session_duration_ms +=
+                (slice.len() as u64 * 1000) / self.sample_rate.max(1) as u64;
+            if self.session_duration_ms >= self.max_session_ms {
+                self.session_limit_reached = true;
+            }
+
+            let voiced = speech_probability >= VAD_SPEECH_THRESHOLD;
+            self.pending_pcm.extend_from_slice(slice);
+            if voiced {
+                self.has_speech = true;
+                self.silence_duration_ms = 0;
+                self.last_voice_end = self.pending_pcm.len();
+            } else {
+                self.silence_duration_ms = self.silence_duration_ms.saturating_add(FRAME_MS as u32);
+            }
+
+            if let Some(chunk) = self.maybe_flush() {
+                emitted = Some(chunk);
+                break;
+            }
+        }
+        emitted
+    }
+
+    fn maybe_flush(&mut self) -> Option<AudioChunk> {
+        // Natural pause: require some speech and 700 ms of trailing silence.
+        if self.has_speech && self.silence_duration_ms >= VAD_PAUSE_MS {
+            let end = if self.last_voice_end > 0 {
+                self.last_voice_end
+            } else {
+                self.pending_pcm.len()
+            };
+            let pcm = self.pending_pcm[..end].to_vec();
+            self.reset_pending();
+            if !pcm.is_empty() {
+                return Some(self.make_chunk(pcm, FlushReason::VadPause));
+            }
+        }
+
+        let pending_ms = self.pending_duration_ms();
+        if pending_ms >= SOFT_CUT_START_MS {
+            let scan_end_ms = pending_ms.min(HARD_CUT_MS);
+            let valley = find_energy_valley(
+                &self.pending_pcm,
+                self.sample_rate,
+                SOFT_CUT_START_MS as usize,
+                scan_end_ms as usize,
+            );
+            let frame_len = self.ms_to_samples(FRAME_MS).max(1);
+            let valley_in_range = valley < self.pending_pcm.len();
+            let frame_end = (valley + frame_len).min(self.pending_pcm.len());
+            let valley_rms = if valley_in_range && frame_end > valley {
+                frame_rms(&self.pending_pcm[valley..frame_end])
+            } else {
+                f32::MAX
+            };
+
+            if valley_rms < SILENCE_RMS_THRESHOLD && valley >= self.ms_to_samples(SOFT_CUT_START_MS as usize) {
+                let cut = valley.max(1);
+                let pcm = self.pending_pcm[..cut].to_vec();
+                let rest = self.pending_pcm[cut..].to_vec();
+                self.pending_pcm = rest;
+                self.silence_duration_ms = self.duration_ms(self.pending_pcm.len());
+                self.last_voice_end = self.pending_pcm.len();
+                self.has_speech = false;
+                return Some(self.make_chunk(pcm, FlushReason::MaxDurationSoftCut));
+            }
+
+            if pending_ms >= HARD_CUT_MS || self.session_limit_reached {
+                let raw_cut = self
+                    .ms_to_samples(HARD_CUT_MS as usize)
+                    .min(self.pending_pcm.len());
+                let overlap = (self.sample_rate * OVERLAP_MS / 1000)
+                    .min(OVERLAP_SAMPLES.max(1))
+                    .min(raw_cut);
+                let pcm = self.pending_pcm[..raw_cut].to_vec();
+                let rest = self.pending_pcm[raw_cut - overlap..].to_vec();
+                self.pending_pcm = rest;
+                self.silence_duration_ms = 0;
+                self.last_voice_end = self.pending_pcm.len();
+                self.has_speech = true;
+                return Some(self.make_chunk(pcm, FlushReason::MaxDurationHardCut));
+            }
+        }
+        None
+    }
+
+    /// Flush whatever is buffered because the user released the hotkey.
+    pub fn flush_session_stop(&mut self) -> Option<AudioChunk> {
+        if self.pending_pcm.is_empty() {
+            return None;
+        }
+        let end = if self.last_voice_end > 0 && self.last_voice_end < self.pending_pcm.len() {
+            self.last_voice_end
+        } else {
+            self.pending_pcm.len()
+        };
+        let pcm = self.pending_pcm[..end].to_vec();
+        self.reset_pending();
+        if pcm.is_empty() {
+            None
+        } else {
+            Some(self.make_chunk(pcm, FlushReason::SessionStop))
+        }
+    }
+
+    /// Explicit flush with a chosen reason (used by cancellation/limit paths).
+    pub fn flush(&mut self, reason: FlushReason) -> Option<AudioChunk> {
+        if self.pending_pcm.is_empty() {
+            return None;
+        }
+        let pcm = std::mem::take(&mut self.pending_pcm);
+        self.reset_pending();
+        Some(self.make_chunk(pcm, reason))
+    }
+
+    pub fn reset(&mut self) {
+        self.reset_pending();
+        self.session_duration_ms = 0;
+        self.session_limit_reached = false;
+    }
+
+    fn reset_pending(&mut self) {
+        self.pending_pcm.clear();
+        self.silence_duration_ms = 0;
+        self.has_speech = false;
+        self.last_voice_end = 0;
+    }
+
+    fn make_chunk(&self, pcm: Vec<f32>, reason: FlushReason) -> AudioChunk {
+        AudioChunk {
+            duration_ms: self.duration_ms(pcm.len()),
+            pcm,
+            reason,
+            is_forced_cut: reason.is_forced_cut(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(len: usize, freq_hz: f32, amplitude: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / VOICE_SAMPLE_RATE as f32;
+                (2.0 * std::f32::consts::PI * freq_hz * t).sin() * amplitude
+            })
+            .collect()
+    }
+
+    #[test]
+    fn energy_valley_finds_silence_in_continuous_speech() {
+        let mut pcm = sine(VOICE_SAMPLE_RATE * 10, 200.0, 0.3);
+        let valley_start = VOICE_SAMPLE_RATE * 95 / 10; // 9.5 s
+        let valley_len = VOICE_SAMPLE_RATE * 100 / 1000; // 100 ms
+        for sample in &mut pcm[valley_start..valley_start + valley_len] {
+            *sample = 0.0;
+        }
+        let index = find_energy_valley(&pcm, VOICE_SAMPLE_RATE, 9_000, 10_200);
+        assert!(
+            index >= valley_start && index < valley_start + valley_len,
+            "index={index} expected in {}..{}",
+            valley_start,
+            valley_start + valley_len
+        );
+    }
+
+    #[test]
+    fn energy_valley_on_pure_sine_stays_inside_search_window() {
+        let pcm = sine(VOICE_SAMPLE_RATE * 10, 200.0, 0.3);
+        let index = find_energy_valley(&pcm, VOICE_SAMPLE_RATE, 9_000, 10_000);
+        let frame_len = VOICE_SAMPLE_RATE * FRAME_MS / 1000;
+        assert!(index >= VOICE_SAMPLE_RATE * 9);
+        assert!(index < VOICE_SAMPLE_RATE * 10);
+        assert_eq!((index - VOICE_SAMPLE_RATE * 9) % frame_len, 0);
+    }
+
+    #[test]
+    fn hard_cut_keeps_exact_150ms_overlap() {
+        assert_eq!(OVERLAP_SAMPLES, 2_400);
+        let mut acc = ChunkedAudioAccumulator::new();
+        let frame = sine(VOICE_SAMPLE_RATE * FRAME_MS / 1000, 200.0, 0.3);
+        let mut emitted = None;
+        for _ in 0..(HARD_CUT_MS / FRAME_MS as u32 + 1) {
+            if let Some(chunk) = acc.push_frame(&frame, 1.0) {
+                emitted = Some(chunk);
+                break;
+            }
+        }
+        let chunk = emitted.expect("hard cut chunk");
+        assert_eq!(chunk.reason, FlushReason::MaxDurationHardCut);
+        assert!(chunk.is_forced_cut);
+        assert_eq!(acc.pending_len(), OVERLAP_SAMPLES);
+        assert!(chunk.pcm.len() >= VOICE_SAMPLE_RATE * 10);
+        // The retained overlap equals the tail of the emitted chunk.
+        assert_eq!(
+            &acc.pending_pcm()[..OVERLAP_SAMPLES],
+            &chunk.pcm[chunk.pcm.len() - OVERLAP_SAMPLES..]
+        );
+    }
+
+    #[test]
+    fn soft_cut_prefers_low_energy_valley() {
+        let mut acc = ChunkedAudioAccumulator::new();
+        let frame_len = VOICE_SAMPLE_RATE * FRAME_MS / 1000;
+        let mut chunk = None;
+        // 9.0 s loud, 0.2 s quiet valley, then loud again.
+        for index in 0..600u32 {
+            let quiet = index >= 450 && index < 460;
+            let frame = if quiet {
+                vec![0.0f32; frame_len]
+            } else {
+                sine(frame_len, 200.0, 0.3)
+            };
+            if let Some(out) = acc.push_frame(&frame, 1.0) {
+                chunk = Some(out);
+                break;
+            }
+        }
+        let chunk = chunk.expect("soft cut chunk");
+        assert_eq!(chunk.reason, FlushReason::MaxDurationSoftCut);
+        assert!(chunk.is_forced_cut);
+        assert!(chunk.duration_ms >= SOFT_CUT_START_MS);
+        assert!(chunk.duration_ms < HARD_CUT_MS);
+    }
+
+    #[test]
+    fn natural_pause_flushes_after_700ms_silence() {
+        let mut acc = ChunkedAudioAccumulator::new();
+        let frame_len = VOICE_SAMPLE_RATE * FRAME_MS / 1000;
+        let speech = sine(frame_len, 200.0, 0.3);
+        for _ in 0..100 {
+            assert!(acc.push_frame(&speech, 0.9).is_none());
+        }
+        assert!(acc.has_speech());
+        let silence = vec![0.0f32; frame_len];
+        let mut chunk = None;
+        for index in 0..40u32 {
+            if let Some(out) = acc.push_frame(&silence, 0.0) {
+                assert_eq!(out.reason, FlushReason::VadPause);
+                assert!(!out.is_forced_cut);
+                chunk = Some(out);
+                assert!(index >= VAD_PAUSE_MS / FRAME_MS as u32 - 1);
+                break;
+            }
+        }
+        assert!(chunk.is_some());
+    }
+
+    #[test]
+    fn twenty_five_second_continuous_stream_yields_three_chunks() {
+        let mut acc = ChunkedAudioAccumulator::new();
+        let frame_len = VOICE_SAMPLE_RATE * FRAME_MS / 1000;
+        let frame = sine(frame_len, 200.0, 0.3);
+        let mut chunks = Vec::new();
+        for _ in 0..(25_000 / FRAME_MS as u32) {
+            if let Some(chunk) = acc.push_frame(&frame, 1.0) {
+                chunks.push(chunk);
+            }
+        }
+        if let Some(chunk) = acc.flush_session_stop() {
+            chunks.push(chunk);
+        }
+        assert_eq!(chunks.len(), 3, "durations={:?}", chunks.iter().map(|c| c.duration_ms).collect::<Vec<_>>());
+        let total: u32 = chunks.iter().map(|c| c.duration_ms).sum();
+        // Two 150 ms overlaps are replayed across boundaries.
+        assert!(total >= 24_600 && total <= 25_600, "total={total}");
+        assert_eq!(chunks[0].reason, FlushReason::MaxDurationHardCut);
+        assert_eq!(chunks[1].reason, FlushReason::MaxDurationHardCut);
+        assert_eq!(chunks[2].reason, FlushReason::SessionStop);
+        assert!(chunks[0].duration_ms >= 10_000 && chunks[0].duration_ms <= 10_600);
+        assert!(chunks[2].duration_ms >= 3_000 && chunks[2].duration_ms <= 5_000);
+        assert!(acc.pending_len() == 0);
+        assert!(acc.pending_pcm().is_empty());
+    }
+
+    #[test]
+    fn session_fuse_stops_accepting_after_180_seconds() {
+        let mut acc = ChunkedAudioAccumulator::new();
+        acc.set_max_session_ms(1_000);
+        let frame_len = VOICE_SAMPLE_RATE * FRAME_MS / 1000;
+        let frame = sine(frame_len, 200.0, 0.3);
+        let mut chunks = Vec::new();
+        for _ in 0..100 {
+            if let Some(chunk) = acc.push_frame(&frame, 1.0) {
+                chunks.push(chunk);
+            }
+        }
+        assert!(acc.session_limit_reached());
+        let accepted: usize = chunks.iter().map(|c| c.pcm.len()).sum();
+        assert!(accepted <= VOICE_SAMPLE_RATE);
+        assert!(acc.push_frame(&frame, 1.0).is_none());
+    }
+}

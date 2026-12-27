@@ -1,6 +1,7 @@
 pub use conime_voice_protocol as protocol;
 
 pub mod audio_frontend;
+pub mod segmenter;
 
 #[cfg(feature = "engine")]
 pub mod audio_capture;
