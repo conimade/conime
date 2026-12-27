@@ -148,8 +148,14 @@ class VoiceInputController(
         if (segmentId <= lastCommittedSegmentId) return
         lastCommittedSegmentId = segmentId
         segmentCursor = maxOf(segmentCursor, segmentId + 1)
-        partial = ""
-        partialSegmentId = -1
+        // A newer segment's streaming preview may already have arrived before
+        // this older segment finished SenseVoice refinement. Keep it so the
+        // live preview does not blink out (and can be re-applied after commit).
+        val hasNewerPreview = partialSegmentId > segmentId && partial.isNotBlank()
+        if (!hasNewerPreview) {
+            partial = ""
+            partialSegmentId = -1
+        }
         if (text.isBlank()) return
         anySegment = true
         // Even after release the tail segment must be delivered so it is not

@@ -49,3 +49,14 @@
 ### 验证
 - `.\gradlew.bat assembleDebug`：BUILD SUCCESSFUL，已 `adb install -r` 安装到真机（保留数据）。
 - 预期交互：按住空格 3 秒听到触感/浮层出现后即可松手，之后可一直说话（后台按 VAD/10 秒滑窗持续分段上屏）；再短按一次空格即可结束并提交最后一段。
+
+## 追加修复（2026-12-27）：长录音模式下流式识别预览消失
+### 根因
+1. `LocalSpeechRecognizer.runSession` 每切出一个片段后调用 `engine.reset(onlineStream)` 复用同一个 `OnlineStream`；真机日志大量出现 `fallback=0`，说明 reset 后 Zipformer 流式预览基本不再产出文本，所以气泡和输入框里的流式提示从第二段起消失。
+2. 旧片段 SenseVoice 定稿晚于新片段流式 partial 到达时，`onSegmentCommit` 会无条件清空 `voicePartial` 并把 composing 重置，新片段的实时预览被旧定稿覆盖且不会再次发出。
+### 修复
+- `LocalSpeechRecognizer.kt`：每次切段后创建全新的 `OnlineStream` 并释放旧流（创建失败时才退回 `engine.reset`），保证每个片段的流式预览都能持续输出。
+- `VoiceInputController.kt`：旧片段 `onSegmentCommit` 不再清除已到达的新片段 `partial`。
+- `ConimeImeService.kt`：新增 `voiceStreamHint` 在分段定稿间保留最近一次流式文本作为气泡提示；旧片段 `commitText` 完成后若存在更新片段的预览则立即 `setComposingText` 恢复，最终上屏仍以 SenseVoice 定稿文本为准。
+### 验证
+- `.\gradlew.bat assembleDebug`：BUILD SUCCESSFUL，已 `adb install -r` 安装真机。

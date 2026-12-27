@@ -674,7 +674,7 @@ class LocalSpeechRecognizer(private val context: Context) {
             return
         }
 
-        val onlineStream = try {
+        var onlineStream = try {
             engine.createStream()
         } catch (t: Throwable) {
             Log.e(TAG, "Unable to create ASR stream", t)
@@ -800,10 +800,28 @@ class LocalSpeechRecognizer(private val context: Context) {
                             lastText = ""
                             lastShown = ""
                             lastPartialAt = 0L
+                            // Reset the streaming preview with a fresh stream.
+                            // Reusing the previous OnlineStream after reset()
+                            // sometimes stops emitting partial text, which made
+                            // the live preview vanish after the first segment in
+                            // long-recording mode.
                             try {
-                                engine.reset(onlineStream)
+                                val fresh = engine.createStream()
+                                val old = onlineStream
+                                onlineStream = fresh
+                                stream = fresh
+                                try {
+                                    old.release()
+                                } catch (_: Throwable) {
+                                    // Ignore double-release style failures.
+                                }
                             } catch (t: Throwable) {
-                                Log.w(TAG, "Unable to reset streaming state", t)
+                                Log.w(TAG, "Unable to create fresh streaming stream", t)
+                                try {
+                                    engine.reset(onlineStream)
+                                } catch (t2: Throwable) {
+                                    Log.w(TAG, "Unable to reset streaming state", t2)
+                                }
                             }
                         }
                     }
