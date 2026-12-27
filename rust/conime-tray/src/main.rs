@@ -62,7 +62,7 @@ static LAST_OPEN_TICK: AtomicU64 = AtomicU64::new(0);
 static VOICE_WORKING_SET_TUNED: AtomicBool = AtomicBool::new(false);
 static VOICE_HOOK_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
-const VOICE_HOTKEY_HOLD_MS: u64 = 3_000;
+const VOICE_HOTKEY_HOLD_MS: u64 = 1_000;
 
 struct VoiceHookState {
     sender: DaemonSender,
@@ -71,7 +71,7 @@ struct VoiceHookState {
     hotkey_vk: AtomicU32,
     /// Hotkey is physically held down (between an owned key-down and key-up).
     key_down: AtomicBool,
-    /// Waiting for the 3-second hold delay before starting long recording.
+    /// Waiting for the 1-second hold delay before starting long recording.
     pending: AtomicBool,
     /// Hands-free long recording is active; the next fresh tap stops it.
     recording: AtomicBool,
@@ -172,7 +172,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
             if voice_hotkey_matches(configured, vk, extended) {
                 if is_down {
                     if pending || (recording && key_down) {
-                        // Auto-repeat while holding for the 3-second delay or
+                        // Auto-repeat while holding for the 1-second delay or
                         // still holding after hands-free recording started.
                         return 1;
                     }

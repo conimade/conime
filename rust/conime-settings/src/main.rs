@@ -880,7 +880,7 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
     );
     (*app).voice_enabled_check = add(
         "BUTTON",
-        "启用本地离线语音输入（长按快捷键 3 秒开始，再按一次结束）",
+        "启用本地离线语音输入（长按快捷键 1 秒开始，再按一次结束）",
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         IDC_VOICE_ENABLED,
         30,

@@ -79,7 +79,7 @@ const VOICE_HOTKEY_HOLD_TIMER_ID: i32 = 5;
 const LONG_PRESS_DELAY_MS: u32 = 450;
 const LONG_PRESS_CYCLE_MS: u32 = 500;
 const VOICE_CARET_INTERVAL_MS: u32 = 60;
-const VOICE_HOTKEY_HOLD_MS: u32 = 3_000;
+const VOICE_HOTKEY_HOLD_MS: u32 = 1_000;
 
 const TF_ES_SYNC: u32 = 0x1;
 const TF_ES_READ: u32 = 0x2;
@@ -1208,7 +1208,7 @@ impl Inner {
         }
     }
 
-    /// Pressing the voice hotkey starts a 3-second hold timer. Only a sustained
+    /// Pressing the voice hotkey starts a 1-second hold timer. Only a sustained
     /// hold enters hands-free long recording.
     fn start_voice_hotkey_hold(&mut self, vk: u32) {
         self.voice_hotkey_pending = true;
@@ -2387,7 +2387,7 @@ impl Inner {
             && self.voice_hotkey_pending
             && self.hotkey_matches_release(vk_num, lparam)
         {
-            // Released before the 3-second hold delay: discard the pending
+            // Released before the 1-second hold delay: discard the pending
             // session instead of starting voice input.
             self.cancel_voice_hotkey_pending();
             released = true;

@@ -728,7 +728,7 @@ class KeyboardView(context: Context) : View(context) {
         handler.removeCallbacks(repeatRunnable)
         val pressed = activeSlot
         when {
-            // Releasing the finger after the 3s voice long-press keeps the
+            // Releasing the finger after the 1s voice long-press keeps the
             // hands-free session running; a later short tap on space ends it.
             voiceCaptured -> Unit
             longPressFired -> Unit
@@ -775,6 +775,6 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private companion object {
-        const val VOICE_LONG_PRESS_DELAY_MS = 3_000L
+        const val VOICE_LONG_PRESS_DELAY_MS = 1_000L
     }
 }
