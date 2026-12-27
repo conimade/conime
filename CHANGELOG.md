@@ -2,6 +2,12 @@
 
 ## 未发布 — 2026-12-25
 
+### 重构（双端长语音 VAD + 10 秒滑窗分段定稿）
+
+- 共用算法：`conime-core` 新增 `clean_voice_segment(text, chinese, is_forced_cut)`，自然停顿保留句末标点，10 秒强制切分剥离末尾 `。！？.!?` 且保留逗号，并暴露 JNI `nativeCleanVoiceSegment`；`conime-voice::segmenter` 实现 `FlushReason`、20 ms 短时 RMS 能量谷底查找、9.0–10.5 秒软切分、10.5 秒硬切分 150 ms（2400 采样点）Overlap、700 ms 自然停顿与 180 秒会话熔断。
+- Windows：语音引擎改为「流式 Zipformer 预览 + 串行 SenseVoice bounded 队列」双通道，切段时重置流式状态并递增 `segment_id`；队列积压达到 2 段时自动降级为流式兜底文本，防止采集阻塞与内存上涨；松开热键仅发送 FlushAndStop，等待队列排空后依次发出 `SegmentCommit`、`Final` 与 `State(Idle)`。协议新增 `SegmentCommit { seq, text }` 与 `Partial.segment_id`（兼容旧无 id 的 `PARTIAL` 行）；TSF 按 `segment_id` 丢弃过期预览，收到 `SegmentCommit` 即替换并结束当前 `ITfComposition` 正式上屏，继续保持下一段组字；语音胶囊累计已上屏字数并触发 300 ms 绿色脉冲。
+- Android：新增纯 Kotlin `AudioSegmenter.kt`（与 Rust 相同参数与 150 ms Overlap）及 JVM 单测；`LocalSpeechRecognizer` 将流式预览与单线程 `ExecutorService` SenseVoice 串行定稿解耦，按 `segmentId` 有序提交，队列积压 ≥2 段时降级为流式兜底；`VoiceInputController` 新增 `onPartialResult(segmentId, text)` / `onSegmentCommit(segmentId, text)` / `onFinalSessionComplete()` 并过滤过期 `segmentId`；`ConimeImeService` 通过 `commitText` 无缝替换 composing 文本分段上屏；`VoicePanel` 显示「正在聆听…（已上屏 N 字）」；`SelfTestActivity` 新增分段边界、强制切分去句号及简繁四模式分段输出一致性断言。
+
 ### 修复（`build.cmd` 图形进度窗口最小化后无法恢复）
 
 - 构建图形界面（`tools/build_gui.ps1`）在手动 `Application.DoEvents()` 消息泵循环中改用 `[System.Threading.Thread]::Sleep` 替代 PowerShell `Start-Sleep`。Windows PowerShell 5.1 的 `Start-Sleep` 会运行自己的管道/消息循环并吞掉任务栏点击/Alt+Tab 发送的 `WM_SYSCOMMAND`（`SC_MINIMIZE` / `SC_RESTORE`）消息，导致最小化后的进度/完成窗口无法通过任务栏或 Alt+Tab 恢复；`Invoke-WithProgress` 与 `Wait-ProgressUiClosed` 均已修正。
@@ -58,6 +64,8 @@
 
 ### 验证
 
+- `cargo test -p conime-core`：16 项通过（含自然停顿保留句号、强制切分去句号/保留逗号）；`cargo test -p conime-voice-protocol`：5 项通过（含 `SegmentCommit` 与带 `segment_id` 的 `Partial` 往返）；`cargo test -p conime-voice --lib`：20 项通过（含 25 秒连续流三段切分、硬切 150 ms Overlap、700 ms 自然停顿与队列饱和降级）；`cargo build -p conime-tray` 无警告通过；`windows\build.ps1 -Test` 通过。
+- Android：`gradlew testDebugUnitTest --tests "com.conime.ime.voice.AudioSegmenterTest"` 通过（含 60 秒连续流与 5×3 秒+0.8 秒停顿用例）；`gradlew assembleDebug` 通过；真机 `adb shell am start -n com.conime.ime/.SelfTestActivity` 输出 `done checks=74391 failures=0`。
 - `cargo test --manifest-path Cargo.toml -p conime-voice`：12 项单元测试 + 6 项集成测试全部通过（含 `preload_keeps_models_resident_and_first_start_reuses_them` 与新增 `start_while_models_load_emits_initializing_and_buffers_audio`，覆盖启动预加载、常驻复用与禁用释放、加载期 `Initializing` 状态及缓冲音频在模型就绪后的完整识别）。
 - `windows\build.ps1 -Test`：Rust x64 Release 构建通过，全部工作区单元/集成测试、`engine_tests`（含 Shift 单击模式切换状态机与英文模式 26 字母大小写/透传/长按禁用用例）与 `com_smoke`（含 `conime_tsf.dll` 内嵌品牌图标与实现 DLL 中/英文状态图标资源加载及差异检查）通过；本次开始菜单修复后重新构建并复跑全部测试通过。
 - Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 均通过（仅既有弃用警告）；Release APK 318,791,933 字节（约 304 MiB），检查确认 `assets/sherpa/*.onnx` 与 `conime_core.bin` 均以 stored（未压缩）方式打包。

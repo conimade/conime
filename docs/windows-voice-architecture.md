@@ -36,7 +36,7 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 热键拦截由 conime-tray 的全局低级键盘钩子（WH_KEYBOARD_LL）统一执行，仅在 voice_enabled == true 且存在已聚焦的 Conime TSF 上下文（TSF 通过管道上报 Command::Focus）时生效，从而覆盖 Windows 11 记事本等不会把右 Alt 送入 ITfKeyEventSink 的现代宿主，同时不影响普通菜单 Alt 与其他应用。TSF 文本服务的 ITfKeyEventSink 仍保留同样的热键兜底处理与焦点同步：
 • 托盘 WH_KEYBOARD_LL 钩子（主路径）：
 	• 匹配配置的右 Alt / 右 Ctrl / F2 / F3；右 Alt 同时兼容 VK_RMENU 与带扩展位（bit 24）的 VK_MENU，并吞掉可能伴随合成的 VK_LCONTROL，防止 AltGr 激活宿主菜单。
-	• 吞掉热键按下、自动连发（重复 keydown）与松开事件；首次按下直接向 conime-voice 发送 Start，松开时发送 Stop，焦点切换或设置变更时发送 Cancel。
+	• 吞掉热键按下、自动连发（重复 keydown）与松开事件；首次按下直接向 conime-voice 发送 Start，松开时发送 FlushAndStop（Command::Stop），等待引擎排空串行 SenseVoice 队列中剩余片段并发出 `SegmentCommit` 与 `Final`、回到空闲状态后再切回托盘空闲态，焦点切换或设置变更时发送 Cancel。
 	• 钩子回调运行在 conime-tray 的消息循环线程，通过 KBDLLHOOKSTRUCT 的 LLKHF_UP / LLKHF_EXTENDED 标志区分按下、松开与扩展键，非热键事件始终 CallNextHookEx 透传。
 • TSF OnTestKeyDown / OnKeyDown / OnTestKeyUp / OnKeyUp（兜底与状态同步）：
 	• OnTestKeyDown / OnTestKeyUp 只判定并设置 *pfEaten = TRUE，不在测试回调中改变录音状态；真正的状态转换在 OnKeyDown / OnKeyUp 中完成。
@@ -44,12 +44,13 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 	• 精确匹配配置的热键（默认 wParam == VK_RMENU 时，必须在 lParam 中校验扩展键标志位 bit 24 == 1，以严格区分左 Alt 与右 Alt）。
 	• 拦截自动连发（Auto-Repeat）：长按按键期间 Windows 会持续触发重复的 WM_KEYDOWN（lParam 的 bit 30 == 1），必须过滤掉重复按下事件，仅在首次按下时触发录音。
 	• 返回 *pfEaten = TRUE 吞掉该按键事件，防止触发宿主窗口菜单栏焦点激活；向 conime-tray 发送 StartVoice 指令并显示录音状态浮层。
-• 流式预览更新：
-	• 收到 PartialText 后，通过 TSF EditSession 创建或更新当前 ITfComposition 范围，在光标处展示正在组字的虚线预览文本。
+• 分段预览与定稿更新：
+	• 收到 `Partial { segment_id, text }` 后，丢弃 `segment_id` 小于当前活跃段号的过期包，通过 TSF EditSession 创建或更新当前 ITfComposition 范围，在光标处展示正在组字的虚线预览文本。
+	• 收到 `SegmentCommit { seq, text }` 后，将活跃段号推进到 `seq + 1`，用 EditSession 将当前 ITfComposition 内容替换为定稿文本并调用 EndComposition 完成正式上屏，随后保持录音态等待下一段 `Partial` 自动创建新的 Composition。
 	• 管道事件在后台线程接收后通过 PostMessageW 投递到 TSF UI 线程，再在 UI 线程中执行 RequestEditSession，避免跨线程调用 TSF 编辑接口。
 • OnTestKeyUp / OnKeyUp：
-	• 检测到目标热键抬起时，立即将浮层切换为「识别中…」（保证松手瞬间的即时视觉反馈），并向 conime-tray 发送 StopVoice 指令（后台会自动补采 300ms 尾音后再执行定稿）。
-	• 收到 FinalText 后，通过 EditSession 将定稿文本替换当前 Composition 内容并调用 EndComposition 完成正式上屏（若无激活的 Composition，则通过 ITfInsertAtSelection 直接插入光标处），随后隐藏录音浮层。
+	• 检测到目标热键抬起时，立即将浮层切换为「识别中…」（保证松手瞬间的即时视觉反馈），并向 conime-tray 发送 FlushAndStop 指令（后台会自动补采 300ms 尾音、切出最后一段并由串行队列定稿）。
+	• 收到 `Final(text)` 后，通过 EditSession 将最后一段定稿文本替换当前 Composition 内容并调用 EndComposition 完成正式上屏（若无激活的 Composition，则通过 ITfInsertAtSelection 直接插入光标处；若该文本已作为最后一个 `SegmentCommit` 上屏则只结束会话），随后隐藏录音浮层。
 
 3. 音频前端（前后 300ms 缓冲 + Silero VAD）与推理引擎（rust/conime-voice & rust/conime-tray）
 
@@ -64,7 +65,8 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 	• 定稿阶段先将包含前后 300ms 保护的完整音频送入 SherpaOnnxVoiceActivityDetector 提取有效人声片段（SpeechSegment）并拼接；若 VAD 未检测到有效人声，直接返回空字符串（触发「没有听清，请再说一次」），彻底消除空调声、键盘敲击声等纯环境噪音产生的幻觉乱码。
 • 双模型推理与文本后处理管线：
 	• 复用 app/src/main/assets/sherpa/ 目录下的流式双语模型（zipformer-small-bilingual-zh-en int8）与定稿模型（sense-voice-zh-en-ja-ko-yue int8），SenseVoice 初始化 language 参数保持自动检测（"" / "auto"），支持纯中文、纯英文及中英混说。
-	• 定稿结果依次传入 conime_core::clean_voice_text()（剔除停顿处的“嗯、额”等语气词、折叠口吃重复词、保留句中逗号与问号、剥离句末多余句号）以及 conime-core 的简繁转换接口（跟随 Windows 设置中的「简繁四模式」）。
+	• 分段定稿流水线（`conime-voice/src/segmenter.rs` 与 `engine.rs`）：音频同时送入流式 Zipformer（实时 `Partial { segment_id, text }`）与 `ChunkedAudioAccumulator`。自然停顿达到 700 ms 触发 `VadPause`；连续语音进入 9.0–10.5 秒窗口后扫描 20 ms 短时 RMS 能量谷底触发 `MaxDurationSoftCut`，到达 10.5 秒触发 `MaxDurationHardCut` 并保留末尾 150 ms（2400 采样点）Overlap 供下一段拼接；单次会话 180 秒熔断。切段后递增 `segment_id`、重置流式解码器，把音频推入容量 3 的 bounded 队列由独立串行 SenseVoice worker 按 FIFO 定稿；当积压达到 2 段时跳过 SenseVoice 推理，直接以已保存的流式兜底文本定稿，防止 CPU 推理过慢阻塞采集。
+	• 定稿结果传入 `conime_core::clean_voice_segment(raw, chinese, is_forced_cut)`（剔除“嗯、额”等语气词与口吃重复词；自然停顿保留句末标点，10 秒强制切分剥离 `。！？.!?` 但保留逗号）以及 conime-core 的简繁转换接口（跟随 Windows 设置中的「简繁四模式」），随后以 `SegmentCommit { seq, text }` 实时转发给 TSF。Android 端 `AudioSegmenter.kt` 对齐同一组切分参数并在独立单线程 Executor 上串行执行 SenseVoice 定稿，通过 `onSegmentCommit` 分段 `commitText` 上屏。
 • 启动预加载与常驻：`conime_tray.exe` 启动时若已启用语音输入，立即在独立后台线程加载模型（先初始化 Silero VAD，再并行加载流式 Zipformer 与离线 SenseVoice，随后并行执行 0.5 秒静音的 VAD / 流式 / 定稿全链路预热），并最佳努力调用 `SetProcessWorkingSetSize` 将工作集最小/最大配额设为 512 MB / 1 GB，降低后台闲置被裁剪的概率（该 API 设置工作集配额，并非 `VirtualLock` 硬锁页）。启用期间模型常驻内存、不设闲置卸载；仅在用户关闭语音输入或托盘进程退出时释放。登录自启项与 `ensure_tray_running()` 传入 `--autostart`：启用语音时托盘先降为低于正常优先级预加载，加载完成（或 60 秒兜底）后恢复普通优先级。
 • 冷启动初始化态：模型加载期间按热键不再阻塞守护循环或返回模型错误；`conime-voice-protocol` 的 `VoiceState::Initializing` 通知 TSF 与胶囊显示「语音引擎加载中，请稍候…」，守护进程同时从麦克风缓冲预卷与本次说话音频，模型就绪后自动回放缓冲并切换到「正在聆听…」/「识别中…」；仅真正加载失败才上报 `ModelUnavailable`。
 • 中英文输入模式与语音协同（未发布）：TSF 以独立的 `Shift` 按下/松开检测切换注音/英文直输（组合键不切换），英文模式字母键直接提交 ASCII，不进入组字。离线语音输入不随键盘模式改变策略，TSF 兜底与托盘全局热键均固定构造 `StartOptions { chinese: true, ... }`，英文模式下同样支持中英文混说并保持与中文模式一致的标点清洗与简繁转换，定稿直接提交当前上下文。输入法实现 DLL 同时注册 `GUID_LBI_INPUTMODE` 语言栏按钮项并实现 `ITfLangBarItemButton` / `ITfSource`，内嵌中文 `中` / 英文 `A` 状态图标；模式切换时写入线程 manager 的 `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`（`TF_CONVERSIONMODE_NATIVE` / `TF_CONVERSIONMODE_ALPHANUMERIC`）并调用 `ITfLangBarItemSink::OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP)`，使 Windows 系统托盘输入指示器与 `Shift` 单击同步更新，`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 保持开启。
@@ -74,8 +76,8 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 • 语音胶囊由 `conime-ui` 的 `VoiceCapsuleWindow`（兼容别名 `VoiceCapsule`）实现，内部持有 `BandAwareWindow`；候选窗、提交动画浮层、虚拟键盘与语音胶囊统一通过 `window_band.rs` 创建，宿主 Band 变化时销毁旧 HWND 并在目标 Band 重建，语音胶囊重建期间保留当前可见阶段、锚点、音量与提示/预览文本。
 • `conime-ui/src/window_band.rs` 用 `OnceLock` 缓存 `user32.dll` 的 `GetWindowBand` / `CreateWindowInBand`：高 Band 优先调用 `CreateWindowInBand`，API 不存在、返回空句柄/被系统放到桌面层或 `ZBID_DESKTOP` 时回退 `CreateWindowExW`；空/无效宿主句柄与原始 Band 0 归一化为 `ZBID_DESKTOP`。TSF 通过活跃 `ITfContextView::GetWnd()` 获取宿主 HWND，空时依次回退 `GetFocus()`、`GetForegroundWindow()`。`BandAwareWindow` 记录请求 Band，回退创建后不会因实际仍在桌面层而反复销毁重建。
 • 浮层位置跟随当前输入光标：录音/识别/提示期间 TSF 以只读 EditSession 定时读取 `ITfContext::GetSelection` 与 `ITfContextView::GetTextExt` 更新锚点并同步重绘胶囊（无法取得时使用最近一次锚点），不再只在组合文本变化时才更新。
-• 浮层清晰反馈五种视觉状态：「语音引擎加载中，请稍候…」（非错误提示，持续显示至模型就绪或被取消）、「正在聆听…」（附带基于实时 PCM 振幅计算的音量条）、流式预览文本、「识别中…」、以及无有效语音/错误提示（短暂提示后自动隐藏）；流式 `Partial` 事件同时更新 TSF 组合文本与胶囊预览。
-• `conime-voice-protocol` 仅传纯数据/状态帧（`State`、`Level`、`Partial`、`Final`、`Error`）并导出 `VoiceUiFrame` 状态投影枚举（`Initializing`、`Listening { rms_level }`、`StreamingPreview { text }`、`Recognizing`、`Finalized { text }`、`Cancelled { reason }`），不携带窗口坐标或显示指令。TSF 在 UI 线程消费事件并驱动胶囊，后台管道线程不直接操作 HWND。
+• 浮层清晰反馈五种视觉状态：「语音引擎加载中，请稍候…」（非错误提示，持续显示至模型就绪或被取消）、「正在聆听…」（附带基于实时 PCM 振幅计算的音量条）、流式预览文本、「识别中…」、以及无有效语音/错误提示（短暂提示后自动隐藏）；流式 `Partial` 事件同时更新 TSF 组合文本与胶囊预览。收到 `SegmentCommit` 时累计已上屏字数（如「正在聆听… · 已上屏 28 字」）并触发约 300 ms 绿色微光脉冲反馈，会话结束（`Final`/取消）时隐藏胶囊并重置计数。
+• `conime-voice-protocol` 仅传纯数据/状态帧（`State`、`Level`、`Partial { segment_id, text }`、`SegmentCommit { seq, text }`、`Final`、`Error`）并导出 `VoiceUiFrame` 状态投影枚举（`Initializing`、`Listening { rms_level }`、`StreamingPreview { text }`、`Recognizing`、`SegmentCommitted { seq, text }`、`Finalized { text }`、`Cancelled { reason }`），不携带窗口坐标或显示指令。TSF 在 UI 线程消费事件并驱动胶囊，后台管道线程不直接操作 HWND。
 
 5. 热重载窗口类隔离与清理（未发布）
 
