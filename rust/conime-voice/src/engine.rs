@@ -33,6 +33,10 @@ use crate::segmenter::{frame_rms, AudioChunk, ChunkedAudioAccumulator, FlushReas
 
 const LOOP_TICK: Duration = Duration::from_millis(5);
 const LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(60);
+/// Maximum microphone chunks folded into one daemon tick (32 × ~10 ms).
+/// Keeping each tick bounded lets control commands and pipe broadcasts stay
+/// responsive even under a burst of captured audio, without dropping samples.
+const MAX_AUDIO_BATCH: usize = 32;
 /// Bounded SenseVoice queue capacity and backlog at which the daemon degrades
 /// to the streaming fallback text instead of queueing more audio.
 pub const CHUNK_QUEUE_CAPACITY: usize = 3;
@@ -1045,8 +1049,11 @@ fn run_daemon(
         // Drain microphone chunks even when a control message is present so
         // audio keeps chronological order relative to Stop commands.
         let mut audio_batch = Vec::new();
-        while let Ok(chunk) = audio_rx.try_recv() {
-            audio_batch.push(chunk);
+        while audio_batch.len() < MAX_AUDIO_BATCH {
+            match audio_rx.try_recv() {
+                Ok(chunk) => audio_batch.push(chunk),
+                Err(_) => break,
+            }
         }
 
         for chunk in audio_batch {

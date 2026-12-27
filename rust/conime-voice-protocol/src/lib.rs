@@ -29,8 +29,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, WaitNamedPipeW,
-    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, SetNamedPipeHandleState, WaitNamedPipeW,
+    PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, Sleep};
 
@@ -551,15 +551,58 @@ pub fn send_command(pipe_name: &str, command: &Command, timeout_ms: u64) -> bool
     sent
 }
 
+/// One accepted pipe client. `stale` lets a broadcast that observes a
+/// saturated/broken client ask its reader thread to close the handle without
+/// racing the handle lifetime between threads.
+struct ClientEntry {
+    handle: usize,
+    stale: Arc<AtomicBool>,
+}
+
 /// Multi-client named-pipe server. Each accepted connection can both send
 /// commands and receive broadcast voice events.
 pub struct PipeServer {
     pipe_name: String,
     stop: Arc<AtomicBool>,
-    clients: Arc<Mutex<HashMap<u64, usize>>>,
+    clients: Arc<Mutex<HashMap<u64, ClientEntry>>>,
     threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
     accept_thread: Option<thread::JoinHandle<()>>,
     next_client_id: Arc<Mutex<u64>>,
+}
+
+/// Whether an event must not be silently dropped for a slow client.
+/// `Level` and `Partial` are ephemeral previews; committing/terminating frames
+/// need a short bounded grace period before a stuck client is evicted.
+fn is_critical_event(event: &VoiceEvent) -> bool {
+    matches!(
+        event,
+        VoiceEvent::State(_)
+            | VoiceEvent::SegmentCommit { .. }
+            | VoiceEvent::Final(_)
+            | VoiceEvent::Error(_)
+    )
+}
+
+/// Best-effort non-blocking write of one encoded frame to a client handle.
+/// Returns `Ok(())` on success, `Err(ERROR_NO_DATA)` when the client's pipe
+/// buffer is full, or `Err(other)` when the pipe is broken.
+unsafe fn write_frame(handle: HANDLE, bytes: &[u8]) -> Result<(), u32> {
+    let mut written: u32 = 0;
+    let ok = WriteFile(
+        handle,
+        bytes.as_ptr(),
+        bytes.len() as u32,
+        &mut written,
+        ptr::null_mut(),
+    );
+    if ok != 0 {
+        return if written == bytes.len() as u32 {
+            Ok(())
+        } else {
+            Err(ERROR_NO_DATA)
+        };
+    }
+    Err(GetLastError())
 }
 
 /// Per-client lifecycle event from the pipe server. The tray uses client ids
@@ -644,9 +687,28 @@ impl PipeServer {
                         *ids = id.wrapping_add(1);
                         id
                     };
+                    // Broadcasts must never wait on a stalled host: switch this
+                    // server handle to non-blocking writes so a full client pipe
+                    // buffer fails fast instead of freezing the voice daemon.
+                    let mut mode = PIPE_NOWAIT;
+                    unsafe {
+                        SetNamedPipeHandleState(
+                            handle,
+                            &mut mode,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        );
+                    }
                     let raw_handle = handle as usize;
+                    let stale = Arc::new(AtomicBool::new(false));
                     if let Ok(mut map) = accept_clients.lock() {
-                        map.insert(id, raw_handle);
+                        map.insert(
+                            id,
+                            ClientEntry {
+                                handle: raw_handle,
+                                stale: stale.clone(),
+                            },
+                        );
                     }
                     let handler = handler.clone();
                     let stop = accept_stop.clone();
@@ -658,7 +720,9 @@ impl PipeServer {
                             handler(PipeEvent::Connected(id));
                             let mut decoder = LineDecoder::new();
                             let mut buffer = [0u8; 2048];
-                            while !stop.load(Ordering::SeqCst) {
+                            while !stop.load(Ordering::SeqCst)
+                                && !stale.load(Ordering::SeqCst)
+                            {
                                 let mut available: u32 = 0;
                                 let ok = unsafe {
                                     PeekNamedPipe(
@@ -721,32 +785,59 @@ impl PipeServer {
         })
     }
 
+    /// Deliver one event to all connected clients without ever blocking the
+    /// caller on a stalled host. A client whose pipe buffer fills up loses
+    /// ephemeral `Level`/`Partial` frames; critical frames get a short bounded
+    /// grace period, after which the unread client is evicted so its reader
+    /// thread can close the handle and the IME can reconnect.
     pub fn broadcast(&self, event: &VoiceEvent) {
         let mut line = encode_event(event);
         line.push('\n');
         let bytes = line.as_bytes();
-        let mut closed = Vec::new();
-        if let Ok(clients) = self.clients.lock() {
-            for (&id, &raw) in clients.iter() {
-                let mut written: u32 = 0;
-                let ok = unsafe {
-                    WriteFile(
-                        raw as HANDLE,
-                        bytes.as_ptr(),
-                        bytes.len() as u32,
-                        &mut written,
-                        ptr::null_mut(),
-                    )
-                };
-                if ok == 0 || written != bytes.len() as u32 {
-                    closed.push(id);
+        let critical = is_critical_event(event);
+        let snapshot: Vec<(u64, usize, Arc<AtomicBool>)> = {
+            let Ok(clients) = self.clients.lock() else {
+                return;
+            };
+            clients
+                .iter()
+                .map(|(&id, entry)| (id, entry.handle, entry.stale.clone()))
+                .collect()
+        };
+
+        let mut evict = Vec::new();
+        for (id, raw, stale) in snapshot {
+            let handle = raw as HANDLE;
+            let mut result = unsafe { write_frame(handle, bytes) };
+            // Only critical frames wait briefly for a busy client; the bound
+            // keeps the voice daemon responsive even with hung host processes.
+            if result == Err(ERROR_NO_DATA) && critical {
+                let deadline = Instant::now() + Duration::from_millis(20);
+                while result == Err(ERROR_NO_DATA) && Instant::now() < deadline {
+                    sleep_ms(2);
+                    result = unsafe { write_frame(handle, bytes) };
+                }
+            }
+            match result {
+                Ok(()) => {}
+                Err(ERROR_NO_DATA) => {
+                    if critical {
+                        stale.store(true, Ordering::SeqCst);
+                        evict.push(id);
+                    }
+                }
+                Err(_) => {
+                    stale.store(true, Ordering::SeqCst);
+                    evict.push(id);
                 }
             }
         }
-        if !closed.is_empty() {
+        if !evict.is_empty() {
             if let Ok(mut clients) = self.clients.lock() {
-                for id in closed {
-                    clients.remove(&id);
+                for id in evict {
+                    if let Some(entry) = clients.remove(&id) {
+                        entry.stale.store(true, Ordering::SeqCst);
+                    }
                 }
             }
         }
@@ -1084,5 +1175,83 @@ mod tests {
         }
         assert_eq!(received.lock().unwrap()[1], Command::Stop);
         drop(listener);
+    }
+
+    #[test]
+    fn stalled_client_does_not_block_broadcast_and_is_evicted() {
+        let name = format!(r"\\.\pipe\conime_voice_stall_test_{}", std::process::id());
+        let server = PipeServer::start(&name, |_| {}).expect("start pipe server");
+        let mut healthy = PipeStream::connect(&name, 1500).expect("connect healthy listener");
+        // Deliberately never read from `stalled`: its 8 KB pipe buffer will
+        // saturate while the server keeps broadcasting.
+        let _stalled = PipeStream::connect(&name, 1500).expect("connect stalled listener");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.client_count() < 2 && Instant::now() < deadline {
+            sleep_ms(5);
+        }
+        assert_eq!(server.client_count(), 2, "both listeners should register");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_thread = received.clone();
+        let reader = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                if let PollResult::Events(batch) = healthy.poll_events() {
+                    received_thread.lock().unwrap().extend(batch);
+                } else {
+                    sleep_ms(2);
+                }
+            }
+        });
+
+        let filler = "字".repeat(200);
+        for _ in 0..64 {
+            server.broadcast(&VoiceEvent::Partial {
+                segment_id: 0,
+                text: filler.clone(),
+            });
+        }
+
+        let started = Instant::now();
+        for seq in 0..12 {
+            server.broadcast(&VoiceEvent::SegmentCommit {
+                seq,
+                text: filler.clone(),
+            });
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "broadcast must not block on a saturated client: {:?}",
+            started.elapsed()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.client_count() != 1 && Instant::now() < deadline {
+            sleep_ms(5);
+        }
+        assert_eq!(server.client_count(), 1, "stalled client must be evicted");
+
+        server.broadcast(&VoiceEvent::Final("最终文本".to_string()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, VoiceEvent::Final(_)))
+            && Instant::now() < deadline
+        {
+            sleep_ms(5);
+        }
+        assert!(
+            received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, VoiceEvent::Final(text) if text == "最终文本")),
+            "healthy listener must keep receiving critical frames"
+        );
+        stop.store(true, Ordering::SeqCst);
+        reader.join().expect("healthy reader thread");
     }
 }
