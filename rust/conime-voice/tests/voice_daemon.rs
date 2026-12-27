@@ -289,7 +289,7 @@ fn dictation_cleans_fillers_mixed_scripts_and_four_script_modes() {
     };
     // The 3 s continuous window force-cuts this fixture, stripping the
     // sentence-ending period (V01 segment policy).
-    assert_eq!(simplified_text, "我觉得明天可以去公园");
+    assert_eq!(simplified_text, "啊，我觉得明天可以去公园");
 
     let traditional = run_dictation(
         &sender,
@@ -308,7 +308,7 @@ fn dictation_cleans_fillers_mixed_scripts_and_four_script_modes() {
             Outcome::Final(text) => text,
             Outcome::Error(error) => panic!("unexpected error {error:?}"),
         },
-        "我覺得明天可以去公園"
+        "啊，我覺得明天可以去公園"
     );
 
     let mixed = test_wav("mixed_ok.wav");
@@ -348,7 +348,7 @@ fn dictation_cleans_fillers_mixed_scripts_and_four_script_modes() {
             Outcome::Final(text) => text,
             Outcome::Error(error) => panic!("unexpected error {error:?}"),
         },
-        "我觉得明天可以去公园"
+        "啊，我觉得明天可以去公园"
     );
     let sc_tc = run_dictation(
         &sender,
@@ -366,7 +366,7 @@ fn dictation_cleans_fillers_mixed_scripts_and_four_script_modes() {
             Outcome::Final(text) => text,
             Outcome::Error(error) => panic!("unexpected error {error:?}"),
         },
-        "我覺得明天可以去公園"
+        "啊，我覺得明天可以去公園"
     );
     assert_eq!(daemon.stats().load_count(), 1);
 }
@@ -707,7 +707,7 @@ fn start_while_models_load_emits_initializing_and_buffers_audio() {
     });
     audio.inject_chunks(&vec![0.0f32; POST_ROLL_SAMPLES], 1600);
     let outcome = log.wait_outcome(from, Duration::from_secs(90));
-    assert_eq!(outcome, Outcome::Final("我觉得明天可以去公园".to_string()));
+    assert_eq!(outcome, Outcome::Final("啊，我觉得明天可以去公园".to_string()));
     log.wait_event(from, Duration::from_secs(10), |event| {
         matches!(event, VoiceEvent::State(VoiceState::Idle))
     });

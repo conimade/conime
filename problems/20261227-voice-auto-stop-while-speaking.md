@@ -98,3 +98,19 @@
 - `cargo test -p conime-voice --lib`：20 passed（含 `hard_cut_keeps_exact_200ms_overlap` 与 25 秒九段切分断言）。
 - Android `assembleDebug` 通过并覆盖安装真机；`SelfTestActivity` 74392 项检查 0 失败。
 - Windows `windows\build.ps1 -Test` 全部通过（Rust 单测、`voice_daemon`、`engine_tests`、`com_smoke`）。
+
+## 追加修复（2026-12-27）：切片边界丢字升级为 400 ms Overlap + 文本去重 + 免 VAD 二次裁剪
+### 现象与原因
+- 3 秒切片后中间仍偶发丢字，原因为三者叠加：切分点劈在音节中间；定稿片段再经 Silero VAD 提取人声时裁剪掉边缘弱起音/尾音；仅加长音频重叠又会造成边界重字，因而不敢给足重叠。
+### 修复
+- 双端分段器将强制切分（2.7–3.0 s 软切分、3.0 s 硬切分、180 s 滚动熔断）的 Overlap 提升为切分点前 **400 ms（6400 采样点）**并拼到下一段开头；重叠前缀单独计数、不计入下一段 3 秒窗口，保持每 3 秒切一次；自然停顿切分不重叠。
+- 定稿链路中 Silero VAD 仅判断片段是否含有效人声，命中后把完整 PCM（含重叠前缀）送入 SenseVoice，不再做首尾裁剪。
+- `conime-core` 新增 `merge_segment_overlap(prev_tail, curr_text)` 并通过 JNI `nativeMergeSegmentOverlap` 暴露；Windows `engine.rs` 与 Android `CommitSequencer` 在上一段为强制切分时对当前段做最长 1–4 字前后缀去重（忽略标点/空白/英文大小写，避免把 `likes` 截成 `s`），无重叠时原样保留。由于 `conime-core` 不暴露汉字反查读音表，暂不做同音残字替换，只做字面重叠去重。
+- 补充边界保护：强制切分后的自然停顿/松键如果只剩重放的 400 ms Overlap 而没有新语音，不再产出重复空片段；Windows 降级收尾时若兜底文本为空，改用最近一次已提交文本，避免 `Final("")` 导致整段结果丢失。
+### 验证
+- `cargo test -p conime-core`：17 passed（新增 `merge_segment_overlap_strips_boundary_duplicate`）。
+- `cargo test -p conime-voice --lib`：21 passed（含 400 ms Overlap、Overlap-only 尾段丢弃与 25 秒九段切分断言）。
+- `cargo test --workspace`：全部通过（含 `voice_daemon` 6 passed）。
+- `.\gradlew.bat testDebugUnitTest`：BUILD SUCCESSFUL（`AudioSegmenterTest` 12 passed）；`assembleDebug` 通过并覆盖安装真机。
+- `windows\build.ps1 -Test`：全部通过（Rust 单测、`voice_daemon` 6 passed、`engine_tests`、`com_smoke`）。
+- Android 真机分段定稿实测通过（用户确认）。

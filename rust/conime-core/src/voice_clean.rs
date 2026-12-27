@@ -400,6 +400,104 @@ pub fn clean_voice_segment(raw: &str, chinese: bool, is_forced_cut: bool) -> Str
     clean_tokens(tokenize(raw, chinese), chinese, policy)
 }
 
+fn is_overlap_ignorable(c: char) -> bool {
+    c.is_whitespace()
+        || is_cn_punct_char(c)
+        || c.is_ascii_punctuation()
+        || matches!(c, '“' | '”' | '‘' | '’' | '（' | '）' | '《' | '》' | '「' | '」' | '『' | '』' | '…' | '—' | '·')
+}
+
+fn normalize_overlap_char(c: char) -> char {
+    if c.is_ascii_uppercase() {
+        c.to_ascii_lowercase()
+    } else {
+        c
+    }
+}
+
+/// Remove a duplicated boundary prefix from `curr_text` when it repeats the
+/// tail of the previously committed segment.
+///
+/// Forced cuts replay the last 400 ms of audio at the start of the next
+/// segment, so 1–4 characters around the cut may be recognised in both
+/// segments.  Matching ignores punctuation/whitespace and ASCII case, keeps
+/// the longest suffix/prefix overlap, then strips the matched prefix plus any
+/// leading punctuation left behind.  When no overlap is found the current
+/// text is returned unchanged (verbatim transcription is preserved).
+pub fn merge_segment_overlap(prev_tail: &str, curr_text: &str) -> String {
+    if prev_tail.is_empty() || curr_text.is_empty() {
+        return curr_text.to_string();
+    }
+    let prev: Vec<char> = prev_tail
+        .chars()
+        .filter(|&c| !is_overlap_ignorable(c))
+        .map(normalize_overlap_char)
+        .collect();
+    if prev.is_empty() {
+        return curr_text.to_string();
+    }
+    let prev_tail_chars: Vec<char> = {
+        let start = prev.len().saturating_sub(6);
+        prev[start..].to_vec()
+    };
+    let curr_filtered: Vec<char> = curr_text
+        .chars()
+        .filter(|&c| !is_overlap_ignorable(c))
+        .map(normalize_overlap_char)
+        .collect();
+    if curr_filtered.is_empty() {
+        return curr_text.to_string();
+    }
+    let max_overlap = 4usize
+        .min(prev_tail_chars.len())
+        .min(curr_filtered.len());
+    let mut matched = 0usize;
+    let mut matched_start = 0usize;
+    for k in (1..=max_overlap).rev() {
+        let prev_start = prev_tail_chars.len() - k;
+        if prev_tail_chars[prev_start..] == curr_filtered[..k] {
+            matched = k;
+            matched_start = prev_start;
+            break;
+        }
+    }
+    if matched == 0 {
+        return curr_text.to_string();
+    }
+    // Walk the original string consuming `matched` content characters, then
+    // drop punctuation/whitespace that was attached to the overlap boundary.
+    let mut consumed = 0usize;
+    let mut split_at = curr_text.len();
+    for (index, c) in curr_text.char_indices() {
+        if is_overlap_ignorable(c) {
+            continue;
+        }
+        consumed += 1;
+        if consumed == matched {
+            split_at = index + c.len_utf8();
+            break;
+        }
+    }
+    let rest = &curr_text[split_at..];
+    // Avoid chopping a Latin word in half ("like" vs "likes"); a whitespace or
+    // punctuation boundary after the match is fine.
+    let matched_has_latin = prev_tail_chars[matched_start..]
+        .iter()
+        .any(|c| c.is_ascii_alphanumeric());
+    if matched_has_latin
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        return curr_text.to_string();
+    }
+    let trimmed = rest.trim_start_matches(|c: char| {
+        c.is_whitespace() || is_clause_punct(c) || is_cn_punct_char(c) || c.is_ascii_punctuation()
+    });
+    trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,6 +614,28 @@ mod tests {
         assert_eq!(clean_voice_segment("我想说的是，", true, true), "我想说的是，");
         assert_eq!(clean_voice_segment("我想说的是，。", true, true), "我想说的是，");
         assert_eq!(clean_voice_segment("没有标点", true, true), "没有标点");
+    }
+
+    #[test]
+    fn merge_segment_overlap_strips_boundary_duplicate() {
+        assert_eq!(
+            merge_segment_overlap("今天天气真不错", "不错，我们出去走走"),
+            "我们出去走走"
+        );
+        assert_eq!(
+            merge_segment_overlap("今天天气真不错。", "不错！我们出去走走"),
+            "我们出去走走"
+        );
+        assert_eq!(merge_segment_overlap("一二三四五六", "三四五六七"), "七");
+        assert_eq!(merge_segment_overlap("今天天气", "明天去"), "明天去");
+        assert_eq!(merge_segment_overlap("", "你好"), "你好");
+        assert_eq!(merge_segment_overlap("你好", ""), "");
+        assert_eq!(merge_segment_overlap("Hello", "hello world"), "hello world");
+        assert_eq!(merge_segment_overlap("beautiful", "ful day"), "day");
+        assert_eq!(merge_segment_overlap("like", "likes this"), "likes this");
+        assert_eq!(merge_segment_overlap("不错", "不错"), "");
+        assert_eq!(merge_segment_overlap("我我我", "明天去"), "明天去");
+        assert_eq!(merge_segment_overlap("我我我", "我明天去"), "明天去");
     }
 
     #[test]

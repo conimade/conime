@@ -3,16 +3,17 @@
 //!
 //! Samples are mono 16 kHz f32 PCM. A segment is flushed on a natural VAD pause
 //! (700 ms) or, for continuous speech, at an energy valley inside the
-//! 2.7–3.0 s window, with a hard cut at 3.0 s that keeps the last 200 ms as
-//! overlap for the next segment.
+//! 2.7–3.0 s window, with a hard cut at 3.0 s that keeps the last 400 ms as
+//! overlap for the next segment. Natural pause cuts are silent boundaries and
+//! carry no overlap.
 
 pub const VOICE_SAMPLE_RATE: usize = 16_000;
 pub const FRAME_MS: usize = 20;
 pub const VAD_PAUSE_MS: u32 = 700;
 pub const SOFT_CUT_START_MS: u32 = 2_700;
 pub const HARD_CUT_MS: u32 = 3_000;
-pub const OVERLAP_MS: usize = 200;
-pub const OVERLAP_SAMPLES: usize = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000; // 3200
+pub const OVERLAP_MS: usize = 400;
+pub const OVERLAP_SAMPLES: usize = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000; // 6400
 pub const DEFAULT_MAX_SESSION_MS: u64 = 180_000;
 /// Short-time RMS below this threshold is treated as a silence valley.
 pub const SILENCE_RMS_THRESHOLD: f32 = 0.02;
@@ -126,6 +127,9 @@ pub struct ChunkedAudioAccumulator {
     next_session_fuse_ms: u64,
     session_limit_reached: bool,
     fuse_flush_pending: bool,
+    /// Samples at the start of `pending_pcm` replayed from the previous
+    /// segment's overlap; they do not count toward the next 3 s window.
+    overlap_prefix_len: usize,
 }
 
 impl Default for ChunkedAudioAccumulator {
@@ -151,6 +155,7 @@ impl ChunkedAudioAccumulator {
             next_session_fuse_ms: DEFAULT_MAX_SESSION_MS,
             session_limit_reached: false,
             fuse_flush_pending: false,
+            overlap_prefix_len: 0,
         }
     }
 
@@ -187,12 +192,20 @@ impl ChunkedAudioAccumulator {
         &self.pending_pcm
     }
 
+    fn overlap_prefix_len(&self) -> usize {
+        self.overlap_prefix_len.min(self.pending_pcm.len())
+    }
+
     fn duration_ms(&self, samples: usize) -> u32 {
         ((samples as u64 * 1000) / self.sample_rate.max(1) as u64) as u32
     }
 
     fn ms_to_samples(&self, ms: usize) -> usize {
         ms * self.sample_rate / 1000
+    }
+
+    fn overlap_samples(&self) -> usize {
+        (self.sample_rate * OVERLAP_MS / 1000).min(OVERLAP_SAMPLES)
     }
 
     /// Feed another PCM chunk with its VAD speech probability. Returns a
@@ -241,6 +254,7 @@ impl ChunkedAudioAccumulator {
 
     fn maybe_flush(&mut self) -> Option<AudioChunk> {
         // Natural pause: require some speech and 700 ms of trailing silence.
+        // Pause boundaries are silent, so no overlap is replayed.
         if self.has_speech && self.silence_duration_ms >= VAD_PAUSE_MS {
             let end = if self.last_voice_end > 0 {
                 self.last_voice_end
@@ -248,38 +262,37 @@ impl ChunkedAudioAccumulator {
                 self.pending_pcm.len()
             };
             let pcm = self.pending_pcm[..end].to_vec();
+            let has_new_audio = end > self.overlap_prefix_len();
             self.reset_pending();
-            if !pcm.is_empty() {
+            // After a forced cut the pending buffer starts with the replayed
+            // 400 ms overlap. If only silence followed, don't emit a duplicate
+            // overlap-only segment.
+            if !pcm.is_empty() && has_new_audio {
                 return Some(self.make_chunk(pcm, FlushReason::VadPause));
             }
+            return None;
         }
 
         if self.fuse_flush_pending {
             self.fuse_flush_pending = false;
             if !self.pending_pcm.is_empty() {
-                let raw_cut = self.pending_pcm.len();
-                let overlap = (self.sample_rate * OVERLAP_MS / 1000)
-                    .min(OVERLAP_SAMPLES.max(1))
-                    .min(raw_cut);
-                let pcm = self.pending_pcm[..raw_cut].to_vec();
-                let rest = self.pending_pcm[raw_cut - overlap..].to_vec();
-                self.pending_pcm = rest;
-                self.silence_duration_ms = 0;
-                self.last_voice_end = self.pending_pcm.len();
-                self.has_speech = true;
-                return Some(self.make_chunk(pcm, FlushReason::MaxDurationHardCut));
+                let cut = self.pending_pcm.len();
+                return Some(self.flush_forced_cut(cut, FlushReason::MaxDurationHardCut));
             }
         }
 
-        let pending_ms = self.pending_duration_ms();
+        let prefix = self.overlap_prefix_len();
+        let content_len = self.pending_pcm.len() - prefix;
+        let pending_ms = self.duration_ms(content_len);
         if pending_ms >= SOFT_CUT_START_MS {
             let scan_end_ms = pending_ms.min(HARD_CUT_MS);
-            let valley = find_energy_valley(
-                &self.pending_pcm,
-                self.sample_rate,
-                SOFT_CUT_START_MS as usize,
-                scan_end_ms as usize,
-            );
+            let valley = prefix
+                + find_energy_valley(
+                    &self.pending_pcm[prefix..],
+                    self.sample_rate,
+                    SOFT_CUT_START_MS as usize,
+                    scan_end_ms as usize,
+                );
             let frame_len = self.ms_to_samples(FRAME_MS).max(1);
             let valley_in_range = valley < self.pending_pcm.len();
             let frame_end = (valley + frame_len).min(self.pending_pcm.len());
@@ -289,34 +302,36 @@ impl ChunkedAudioAccumulator {
                 f32::MAX
             };
 
-            if valley_rms < SILENCE_RMS_THRESHOLD && valley >= self.ms_to_samples(SOFT_CUT_START_MS as usize) {
+            if valley_rms < SILENCE_RMS_THRESHOLD
+                && valley >= prefix + self.ms_to_samples(SOFT_CUT_START_MS as usize)
+            {
                 let cut = valley.max(1);
-                let pcm = self.pending_pcm[..cut].to_vec();
-                let rest = self.pending_pcm[cut..].to_vec();
-                self.pending_pcm = rest;
-                self.silence_duration_ms = self.duration_ms(self.pending_pcm.len());
-                self.last_voice_end = self.pending_pcm.len();
-                self.has_speech = false;
-                return Some(self.make_chunk(pcm, FlushReason::MaxDurationSoftCut));
+                return Some(self.flush_forced_cut(cut, FlushReason::MaxDurationSoftCut));
             }
 
             if pending_ms >= HARD_CUT_MS {
-                let raw_cut = self
-                    .ms_to_samples(HARD_CUT_MS as usize)
+                let raw_cut = (prefix + self.ms_to_samples(HARD_CUT_MS as usize))
                     .min(self.pending_pcm.len());
-                let overlap = (self.sample_rate * OVERLAP_MS / 1000)
-                    .min(OVERLAP_SAMPLES.max(1))
-                    .min(raw_cut);
-                let pcm = self.pending_pcm[..raw_cut].to_vec();
-                let rest = self.pending_pcm[raw_cut - overlap..].to_vec();
-                self.pending_pcm = rest;
-                self.silence_duration_ms = 0;
-                self.last_voice_end = self.pending_pcm.len();
-                self.has_speech = true;
-                return Some(self.make_chunk(pcm, FlushReason::MaxDurationHardCut));
+                return Some(self.flush_forced_cut(raw_cut, FlushReason::MaxDurationHardCut));
             }
         }
         None
+    }
+
+    /// Flush a forced cut and keep the last 400 ms before the cut as the
+    /// prefix of the next segment so a syllable straddling the boundary stays
+    /// intact.
+    fn flush_forced_cut(&mut self, cut_index: usize, reason: FlushReason) -> AudioChunk {
+        let cut = cut_index.clamp(1, self.pending_pcm.len());
+        let overlap = self.overlap_samples().min(cut);
+        let pcm = self.pending_pcm[..cut].to_vec();
+        let rest = self.pending_pcm[cut - overlap..].to_vec();
+        self.pending_pcm = rest;
+        self.overlap_prefix_len = overlap;
+        self.silence_duration_ms = 0;
+        self.last_voice_end = self.pending_pcm.len();
+        self.has_speech = true;
+        self.make_chunk(pcm, reason)
     }
 
     /// Flush whatever is buffered because the user released the hotkey.
@@ -333,8 +348,9 @@ impl ChunkedAudioAccumulator {
             self.pending_pcm.len()
         };
         let pcm = self.pending_pcm[..end].to_vec();
+        let only_overlap = end <= self.overlap_prefix_len();
         self.reset_pending();
-        if pcm.is_empty() {
+        if pcm.is_empty() || only_overlap {
             None
         } else {
             Some(self.make_chunk(pcm, FlushReason::SessionStop))
@@ -364,6 +380,7 @@ impl ChunkedAudioAccumulator {
         self.silence_duration_ms = 0;
         self.has_speech = false;
         self.last_voice_end = 0;
+        self.overlap_prefix_len = 0;
     }
 
     fn make_chunk(&self, pcm: Vec<f32>, reason: FlushReason) -> AudioChunk {
@@ -418,8 +435,8 @@ mod tests {
     }
 
     #[test]
-    fn hard_cut_keeps_exact_200ms_overlap() {
-        assert_eq!(OVERLAP_SAMPLES, 3_200);
+    fn hard_cut_keeps_exact_400ms_overlap() {
+        assert_eq!(OVERLAP_SAMPLES, 6_400);
         let mut acc = ChunkedAudioAccumulator::new();
         let frame = sine(VOICE_SAMPLE_RATE * FRAME_MS / 1000, 200.0, 0.3);
         let mut emitted = None;
@@ -433,7 +450,8 @@ mod tests {
         assert_eq!(chunk.reason, FlushReason::MaxDurationHardCut);
         assert!(chunk.is_forced_cut);
         assert_eq!(acc.pending_len(), OVERLAP_SAMPLES);
-        assert!(chunk.pcm.len() >= VOICE_SAMPLE_RATE * 3);
+        assert_eq!(chunk.pcm.len(), VOICE_SAMPLE_RATE * 3);
+        assert_eq!(chunk.duration_ms, 3_000);
         // The retained overlap equals the tail of the emitted chunk.
         assert_eq!(
             &acc.pending_pcm()[..OVERLAP_SAMPLES],
@@ -464,6 +482,36 @@ mod tests {
         assert!(chunk.is_forced_cut);
         assert!(chunk.duration_ms >= SOFT_CUT_START_MS);
         assert!(chunk.duration_ms < HARD_CUT_MS);
+        // The next pending segment replays the last 400 ms before the cut.
+        assert!(acc.pending_len() >= OVERLAP_SAMPLES);
+        let tail_start = chunk.pcm.len() - OVERLAP_SAMPLES.min(chunk.pcm.len());
+        assert_eq!(
+            &acc.pending_pcm()[..OVERLAP_SAMPLES.min(chunk.pcm.len())],
+            &chunk.pcm[tail_start..]
+        );
+    }
+
+    #[test]
+    fn overlap_only_tail_after_forced_cut_is_discarded() {
+        let mut acc = ChunkedAudioAccumulator::new();
+        let frame_len = VOICE_SAMPLE_RATE * FRAME_MS / 1000;
+        let speech = sine(frame_len, 200.0, 0.3);
+        let silence = vec![0.0f32; frame_len];
+        let mut forced = None;
+        for _ in 0..(HARD_CUT_MS / FRAME_MS as u32 + 1) {
+            if let Some(chunk) = acc.push_frame(&speech, 1.0) {
+                forced = Some(chunk);
+                break;
+            }
+        }
+        assert!(forced.is_some());
+        assert_eq!(acc.pending_len(), OVERLAP_SAMPLES);
+        // Trailing silence must not flush the replayed overlap as a duplicate.
+        for _ in 0..50 {
+            assert!(acc.push_frame(&silence, 0.0).is_none());
+        }
+        assert!(acc.flush_session_stop().is_none());
+        assert_eq!(acc.pending_len(), 0);
     }
 
     #[test]
@@ -505,14 +553,18 @@ mod tests {
         }
         assert_eq!(chunks.len(), 9, "durations={:?}", chunks.iter().map(|c| c.duration_ms).collect::<Vec<_>>());
         let total: u32 = chunks.iter().map(|c| c.duration_ms).sum();
-        // Eight 200 ms overlaps are replayed across boundaries.
-        assert!(total >= 26_400 && total <= 26_800, "total={total}");
+        // Eight 400 ms overlaps are replayed across boundaries while the
+        // transcript cut cadence stays at every 3 s of new audio.
+        assert!(total >= 28_000 && total <= 28_400, "total={total}");
         assert!(chunks[..8]
             .iter()
             .all(|c| c.reason == FlushReason::MaxDurationHardCut));
         assert_eq!(chunks[8].reason, FlushReason::SessionStop);
         assert!(chunks[0].duration_ms >= 3_000 && chunks[0].duration_ms <= 3_060);
-        assert!(chunks[8].duration_ms >= 2_500 && chunks[8].duration_ms <= 2_700);
+        assert!(chunks[1..8]
+            .iter()
+            .all(|c| c.duration_ms >= 3_350 && c.duration_ms <= 3_460));
+        assert!(chunks[8].duration_ms >= 1_350 && chunks[8].duration_ms <= 1_450);
         assert!(acc.pending_len() == 0);
         assert!(acc.pending_pcm().is_empty());
     }

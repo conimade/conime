@@ -157,6 +157,18 @@ internal object NativeCore {
     private external fun nativeCleanVoiceText(text: String, chinese: Boolean): String?
     private external fun nativeCleanVoiceSegment(text: String, chinese: Boolean, isForcedCut: Boolean): String?
 
+    /** Remove a duplicated prefix caused by the 400 ms forced-cut audio overlap. */
+    fun mergeSegmentOverlap(prevTail: String, currText: String): String {
+        if (prevTail.isEmpty() || currText.isEmpty() || !loadLibrary()) return currText
+        return try {
+            nativeMergeSegmentOverlap(prevTail, currText) ?: currText
+        } catch (_: Throwable) {
+            currText
+        }
+    }
+
+    private external fun nativeMergeSegmentOverlap(prevTail: String, currText: String): String?
+
     private val EMPTY = IntArray(0)
 
     private const val STATE_UNLOADED = 0

@@ -8,7 +8,8 @@ import kotlin.math.sqrt
  * Samples are mono 16 kHz f32 PCM. A segment is flushed on a natural VAD pause
  * (700 ms) or, for continuous speech, at the lowest-energy 20 ms valley inside
  * the 2.7–3.0 s window. Reaching the 3.0 s hard limit also flushes and keeps
- * the last 200 ms as overlap for the next segment so no syllable is clipped.
+ * the last 400 ms as overlap for the next segment so no syllable is clipped.
+ * Natural pause cuts are silent boundaries and carry no overlap.
  *
  * Pure Kotlin (no Android dependencies) so it can be covered by local JVM
  * unit tests.
@@ -48,6 +49,9 @@ class AudioSegmenter(
     private var nextSessionFuseMs = DEFAULT_MAX_SESSION_MS
     private var sessionLimitReached = false
     private var fuseFlushPending = false
+    // Samples at the start of pendingPcm replayed from the previous segment's
+    // overlap; they do not count toward the next 3 s window.
+    private var overlapPrefixSamples = 0
 
     private val rate: Int = sampleRate.coerceAtLeast(1)
 
@@ -80,6 +84,9 @@ class AudioSegmenter(
         ((samples.toLong() * 1000L) / rate).toInt()
 
     private fun msToSamples(ms: Int): Int = ms * rate / 1000
+
+    private fun overlapSamples(): Int =
+        minOf(rate * OVERLAP_MS / 1000, OVERLAP_SAMPLES).coerceAtLeast(0)
 
     /**
      * Feed one PCM block with its VAD speech probability. Returns a flushed
@@ -124,37 +131,33 @@ class AudioSegmenter(
 
     private fun maybeFlush(): AudioChunk? {
         // Natural pause: require some speech and 700 ms of trailing silence.
+        // Pause boundaries are silent, so no overlap is replayed.
         if (hasSpeech && silenceDurationMs >= VAD_PAUSE_MS) {
             val end = if (lastVoiceEnd > 0) lastVoiceEnd else pendingLength
             val pcm = copyRange(0, end)
+            val hasNewAudio = end > overlapPrefixSamples.coerceAtMost(pendingLength)
             resetPending()
-            if (pcm.isNotEmpty()) {
+            if (pcm.isNotEmpty() && hasNewAudio) {
                 return makeChunk(pcm, FlushReason.VAD_PAUSE)
             }
+            return null
         }
 
         if (fuseFlushPending) {
             fuseFlushPending = false
             if (pendingLength > 0) {
-                val rawCut = pendingLength
-                val overlap = minOf(
-                    rate * OVERLAP_MS / 1000, OVERLAP_SAMPLES, rawCut
-                )
-                val pcm = copyRange(0, rawCut)
-                val rest = copyRange(rawCut - overlap, pendingLength)
-                setPending(rest, rest.size)
-                silenceDurationMs = 0
-                lastVoiceEnd = pendingLength
-                hasSpeech = true
-                return makeChunk(pcm, FlushReason.MAX_DURATION)
+                return flushForcedCut(pendingLength, FlushReason.MAX_DURATION)
             }
         }
 
-        val pendingMs = pendingDurationMs
+        val prefix = overlapPrefixSamples.coerceAtMost(pendingLength)
+        val contentLength = pendingLength - prefix
+        val pendingMs = durationMs(contentLength)
         if (pendingMs >= SOFT_CUT_START_MS) {
             val scanEndMs = minOf(pendingMs, HARD_CUT_MS)
             val valley = findEnergyValley(
-                pendingPcm, rate, SOFT_CUT_START_MS, scanEndMs
+                pendingPcm, rate, SOFT_CUT_START_MS, scanEndMs,
+                offset = prefix, length = contentLength
             )
             val frameLen = msToSamples(FRAME_MS).coerceAtLeast(1)
             val valleyInRange = valley < pendingLength
@@ -166,37 +169,38 @@ class AudioSegmenter(
             }
 
             if (valleyRms < SILENCE_RMS_THRESHOLD &&
-                valley >= msToSamples(SOFT_CUT_START_MS)
+                valley >= prefix + msToSamples(SOFT_CUT_START_MS)
             ) {
-                val cut = valley.coerceAtLeast(1)
-                val pcm = copyRange(0, cut)
-                val restLength = pendingLength - cut
-                val rest = copyRange(cut, pendingLength)
-                setPending(rest, restLength)
-                silenceDurationMs = durationMs(pendingLength)
-                lastVoiceEnd = pendingLength
-                hasSpeech = false
-                return makeChunk(pcm, FlushReason.MAX_DURATION)
+                return flushForcedCut(
+                    valley.coerceAtLeast(1), FlushReason.MAX_DURATION
+                )
             }
 
             if (pendingMs >= HARD_CUT_MS) {
                 val rawCut = minOf(
-                    msToSamples(HARD_CUT_MS), pendingLength
+                    prefix + msToSamples(HARD_CUT_MS), pendingLength
                 )
-                val overlapSamples = rate * OVERLAP_MS / 1000
-                val overlap = minOf(
-                    overlapSamples, OVERLAP_SAMPLES, rawCut
-                )
-                val pcm = copyRange(0, rawCut)
-                val rest = copyRange(rawCut - overlap, pendingLength)
-                setPending(rest, rest.size)
-                silenceDurationMs = 0
-                lastVoiceEnd = pendingLength
-                hasSpeech = true
-                return makeChunk(pcm, FlushReason.MAX_DURATION)
+                return flushForcedCut(rawCut, FlushReason.MAX_DURATION)
             }
         }
         return null
+    }
+
+    /**
+     * Flush a forced cut and keep the last 400 ms before the cut as the prefix
+     * of the next segment so a syllable straddling the boundary stays intact.
+     */
+    private fun flushForcedCut(cutIndex: Int, reason: FlushReason): AudioChunk {
+        val cut = cutIndex.coerceIn(1, pendingLength)
+        val overlap = minOf(overlapSamples(), cut)
+        val pcm = copyRange(0, cut)
+        val rest = copyRange(cut - overlap, pendingLength)
+        setPending(rest, rest.size)
+        overlapPrefixSamples = overlap
+        silenceDurationMs = 0
+        lastVoiceEnd = pendingLength
+        hasSpeech = true
+        return makeChunk(pcm, reason)
     }
 
     /**
@@ -215,8 +219,13 @@ class AudioSegmenter(
             pendingLength
         }
         val pcm = copyRange(0, end)
+        val onlyOverlap = end <= overlapPrefixSamples.coerceAtMost(pendingLength)
         resetPending()
-        return if (pcm.isEmpty()) null else makeChunk(pcm, FlushReason.SESSION_STOP)
+        return if (pcm.isEmpty() || onlyOverlap) {
+            null
+        } else {
+            makeChunk(pcm, FlushReason.SESSION_STOP)
+        }
     }
 
     fun reset() {
@@ -233,6 +242,7 @@ class AudioSegmenter(
         silenceDurationMs = 0
         hasSpeech = false
         lastVoiceEnd = 0
+        overlapPrefixSamples = 0
     }
 
     private fun append(source: FloatArray, offset: Int, count: Int) {
@@ -272,8 +282,8 @@ class AudioSegmenter(
         const val VAD_PAUSE_MS = 700
         const val SOFT_CUT_START_MS = 2_700
         const val HARD_CUT_MS = 3_000
-        const val OVERLAP_MS = 200
-        const val OVERLAP_SAMPLES = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000 // 3200
+        const val OVERLAP_MS = 400
+        const val OVERLAP_SAMPLES = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000 // 6400
         const val MAX_SEGMENT_SAMPLES = VOICE_SAMPLE_RATE * 3 // 48_000
         const val DEFAULT_MAX_SESSION_MS = 180_000L
         const val SILENCE_RMS_THRESHOLD = 0.02f
@@ -301,15 +311,20 @@ class AudioSegmenter(
             pcm: FloatArray,
             sampleRate: Int = VOICE_SAMPLE_RATE,
             searchStartMs: Int,
-            searchEndMs: Int
+            searchEndMs: Int,
+            offset: Int = 0,
+            length: Int = pcm.size - offset
         ): Int {
             if (pcm.isEmpty() || sampleRate <= 0) return 0
+            val base = offset.coerceIn(0, pcm.size)
+            val limit = (base + length).coerceIn(base, pcm.size)
+            if (limit <= base) return base
             val frameLen = (sampleRate * FRAME_MS / 1000).coerceAtLeast(1)
-            val totalMs = pcm.size * 1000 / sampleRate
+            val totalMs = (limit - base) * 1000 / sampleRate
             val startMs = searchStartMs.coerceIn(0, totalMs)
             val endMs = searchEndMs.coerceAtLeast(startMs).coerceAtMost(totalMs)
-            val start = (startMs * sampleRate / 1000).coerceAtMost(pcm.size)
-            val end = (endMs * sampleRate / 1000).coerceAtMost(pcm.size)
+            val start = (base + startMs * sampleRate / 1000).coerceAtMost(limit)
+            val end = (base + endMs * sampleRate / 1000).coerceAtMost(limit)
             if (end <= start) return start
             var bestIndex = start
             var bestEnergy = Float.MAX_VALUE

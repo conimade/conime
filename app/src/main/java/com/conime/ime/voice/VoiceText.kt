@@ -32,6 +32,15 @@ internal object VoiceText {
     }
 
     /**
+     * Remove a duplicated boundary prefix when a forced cut replayed the last
+     * 400 ms of audio at the start of the next segment.
+     */
+    fun mergeOverlap(prevTail: String, currText: String): String {
+        if (prevTail.isEmpty() || currText.isEmpty()) return currText
+        return NativeCore.mergeSegmentOverlap(prevTail, currText)
+    }
+
+    /**
      * SenseVoice reports the recognised language.  Chinese and English are
      * always accepted regardless of the active keyboard (mixed speech may be
      * tagged as either); Japanese, Korean and no-speech results are rejected.

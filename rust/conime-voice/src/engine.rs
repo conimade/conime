@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use conime_core::{clean_voice_segment, Core};
+use conime_core::{clean_voice_segment, merge_segment_overlap, Core};
 use conime_voice_protocol::{
     Command, PipeEvent, PipeServer, ScriptMode, StartOptions, VoiceError, VoiceEvent, VoiceState,
     DEFAULT_PIPE_NAME,
@@ -139,6 +139,7 @@ enum DaemonMsg {
         seq: u64,
         result: Result<String, VoiceError>,
         final_chunk: bool,
+        was_forced_cut: bool,
     },
     WorkerDrained {
         generation: u64,
@@ -757,11 +758,16 @@ fn finalize_audio(
     audio: &[f32],
     is_forced_cut: bool,
 ) -> Result<String, VoiceError> {
+    // Silero VAD only gates speech presence. Once speech is confirmed the
+    // complete chunk PCM (including the 400 ms overlap prefix on forced cuts)
+    // goes to SenseVoice; VAD never trims the segment edges, so weak onsets
+    // and tails around a cut boundary are not swallowed. Pure noise/mic clicks
+    // still produce an empty segment.
     let speech = match models.vad.as_ref() {
         Some(vad) => {
             let detector = vad.lock().unwrap_or_else(|e| e.into_inner());
             match extract_speech_segments(&detector, audio) {
-                Some(samples) if !samples.is_empty() => samples,
+                Some(samples) if !samples.is_empty() => audio.to_vec(),
                 _ => return Ok(String::new()),
             }
         }
@@ -855,6 +861,7 @@ impl ChunkWorker {
                         seq: chunk.seq,
                         result,
                         final_chunk: chunk.final_chunk,
+                        was_forced_cut: chunk.is_forced_cut,
                     });
                     backlog_thread.fetch_sub(1, Ordering::SeqCst);
                 }
@@ -916,6 +923,9 @@ struct ActiveSession {
     next_seq: u64,
     worker: Option<ChunkWorker>,
     last_committed_text: String,
+    /// Whether the last committed chunk was a forced cut and physically
+    /// overlaps the next chunk by 400 ms.
+    last_committed_forced_cut: bool,
     /// Set when the final chunk could not be queued and must be emitted after
     /// the worker drains already-queued chunks.
     degraded_final_text: Option<String>,
@@ -954,7 +964,18 @@ impl ActiveSession {
                 return None;
             }
         }
-        let text = finalize_fallback_text(&fallback_text, core_bytes, self.options, is_forced_cut);
+        let mut text =
+            finalize_fallback_text(&fallback_text, core_bytes, self.options, is_forced_cut);
+        if self.last_committed_forced_cut
+            && !self.last_committed_text.is_empty()
+            && !text.is_empty()
+        {
+            text = merge_segment_overlap(&self.last_committed_text, &text);
+        }
+        self.last_committed_forced_cut = is_forced_cut;
+        if !text.is_empty() {
+            self.last_committed_text = text.clone();
+        }
         if final_chunk {
             self.degraded_final_text = Some(text);
             None
@@ -1295,6 +1316,7 @@ fn run_daemon(
                     seq,
                     result,
                     final_chunk,
+                    was_forced_cut,
                 } => {
                     let matches_active = active
                         .as_ref()
@@ -1303,6 +1325,10 @@ fn run_daemon(
                     if matches_active {
                         if final_chunk {
                             let mut last_committed = String::new();
+                            let last_forced = active
+                                .as_ref()
+                                .map(|session| session.last_committed_forced_cut)
+                                .unwrap_or(false);
                             if let Some(mut session) = active.take() {
                                 last_use = Instant::now();
                                 last_committed = session.last_committed_text.clone();
@@ -1310,12 +1336,17 @@ fn run_daemon(
                             }
                             match result {
                                 Ok(text) => {
-                                    let final_text = if text.is_empty() && !last_committed.is_empty()
+                                    let mut final_text = if last_forced
+                                        && !last_committed.is_empty()
+                                        && !text.is_empty()
                                     {
-                                        last_committed
+                                        merge_segment_overlap(&last_committed, &text)
                                     } else {
                                         text
                                     };
+                                    if final_text.is_empty() && !last_committed.is_empty() {
+                                        final_text = last_committed;
+                                    }
                                     emit(VoiceEvent::Final(final_text));
                                     emit(VoiceEvent::State(VoiceState::Idle));
                                 }
@@ -1325,14 +1356,30 @@ fn run_daemon(
                                 }
                             }
                         } else {
-                            if let Some(session) = active.as_mut() {
-                                if let Ok(ref text) = result {
-                                    if !text.is_empty() {
-                                        session.last_committed_text = text.clone();
+                            let mut deduped = Ok(String::new());
+                            match result {
+                                Ok(text) => {
+                                    if let Some(session) = active.as_mut() {
+                                        let mut value = text;
+                                        if session.last_committed_forced_cut
+                                            && !session.last_committed_text.is_empty()
+                                            && !value.is_empty()
+                                        {
+                                            value = merge_segment_overlap(
+                                                &session.last_committed_text,
+                                                &value,
+                                            );
+                                        }
+                                        session.last_committed_forced_cut = was_forced_cut;
+                                        if !value.is_empty() {
+                                            session.last_committed_text = value.clone();
+                                        }
+                                        deduped = Ok(value);
                                     }
                                 }
+                                Err(error) => deduped = Err(error),
                             }
-                            match result {
+                            match deduped {
                                 Ok(text) => {
                                     emit(VoiceEvent::SegmentCommit { seq, text });
                                 }
@@ -1360,10 +1407,10 @@ fn run_daemon(
                     if matches_active {
                         if let Some(mut session) = active.take() {
                             last_use = Instant::now();
-                            let text = session
-                                .degraded_final_text
-                                .take()
-                                .unwrap_or_else(|| session.last_committed_text.clone());
+                            let mut text = session.degraded_final_text.take().unwrap_or_default();
+                            if text.is_empty() {
+                                text = session.last_committed_text.clone();
+                            }
                             retire_session(&mut session, &mut final_handles);
                             emit(VoiceEvent::Final(text));
                             emit(VoiceEvent::State(VoiceState::Idle));
@@ -1476,6 +1523,7 @@ fn run_daemon(
                                 next_seq: 0,
                                 worker: Some(worker),
                                 last_committed_text: String::new(),
+                                last_committed_forced_cut: false,
                                 degraded_final_text: None,
                                 finalizing: false,
                             }
@@ -1493,6 +1541,7 @@ fn run_daemon(
                                 next_seq: 0,
                                 worker: None,
                                 last_committed_text: String::new(),
+                                last_committed_forced_cut: false,
                                 degraded_final_text: None,
                                 finalizing: false,
                             }
@@ -1662,6 +1711,7 @@ mod tests {
             next_seq: 0,
             worker: Some(worker),
             last_committed_text: String::new(),
+            last_committed_forced_cut: false,
             degraded_final_text: None,
             finalizing: false,
         };

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub mod voice_clean;
-pub use voice_clean::{clean_voice_segment, clean_voice_text};
+pub use voice_clean::{clean_voice_segment, clean_voice_text, merge_segment_overlap};
 
 pub const FORMAT_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 16;

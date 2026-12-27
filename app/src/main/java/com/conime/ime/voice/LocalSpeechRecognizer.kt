@@ -717,7 +717,7 @@ class LocalSpeechRecognizer(private val context: Context) {
             // more audio (prevents OOM / capture stalls on slow devices).
             if (session.pendingRefines.get() >= BACKLOG_DEGRADE_THRESHOLD) {
                 Log.i(TAG, "refine backlog saturated; degrade segment=$segmentId")
-                sequencer.complete(segmentId, fallbackText)
+                sequencer.complete(segmentId, fallbackText, forced)
                 return
             }
             session.pendingRefines.incrementAndGet()
@@ -728,17 +728,17 @@ class LocalSpeechRecognizer(private val context: Context) {
                         val text = finalizeSegment(
                             chunk.pcm, fallbackRaw, chinese, traditional, forced
                         )
-                        sequencer.complete(segmentId, text)
+                        sequencer.complete(segmentId, text, forced)
                     } catch (t: Throwable) {
                         Log.e(TAG, "segment $segmentId sensevoice failed", t)
-                        sequencer.complete(segmentId, fallbackText)
+                        sequencer.complete(segmentId, fallbackText, forced)
                     } finally {
                         session.pendingRefines.decrementAndGet()
                     }
                 }
             } catch (_: RejectedExecutionException) {
                 session.pendingRefines.decrementAndGet()
-                sequencer.complete(segmentId, fallbackText)
+                sequencer.complete(segmentId, fallbackText, forced)
             }
         }
 
@@ -849,6 +849,8 @@ class LocalSpeechRecognizer(private val context: Context) {
             if (tail != null) {
                 enqueueSegment(tail, lastText, currentSegmentId)
             }
+            // The final tail may still contain a trailing deduped chunk; the
+            // sequencer flushes everything before onFinalSessionComplete.
             try {
                 refineExecutor.execute {
                     try {
@@ -906,14 +908,27 @@ class LocalSpeechRecognizer(private val context: Context) {
         private val lock = Any()
         private var nextId = 0
         private val ready = HashMap<Int, String>()
+        private val readyForced = HashMap<Int, Boolean>()
+        private var lastCommittedText = ""
+        private var prevWasForcedCut = false
 
-        fun complete(segmentId: Int, text: String) {
+        fun complete(segmentId: Int, text: String, forcedCut: Boolean) {
             synchronized(lock) {
                 ready[segmentId] = text
+                readyForced[segmentId] = forcedCut
                 while (true) {
                     val id = nextId
-                    val value = ready.remove(id) ?: break
+                    val raw = ready.remove(id) ?: break
+                    val forced = readyForced.remove(id) ?: false
+                    var value = raw
+                    if (prevWasForcedCut && value.isNotEmpty() &&
+                        lastCommittedText.isNotEmpty()
+                    ) {
+                        value = VoiceText.mergeOverlap(lastCommittedText, value)
+                    }
+                    prevWasForcedCut = forced
                     if (value.isNotEmpty()) {
+                        lastCommittedText = value
                         session.anythingCommitted.set(true)
                         postIfActive(session) { callback.onSegmentCommit(id, value) }
                     }
@@ -960,7 +975,10 @@ class LocalSpeechRecognizer(private val context: Context) {
                 // to the streaming hallucination.
                 result = ""
             } else {
-                val refined = refine(speech ?: pcm)
+                // VAD only gates speech presence; feed the complete chunk
+                // (including the 400 ms overlap prefix) to SenseVoice so weak
+                // onsets/tails at cut boundaries are not swallowed.
+                val refined = refine(pcm)
                 result = when {
                     refined == null -> fallback
                     !VoiceText.languageAccepted(refined.lang) -> ""

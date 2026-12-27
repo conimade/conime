@@ -331,3 +331,22 @@ pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeCleanVoiceSegm
     let units: Vec<u16> = cleaned.encode_utf16().collect();
     new_jstring(&env, &units)
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeMergeSegmentOverlap<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    prev_tail: JString<'local>,
+    curr_text: JString<'local>,
+) -> jstring {
+    let merged = catch_unwind(AssertUnwindSafe(|| {
+        let prev_units = jstring_to_utf16(&env, &prev_tail);
+        let curr_units = jstring_to_utf16(&env, &curr_text);
+        let prev = String::from_utf16_lossy(&prev_units);
+        let curr = String::from_utf16_lossy(&curr_units);
+        conime_core::merge_segment_overlap(&prev, &curr)
+    }))
+    .unwrap_or_default();
+    let units: Vec<u16> = merged.encode_utf16().collect();
+    new_jstring(&env, &units)
+}

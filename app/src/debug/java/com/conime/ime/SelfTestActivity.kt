@@ -213,7 +213,7 @@ class SelfTestActivity : Activity() {
             fail("voice max segment samples=${AudioSegmenter.MAX_SEGMENT_SAMPLES}")
         }
         checks++
-        if (AudioSegmenter.OVERLAP_SAMPLES != 3_200 || AudioSegmenter.VAD_PAUSE_MS != 700 ||
+        if (AudioSegmenter.OVERLAP_SAMPLES != 6_400 || AudioSegmenter.VAD_PAUSE_MS != 700 ||
             AudioSegmenter.SOFT_CUT_START_MS != 2_700 || AudioSegmenter.HARD_CUT_MS != 3_000
         ) {
             fail("voice segmenter constants mismatch")
@@ -230,7 +230,7 @@ class SelfTestActivity : Activity() {
             fail("voice energy valley=$valley expected $valleyStart..${valleyStart + valleyLen}")
         }
 
-        // Hard cut at 3.0 s keeps exactly 200 ms overlap.
+        // Hard cut at 3.0 s keeps exactly 400 ms overlap.
         val hard = AudioSegmenter()
         val speechFrame = sine(frameLen)
         var hardChunk: AudioSegmenter.AudioChunk? = null
@@ -240,7 +240,8 @@ class SelfTestActivity : Activity() {
         checks++
         val hc = hardChunk
         if (hc == null || hc.reason != AudioSegmenter.FlushReason.MAX_DURATION ||
-            !hc.isForcedCut || hard.pendingLengthSamples != 3_200
+            !hc.isForcedCut || hard.pendingLengthSamples != 6_400 ||
+            hc.pcm.size != 48_000
         ) {
             fail("voice hard cut reason/overlap mismatch")
         }
@@ -259,7 +260,7 @@ class SelfTestActivity : Activity() {
             fail("voice natural pause flush mismatch")
         }
 
-        // A 25 s continuous stream yields eight ~3 s slices plus a ~2.6 s tail.
+        // A 25 s continuous stream yields eight 3 s cuts plus a ~1.4 s tail.
         val stream = AudioSegmenter()
         val chunks = ArrayList<AudioSegmenter.AudioChunk>()
         repeat(25_000 / AudioSegmenter.FRAME_MS) {
@@ -276,7 +277,7 @@ class SelfTestActivity : Activity() {
         }
         checks++
         if (chunks.isNotEmpty() && (chunks.last().reason != AudioSegmenter.FlushReason.SESSION_STOP ||
-                chunks.last().durationMs !in 2_500..2_700)
+                chunks.last().durationMs !in 1_350..1_450)
         ) {
             fail("voice 25s last chunk=${chunks.last().durationMs}ms")
         }
@@ -298,6 +299,14 @@ class SelfTestActivity : Activity() {
         checks++
         if (VoiceText.filterSegment("我想说的是，", true, true) != "我想说的是，") {
             fail("voice forced cut should preserve comma")
+        }
+        checks++
+        if (VoiceText.mergeOverlap("今天天气真不错", "不错，我们出去走走") != "我们出去走走") {
+            fail("voice overlap dedup mismatch")
+        }
+        checks++
+        if (VoiceText.mergeOverlap("今天天气", "明天去") != "明天去") {
+            fail("voice overlap dedup changed non-overlap text")
         }
 
         // Segment output consistency across the four script modes.
