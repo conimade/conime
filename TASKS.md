@@ -563,7 +563,7 @@
     3. 检查微信、QQ、Chrome、系统备忘录等输入框在连续多次 `commitText` 时的光标位置是否正确停留在文本末尾。
   - **验收标准**：在主流 App 中长按空格连续说话 40 秒，文字分批稳步上屏，无重复上屏、无光标乱跳。
 
-- [ ] **V15：升级 Android 端 `VoicePanel.kt` 录音浮层分段视觉反馈**
+- [x] **V15：升级 Android 端 `VoicePanel.kt` 录音浮层分段视觉反馈**
   - **目标文件**：`app/src/main/java/com/conime/ime/voice/VoicePanel.kt`
   - **具体动作**：
     1. 统计本次长按会话累计已上屏字数。

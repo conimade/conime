@@ -63,9 +63,13 @@ class VoicePanel(context: Context) : FrameLayout(context) {
         visibility = GONE
     }
 
-    fun showListening(level: Float, partial: String) {
+    fun showListening(level: Float, partial: String, committedChars: Int = 0) {
         visibility = VISIBLE
-        titleView.text = context.getString(R.string.voice_listening)
+        titleView.text = if (committedChars > 0) {
+            context.getString(R.string.voice_listening_committed, committedChars)
+        } else {
+            context.getString(R.string.voice_listening)
+        }
         detailView.text = partial.ifBlank { context.getString(R.string.voice_hold_hint) }
         meter.addLevel(level)
     }

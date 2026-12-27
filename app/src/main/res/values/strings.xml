@@ -17,6 +17,7 @@
     <string name="voice_disabled">语音输入已关闭，可在设置中开启</string>
 
     <string name="voice_listening">正在聆听…</string>
+    <string name="voice_listening_committed">正在聆听…（已上屏 %1$d 字）</string>
     <string name="voice_hold_hint">松开结束</string>
     <string name="voice_processing">识别中…</string>
     <string name="voice_no_service">此设备没有可用的语音识别服务</string>

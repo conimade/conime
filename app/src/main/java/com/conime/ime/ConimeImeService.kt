@@ -786,7 +786,7 @@ class ConimeImeService : InputMethodService(),
         voiceComposingSegmentId = -1
         voiceLastCommittedSegmentId = -1
         voiceCommittedChars = 0
-        host.setVoiceState(VoiceUiState.Listening(0f, ""))
+        host.setVoiceState(VoiceUiState.Listening(0f, "", 0))
         if (!ensureVoice().start(tag, scriptMode.outputTraditional)) {
             voiceBusy = false
             voiceListening = false
@@ -864,7 +864,9 @@ class ConimeImeService : InputMethodService(),
     override fun onLevel(level: Float) {
         voiceLevel = level
         if (voiceListening && ::host.isInitialized) {
-            host.setVoiceState(VoiceUiState.Listening(level, voicePartial))
+            host.setVoiceState(
+                VoiceUiState.Listening(level, voicePartial, voiceCommittedChars)
+            )
         }
     }
 
@@ -897,7 +899,9 @@ class ConimeImeService : InputMethodService(),
             }
         }
         if (voiceListening && ::host.isInitialized) {
-            host.setVoiceState(VoiceUiState.Listening(voiceLevel, text))
+            host.setVoiceState(
+                VoiceUiState.Listening(voiceLevel, text, voiceCommittedChars)
+            )
         }
     }
 
@@ -912,7 +916,9 @@ class ConimeImeService : InputMethodService(),
                 clearVoiceComposing()
             }
             if (voiceListening && ::host.isInitialized) {
-                host.setVoiceState(VoiceUiState.Listening(voiceLevel, ""))
+                host.setVoiceState(
+                    VoiceUiState.Listening(voiceLevel, "", voiceCommittedChars)
+                )
             }
             return
         }
@@ -922,7 +928,9 @@ class ConimeImeService : InputMethodService(),
         commitVoiceText(trimmed)
         voiceCommittedChars += trimmed.codePointCount(0, trimmed.length)
         if (voiceListening && ::host.isInitialized) {
-            host.setVoiceState(VoiceUiState.Listening(voiceLevel, ""))
+            host.setVoiceState(
+                VoiceUiState.Listening(voiceLevel, "", voiceCommittedChars)
+            )
         }
     }
 

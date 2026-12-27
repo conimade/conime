@@ -21,7 +21,11 @@ import kotlin.math.roundToInt
 
 sealed interface VoiceUiState {
     data object Idle : VoiceUiState
-    data class Listening(val level: Float, val partial: String) : VoiceUiState
+    data class Listening(
+        val level: Float,
+        val partial: String,
+        val committedChars: Int = 0
+    ) : VoiceUiState
     data class Processing(val partial: String) : VoiceUiState
     data class Message(val text: String) : VoiceUiState
 }
@@ -211,7 +215,8 @@ class KeyboardHost(
         voiceState = state
         when (state) {
             VoiceUiState.Idle -> voicePanel.hide()
-            is VoiceUiState.Listening -> voicePanel.showListening(state.level, state.partial)
+            is VoiceUiState.Listening ->
+                voicePanel.showListening(state.level, state.partial, state.committedChars)
             is VoiceUiState.Processing -> voicePanel.showProcessing(state.partial)
             is VoiceUiState.Message -> voicePanel.showMessage(state.text)
         }
