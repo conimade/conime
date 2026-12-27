@@ -296,8 +296,11 @@ impl ChunkedAudioAccumulator {
     }
 
     /// Flush whatever is buffered because the user released the hotkey.
+    /// Trailing-only silence after a pause is discarded rather than sent to
+    /// the recognizer as a meaningless final segment.
     pub fn flush_session_stop(&mut self) -> Option<AudioChunk> {
-        if self.pending_pcm.is_empty() {
+        if self.pending_pcm.is_empty() || (!self.has_speech && self.last_voice_end == 0) {
+            self.reset_pending();
             return None;
         }
         let end = if self.last_voice_end > 0 && self.last_voice_end < self.pending_pcm.len() {

@@ -237,7 +237,7 @@ fn run_dictation(
     audio.inject_chunks(wav, 1600);
     if expect_partial {
         log.wait_event(from, Duration::from_secs(10), |event| {
-            matches!(event, VoiceEvent::Partial(text) if !text.is_empty())
+            matches!(event, VoiceEvent::Partial { text, .. } if !text.is_empty())
         });
     } else {
         // Let the daemon drain the injected chunks before Stop.
