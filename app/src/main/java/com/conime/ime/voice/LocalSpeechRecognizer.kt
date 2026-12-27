@@ -784,7 +784,7 @@ class LocalSpeechRecognizer(private val context: Context) {
                             }
                         }
 
-                        // Channel B: VAD pause / 10 s sliding-window segmenter.
+                        // Channel B: VAD pause / 3 s sliding-window segmenter.
                         val probability =
                             if (AudioSegmenter.frameRms(samples) >= SPEECH_RMS_THRESHOLD) {
                                 1f

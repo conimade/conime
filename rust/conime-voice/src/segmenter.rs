@@ -2,15 +2,15 @@
 //! commit pipelines.
 //!
 //! Samples are mono 16 kHz f32 PCM. A segment is flushed on a natural VAD pause
-//! (~700 ms) or, for continuous speech, at an energy valley inside the
-//! 9.0–10.5 s window, with a hard cut at 10.5 s that keeps the last 150 ms as
+//! (700 ms) or, for continuous speech, at an energy valley inside the
+//! 2.7–3.0 s window, with a hard cut at 3.0 s that keeps the last 150 ms as
 //! overlap for the next segment.
 
 pub const VOICE_SAMPLE_RATE: usize = 16_000;
 pub const FRAME_MS: usize = 20;
 pub const VAD_PAUSE_MS: u32 = 700;
-pub const SOFT_CUT_START_MS: u32 = 9_000;
-pub const HARD_CUT_MS: u32 = 10_500;
+pub const SOFT_CUT_START_MS: u32 = 2_700;
+pub const HARD_CUT_MS: u32 = 3_000;
 pub const OVERLAP_MS: usize = 150;
 pub const OVERLAP_SAMPLES: usize = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000; // 2400
 pub const DEFAULT_MAX_SESSION_MS: u64 = 180_000;
@@ -23,16 +23,16 @@ pub const VAD_SPEECH_THRESHOLD: f32 = 0.5;
 pub enum FlushReason {
     /// Natural pause detected by VAD.
     VadPause,
-    /// Continuous speech reached the 9 s window and an energy valley was cut.
+    /// Continuous speech reached the 2.7 s window and an energy valley was cut.
     MaxDurationSoftCut,
-    /// Continuous speech hit the 10.5 s hard limit.
+    /// Continuous speech hit the 3.0 s hard limit.
     MaxDurationHardCut,
     /// The user released the hotkey / session stopped.
     SessionStop,
 }
 
 impl FlushReason {
-    /// Whether the cut was caused by the 10 s limit rather than a natural
+    /// Whether the cut was caused by the 3 s limit rather than a natural
     /// sentence boundary.
     pub fn is_forced_cut(self) -> bool {
         matches!(
@@ -46,7 +46,7 @@ impl FlushReason {
 pub struct AudioChunk {
     pub pcm: Vec<f32>,
     pub reason: FlushReason,
-    /// True for 10 s soft/hard cuts so trailing sentence punctuation is
+    /// True for 3 s soft/hard cuts so trailing sentence punctuation is
     /// stripped from the committed text.
     pub is_forced_cut: bool,
     pub duration_ms: u32,
@@ -391,13 +391,13 @@ mod tests {
 
     #[test]
     fn energy_valley_finds_silence_in_continuous_speech() {
-        let mut pcm = sine(VOICE_SAMPLE_RATE * 10, 200.0, 0.3);
-        let valley_start = VOICE_SAMPLE_RATE * 95 / 10; // 9.5 s
+        let mut pcm = sine(VOICE_SAMPLE_RATE * 3, 200.0, 0.3);
+        let valley_start = VOICE_SAMPLE_RATE * 285 / 100; // 2.85 s
         let valley_len = VOICE_SAMPLE_RATE * 100 / 1000; // 100 ms
         for sample in &mut pcm[valley_start..valley_start + valley_len] {
             *sample = 0.0;
         }
-        let index = find_energy_valley(&pcm, VOICE_SAMPLE_RATE, 9_000, 10_200);
+        let index = find_energy_valley(&pcm, VOICE_SAMPLE_RATE, 2_700, 3_000);
         assert!(
             index >= valley_start && index < valley_start + valley_len,
             "index={index} expected in {}..{}",
@@ -408,12 +408,13 @@ mod tests {
 
     #[test]
     fn energy_valley_on_pure_sine_stays_inside_search_window() {
-        let pcm = sine(VOICE_SAMPLE_RATE * 10, 200.0, 0.3);
-        let index = find_energy_valley(&pcm, VOICE_SAMPLE_RATE, 9_000, 10_000);
+        let pcm = sine(VOICE_SAMPLE_RATE * 3, 200.0, 0.3);
+        let index = find_energy_valley(&pcm, VOICE_SAMPLE_RATE, 2_700, 3_000);
         let frame_len = VOICE_SAMPLE_RATE * FRAME_MS / 1000;
-        assert!(index >= VOICE_SAMPLE_RATE * 9);
-        assert!(index < VOICE_SAMPLE_RATE * 10);
-        assert_eq!((index - VOICE_SAMPLE_RATE * 9) % frame_len, 0);
+        let window_start = VOICE_SAMPLE_RATE * 2_700 / 1000;
+        assert!(index >= window_start);
+        assert!(index < VOICE_SAMPLE_RATE * 3);
+        assert_eq!((index - window_start) % frame_len, 0);
     }
 
     #[test]
@@ -432,7 +433,7 @@ mod tests {
         assert_eq!(chunk.reason, FlushReason::MaxDurationHardCut);
         assert!(chunk.is_forced_cut);
         assert_eq!(acc.pending_len(), OVERLAP_SAMPLES);
-        assert!(chunk.pcm.len() >= VOICE_SAMPLE_RATE * 10);
+        assert!(chunk.pcm.len() >= VOICE_SAMPLE_RATE * 3);
         // The retained overlap equals the tail of the emitted chunk.
         assert_eq!(
             &acc.pending_pcm()[..OVERLAP_SAMPLES],
@@ -445,9 +446,9 @@ mod tests {
         let mut acc = ChunkedAudioAccumulator::new();
         let frame_len = VOICE_SAMPLE_RATE * FRAME_MS / 1000;
         let mut chunk = None;
-        // 9.0 s loud, 0.2 s quiet valley, then loud again.
+        // 2.7 s loud, 0.1 s quiet valley, then loud again.
         for index in 0..600u32 {
-            let quiet = index >= 450 && index < 460;
+            let quiet = index >= 135 && index < 140;
             let frame = if quiet {
                 vec![0.0f32; frame_len]
             } else {
@@ -476,7 +477,7 @@ mod tests {
         assert!(acc.has_speech());
         let silence = vec![0.0f32; frame_len];
         let mut chunk = None;
-        for index in 0..40u32 {
+        for index in 0..200u32 {
             if let Some(out) = acc.push_frame(&silence, 0.0) {
                 assert_eq!(out.reason, FlushReason::VadPause);
                 assert!(!out.is_forced_cut);
@@ -489,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn twenty_five_second_continuous_stream_yields_three_chunks() {
+    fn twenty_five_second_continuous_stream_yields_nine_chunks() {
         let mut acc = ChunkedAudioAccumulator::new();
         let frame_len = VOICE_SAMPLE_RATE * FRAME_MS / 1000;
         let frame = sine(frame_len, 200.0, 0.3);
@@ -502,15 +503,16 @@ mod tests {
         if let Some(chunk) = acc.flush_session_stop() {
             chunks.push(chunk);
         }
-        assert_eq!(chunks.len(), 3, "durations={:?}", chunks.iter().map(|c| c.duration_ms).collect::<Vec<_>>());
+        assert_eq!(chunks.len(), 9, "durations={:?}", chunks.iter().map(|c| c.duration_ms).collect::<Vec<_>>());
         let total: u32 = chunks.iter().map(|c| c.duration_ms).sum();
-        // Two 150 ms overlaps are replayed across boundaries.
-        assert!(total >= 24_600 && total <= 25_600, "total={total}");
-        assert_eq!(chunks[0].reason, FlushReason::MaxDurationHardCut);
-        assert_eq!(chunks[1].reason, FlushReason::MaxDurationHardCut);
-        assert_eq!(chunks[2].reason, FlushReason::SessionStop);
-        assert!(chunks[0].duration_ms >= 10_000 && chunks[0].duration_ms <= 10_600);
-        assert!(chunks[2].duration_ms >= 3_000 && chunks[2].duration_ms <= 5_000);
+        // Eight 150 ms overlaps are replayed across boundaries.
+        assert!(total >= 26_000 && total <= 26_400, "total={total}");
+        assert!(chunks[..8]
+            .iter()
+            .all(|c| c.reason == FlushReason::MaxDurationHardCut));
+        assert_eq!(chunks[8].reason, FlushReason::SessionStop);
+        assert!(chunks[0].duration_ms >= 3_000 && chunks[0].duration_ms <= 3_060);
+        assert!(chunks[8].duration_ms >= 2_100 && chunks[8].duration_ms <= 2_300);
         assert!(acc.pending_len() == 0);
         assert!(acc.pending_pcm().is_empty());
     }

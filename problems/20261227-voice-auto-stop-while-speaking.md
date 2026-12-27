@@ -3,7 +3,7 @@
 ## 现象
 - **环境**：Android 端（Conime IME 1.2.5）及 Windows 端长语音识别。
 - **操作步骤**：长按空格 / 右 Alt 持续说话超过 1 分钟，期间不停顿或持续连续语音。
-- **预期结果**：只要用户不松开按键，录音应持续进行；后台按 VAD 停顿（700 ms）或 10 秒滑窗自动切片并分批上屏，不打断当前录音。
+- **预期结果**：只要用户不松开按键，录音应持续进行；后台按 VAD 停顿（700 ms）或 3 秒滑窗自动切片并分批上屏，不打断当前录音。
 - **实际结果**：Android 端在持续说话 60 秒时被自动送入 `Recognizing` 并结束录音；此外 Android/Windows 的分段器在累计 180 秒后会永久拒绝后续音频，导致继续说话不再切分/上屏。
 
 ## 根因
@@ -22,7 +22,7 @@
   - `VoiceInputController.kt`：删除 `sessionTimeout` 字段、`postDelayed` 与相关 `removeCallbacks`。
   - `AudioSegmenter.kt` / `segmenter.rs`：新增 `nextSessionFuseMs` 与 `fuseFlushPending`，达到滚动上限时切出当前片段并推进下一窗口；`sessionLimitReached` 仅作已触发标记，不再阻断输入。
   - 单元测试改为验证越过熔断后仍持续切片输出。
-- **边界处理**：短按 200 ms 误触丢弃逻辑未改动；焦点丢失/键盘隐藏仍通过 `cancel()` 立即取消；每个片段内存仍受 10.5 秒窗口约束，长时间说话不会无限增长。
+- **边界处理**：短按 200 ms 误触丢弃逻辑未改动；焦点丢失/键盘隐藏仍通过 `cancel()` 立即取消；每个片段内存仍受 3.0 秒窗口约束，长时间说话不会无限增长。
 
 ## 本机验证
 - **自动化测试**：
@@ -48,7 +48,7 @@
 
 ### 验证
 - `.\gradlew.bat assembleDebug`：BUILD SUCCESSFUL，已 `adb install -r` 安装到真机（保留数据）。
-- 预期交互：按住空格 1 秒听到触感/浮层出现后即可松手，之后可一直说话（后台按 VAD/10 秒滑窗持续分段上屏）；再短按一次空格即可结束并提交最后一段。
+- 预期交互：按住空格 1 秒听到触感/浮层出现后即可松手，之后可一直说话（后台按 700 ms 自然停顿 / 3 秒滑窗持续分段上屏）；再短按一次空格即可结束并提交最后一段。
 
 ## 追加修复（2026-12-27）：长录音模式下流式识别预览消失
 ### 根因
@@ -70,3 +70,18 @@
 - `conime-settings` 与文档同步更新为长按 1 秒开始、再按一次结束的描述。
 ### 验证
 - `cargo build -p conime-tsf-impl -p conime-tray -p conime-settings`：编译通过无警告。
+
+## 追加修复（2026-12-27）：连续说话切片间隔改为 3 秒
+### 需求与调整
+- 用户明确要求：连续讲话过程中每 3 秒切出一个片段送识别，而不是把自然停顿延长到 3 秒。
+- 双端分段器（`AudioSegmenter.kt` / `conime-voice::segmenter`）：自然停顿恢复/保持 700 ms；连续说话软切窗口由 9.0–10.5 秒调整为 2.7–3.0 秒，硬切上限由 10.5 秒调整为 3.0 秒；`MAX_SEGMENT_SAMPLES` 由 160,000 调整为 48,000，仍保留 150 ms（2,400 采样点）Overlap。
+- 同步更新 `AudioSegmenterTest`、`SelfTestActivity`、`conime-voice::segmenter` 单测及 README/Windows 文档/CHANGELOG 中的切片参数描述。
+
+## 追加修复（2026-12-27）：语音转写改为原样保留语气词与重复词
+### 需求与调整
+- 用户要求“听到什么就识别什么”，不再自动剔除口水词（“嗯、额、um”）及类似 `like like` / `我我我` 的重复词。
+- `rust/conime-core/src/voice_clean.rs`：移除 `remove_fillers`、`fold_stutters` 及相关词表/辅助函数；保留中英混排空格规范化、标点规范化、自然停顿/强制切分句末标点策略与简繁转换；Android JNI `cleanVoiceText` / `cleanVoiceSegment` 签名保持不变。
+- 同步更新 `conime-core` 单测、`voice_daemon` 集成测试预期（3 秒强制切分不保留句末句号）及 README/Windows 语音架构文档/CHANGELOG。
+### 验证
+- `cargo test -p conime-core`：16 passed。
+- `cargo test -p conime-voice --test voice_daemon`：6 passed。

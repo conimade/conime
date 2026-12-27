@@ -2,7 +2,7 @@ Windows 版（TSF）本地离线语音识别架构设计
 
 • 适用版本：Conime v1.2.5+
 • 关联模块：rust/conime-core、rust/conime-config、rust/conime-voice、rust/conime-tray、rust/conime-tsf-impl、rust/conime-ui、rust/conime-settings、windows/
-• 默认交互：长按右 Alt（VK_RMENU）1 秒进入免手持长录音，松手继续录音，实时展示流式预览并由 VAD/10 秒滑窗分段定稿上屏；再短按一次同一快捷键结束并提交最后一段，随后执行口语顺滑与简繁转换。
+• 默认交互：长按右 Alt（VK_RMENU）1 秒进入免手持长录音，松手继续录音，实时展示流式预览并由 VAD/3 秒滑窗分段定稿上屏；再短按一次同一快捷键结束并提交最后一段，随后执行口语顺滑与简繁转换。
 
 一、 进程隔离与总体架构
 
@@ -65,8 +65,8 @@ Windows TSF 输入法实现 DLL（conime_tsf_impl_<hash>.dll）会被直接注�
 	• 定稿阶段先将包含前后 300ms 保护的完整音频送入 SherpaOnnxVoiceActivityDetector 提取有效人声片段（SpeechSegment）并拼接；若 VAD 未检测到有效人声，直接返回空字符串（触发「没有听清，请再说一次」），彻底消除空调声、键盘敲击声等纯环境噪音产生的幻觉乱码。
 • 双模型推理与文本后处理管线：
 	• 复用 app/src/main/assets/sherpa/ 目录下的流式双语模型（zipformer-small-bilingual-zh-en int8）与定稿模型（sense-voice-zh-en-ja-ko-yue int8），SenseVoice 初始化 language 参数保持自动检测（"" / "auto"），支持纯中文、纯英文及中英混说。
-	• 分段定稿流水线（`conime-voice/src/segmenter.rs` 与 `engine.rs`）：音频同时送入流式 Zipformer（实时 `Partial { segment_id, text }`）与 `ChunkedAudioAccumulator`。自然停顿达到 700 ms 触发 `VadPause`；连续语音进入 9.0–10.5 秒窗口后扫描 20 ms 短时 RMS 能量谷底触发 `MaxDurationSoftCut`，到达 10.5 秒触发 `MaxDurationHardCut` 并保留末尾 150 ms（2400 采样点）Overlap 供下一段拼接；每 180 秒滚动熔断（只切分当前窗口并继续录音，不终止会话，Android 端同样对齐且移除了 60 秒自动停止定时器）。切段后递增 `segment_id`、重置流式解码器，把音频推入容量 3 的 bounded 队列由独立串行 SenseVoice worker 按 FIFO 定稿；当积压达到 2 段时跳过 SenseVoice 推理，直接以已保存的流式兜底文本定稿，防止 CPU 推理过慢阻塞采集。
-	• 定稿结果传入 `conime_core::clean_voice_segment(raw, chinese, is_forced_cut)`（剔除“嗯、额”等语气词与口吃重复词；自然停顿保留句末标点，10 秒强制切分剥离 `。！？.!?` 但保留逗号）以及 conime-core 的简繁转换接口（跟随 Windows 设置中的「简繁四模式」），随后以 `SegmentCommit { seq, text }` 实时转发给 TSF。Android 端 `AudioSegmenter.kt` 对齐同一组切分参数并在独立单线程 Executor 上串行执行 SenseVoice 定稿，通过 `onSegmentCommit` 分段 `commitText` 上屏。
+	• 分段定稿流水线（`conime-voice/src/segmenter.rs` 与 `engine.rs`）：音频同时送入流式 Zipformer（实时 `Partial { segment_id, text }`）与 `ChunkedAudioAccumulator`。自然停顿达到 700 ms 触发 `VadPause`；连续语音进入 2.7–3.0 秒窗口后扫描 20 ms 短时 RMS 能量谷底触发 `MaxDurationSoftCut`，到达 3.0 秒触发 `MaxDurationHardCut` 并保留末尾 150 ms（2400 采样点）Overlap 供下一段拼接；每 180 秒滚动熔断（只切分当前窗口并继续录音，不终止会话，Android 端同样对齐且移除了 60 秒自动停止定时器）。切段后递增 `segment_id`、重置流式解码器，把音频推入容量 3 的 bounded 队列由独立串行 SenseVoice worker 按 FIFO 定稿；当积压达到 2 段时跳过 SenseVoice 推理，直接以已保存的流式兜底文本定稿，防止 CPU 推理过慢阻塞采集。
+	• 定稿结果传入 `conime_core::clean_voice_segment(raw, chinese, is_forced_cut)`（按识别内容原样保留“嗯、额、like like”等语气词与重复词，仅规范化标点与混排空格；自然停顿保留句末标点，3 秒强制切分剥离 `。！？.!?` 但保留逗号）以及 conime-core 的简繁转换接口（跟随 Windows 设置中的「简繁四模式」），随后以 `SegmentCommit { seq, text }` 实时转发给 TSF。Android 端 `AudioSegmenter.kt` 对齐同一组切分参数并在独立单线程 Executor 上串行执行 SenseVoice 定稿，通过 `onSegmentCommit` 分段 `commitText` 上屏。
 • 启动预加载与常驻：`conime_tray.exe` 启动时若已启用语音输入，立即在独立后台线程加载模型（先初始化 Silero VAD，再并行加载流式 Zipformer 与离线 SenseVoice，随后并行执行 0.5 秒静音的 VAD / 流式 / 定稿全链路预热），并最佳努力调用 `SetProcessWorkingSetSize` 将工作集最小/最大配额设为 512 MB / 1 GB，降低后台闲置被裁剪的概率（该 API 设置工作集配额，并非 `VirtualLock` 硬锁页）。启用期间模型常驻内存、不设闲置卸载；仅在用户关闭语音输入或托盘进程退出时释放。登录自启项与 `ensure_tray_running()` 传入 `--autostart`：启用语音时托盘先降为低于正常优先级预加载，加载完成（或 60 秒兜底）后恢复普通优先级。
 • 冷启动初始化态：模型加载期间按热键不再阻塞守护循环或返回模型错误；`conime-voice-protocol` 的 `VoiceState::Initializing` 通知 TSF 与胶囊显示「语音引擎加载中，请稍候…」，守护进程同时从麦克风缓冲预卷与本次说话音频，模型就绪后自动回放缓冲并切换到「正在聆听…」/「识别中…」；仅真正加载失败才上报 `ModelUnavailable`。
 • 中英文输入模式与语音协同（未发布）：TSF 以独立的 `Shift` 按下/松开检测切换注音/英文直输（组合键不切换），英文模式字母键直接提交 ASCII，不进入组字。离线语音输入不随键盘模式改变策略，TSF 兜底与托盘全局热键均固定构造 `StartOptions { chinese: true, ... }`，英文模式下同样支持中英文混说并保持与中文模式一致的标点清洗与简繁转换，定稿直接提交当前上下文。输入法实现 DLL 同时注册 `GUID_LBI_INPUTMODE` 语言栏按钮项并实现 `ITfLangBarItemButton` / `ITfSource`，内嵌中文 `中` / 英文 `A` 状态图标；模式切换时写入线程 manager 的 `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`（`TF_CONVERSIONMODE_NATIVE` / `TF_CONVERSIONMODE_ALPHANUMERIC`）并调用 `ITfLangBarItemSink::OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP)`，使 Windows 系统托盘输入指示器与 `Shift` 单击同步更新，`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 保持开启。

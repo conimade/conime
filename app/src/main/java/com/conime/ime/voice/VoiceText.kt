@@ -23,7 +23,7 @@ internal object VoiceText {
 
     /**
      * Clean one finalized voice segment. Natural pause cuts keep sentence
-     * punctuation; 10 s forced cuts strip trailing terminal punctuation.
+     * punctuation; 3 s forced cuts strip trailing terminal punctuation.
      */
     fun filterSegment(text: String, chinese: Boolean, isForcedCut: Boolean): String {
         val gated = supportedOnly(text)

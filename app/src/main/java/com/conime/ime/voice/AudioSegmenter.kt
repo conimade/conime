@@ -7,7 +7,7 @@ import kotlin.math.sqrt
  *
  * Samples are mono 16 kHz f32 PCM. A segment is flushed on a natural VAD pause
  * (700 ms) or, for continuous speech, at the lowest-energy 20 ms valley inside
- * the 9.0–10.5 s window. Reaching the 10.5 s hard limit also flushes and keeps
+ * the 2.7–3.0 s window. Reaching the 3.0 s hard limit also flushes and keeps
  * the last 150 ms as overlap for the next segment so no syllable is clipped.
  *
  * Pure Kotlin (no Android dependencies) so it can be covered by local JVM
@@ -21,7 +21,7 @@ class AudioSegmenter(
         /** Natural pause detected by VAD. */
         VAD_PAUSE,
 
-        /** Continuous speech reached the 10 s window / 10.5 s hard limit. */
+        /** Continuous speech reached the 3 s window / 3.0 s hard limit. */
         MAX_DURATION,
 
         /** The user released the hold-to-talk key and the tail was flushed. */
@@ -270,11 +270,11 @@ class AudioSegmenter(
         const val VOICE_SAMPLE_RATE = 16_000
         const val FRAME_MS = 20
         const val VAD_PAUSE_MS = 700
-        const val SOFT_CUT_START_MS = 9_000
-        const val HARD_CUT_MS = 10_500
+        const val SOFT_CUT_START_MS = 2_700
+        const val HARD_CUT_MS = 3_000
         const val OVERLAP_MS = 150
         const val OVERLAP_SAMPLES = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000 // 2400
-        const val MAX_SEGMENT_SAMPLES = VOICE_SAMPLE_RATE * 10 // 160_000
+        const val MAX_SEGMENT_SAMPLES = VOICE_SAMPLE_RATE * 3 // 48_000
         const val DEFAULT_MAX_SESSION_MS = 180_000L
         const val SILENCE_RMS_THRESHOLD = 0.02f
         const val VAD_SPEECH_THRESHOLD = 0.5f

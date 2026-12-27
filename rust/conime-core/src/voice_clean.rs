@@ -1,56 +1,13 @@
-//! Cleanup for local dictation output.
+//! Normalisation for local dictation output.
 //!
-//! Speech recognisers transliterate every hesitation ("嗯", "额", "um") and
-//! every false start ("我我我", "我觉得，我觉得", "I I think") into the
-//! transcript.  This module removes those artefacts while keeping the
-//! speaker's words, language mixing and punctuation intact.  Chinese and
-//! English may appear in the same utterance on either keyboard; the
-//! chinese_style flag only selects punctuation conventions, never which
-//! languages are kept.  It deliberately uses only std: conime-core is linked
-//! into both the Android JNI library and the Windows text services.
-
-const MAX_STUTTER_WORDS: usize = 4;
-
-/// Single-syllable Chinese hesitation sounds.
-const SINGLE_FILLERS: &[&str] = &["嗯", "恩", "额", "呃", "唉", "哎", "哦", "喔", "啊"];
-
-/// Fillers that are also common word beginnings ("额度", "感恩").  Remove
-/// these only when both sides are boundaries unless the context is clear.
-const AMBIGUOUS_FILLERS: &[&str] = &["恩", "额"];
-
-/// Multi-character Chinese discourse fillers.  "然后呢" is intentionally
-/// absent: as a standalone utterance it is a real question.
-const PHRASE_FILLERS: &[&str] = &["那个", "就是说"];
-
-/// Reduplications that are normal Chinese words.  If the repeated unit is one
-/// of these, keep both copies instead of folding it as a stutter.
-const VALID_REDUPLICATIONS: &[&str] = &[
-    "妈", "爸", "哥", "姐", "弟", "妹", "爷", "奶", "叔", "婶", "舅", "姑", "谢", "看", "听",
-    "说", "想", "试", "走", "慢", "快", "刚", "常", "每", "各", "年", "天", "日", "月", "次",
-    "个", "家", "人", "事", "物", "心", "好", "多", "少", "大", "小", "长", "短", "高", "低",
-    "早", "晚", "新", "一", "遍", "趟", "分", "秒", "句", "声", "步", "双", "对", "件", "条",
-    "本", "块", "只", "朵", "棵", "根", "支", "杯", "碗", "盘", "瓶", "盒", "包", "袋", "手",
-    "脚", "头", "眼", "耳", "口", "鼻", "牙", "花", "草", "树", "叶", "鸟", "鱼", "狗", "猫",
-    "牛", "马", "羊", "猪", "鸡", "鸭", "山", "水", "风", "雨", "雪", "云", "光", "色", "味",
-    "香",
-];
-
-/// Normal ABAB-style verb/adverb reduplications ("研究研究", "一个一个").
-const VALID_PHRASE_REDUPLICATIONS: &[&str] = &[
-    "研究", "商量", "考虑", "休息", "打扫", "活动", "准备", "讨论", "学习", "尝试", "体验",
-    "介绍", "说明", "解释", "检查", "整理", "收拾", "开心", "高兴", "舒服", "暖和", "热闹",
-    "干净", "漂亮", "明白", "清楚", "锻炼", "放松", "练习", "思考", "总结", "感受", "享受",
-    "一个", "一天", "一年", "一次", "一句", "一点", "一些", "一样", "一起", "一遍", "一下",
-];
-
-/// English hesitation words.  Content words such as "like" or "you know" are
-/// intentionally not filtered because they are often meaningful.
-const ENGLISH_FILLERS: &[&str] = &[
-    "um", "umm", "uh", "uhh", "uhm", "er", "erm", "ah", "eh", "hmm", "mm", "mmm",
-];
-
-/// Legitimate repeated English words ("had had", "that that") and emphasis.
-const ENGLISH_VALID_REDUPLICATIONS: &[&str] = &["had", "that", "ha", "very", "really", "no", "bye"];
+//! Speech is transcribed verbatim: hesitation sounds ("嗯", "额", "um") and
+//! repeated words ("我我我", "like like") are kept as heard instead of being
+//! removed.  This module only normalises spacing and punctuation conventions
+//! and applies the segment-ending punctuation policy.  Chinese and English
+//! may appear in the same utterance on either keyboard; the chinese_style flag
+//! only selects punctuation conventions, never which languages are kept.  It
+//! deliberately uses only std: conime-core is linked into both the Android JNI
+//! library and the Windows text services.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
@@ -108,10 +65,6 @@ fn is_sentence_end(c: char) -> bool {
 
 fn is_strong_end(c: char) -> bool {
     matches!(c, '！' | '？' | '!' | '?')
-}
-
-fn is_soft_pause(c: char) -> bool {
-    matches!(c, '，' | '、' | '；' | ',' | ';')
 }
 
 fn flush_word(tokens: &mut Vec<Token>, buffer: &mut String) {
@@ -192,165 +145,6 @@ fn tokenize(input: &str, chinese_style: bool) -> Vec<Token> {
     tokens
 }
 
-fn is_english_filler(word: &str) -> bool {
-    let lowered = word.to_lowercase();
-    !lowered.is_empty()
-        && lowered.chars().all(|c| c.is_ascii_alphabetic())
-        && ENGLISH_FILLERS.contains(&lowered.as_str())
-}
-
-fn matches_phrase(tokens: &[Token], start: usize, phrase: &str) -> bool {
-    let mut index = start;
-    for expected in phrase.chars() {
-        match tokens.get(index) {
-            Some(Token::Word(word)) => {
-                let mut chars = word.chars();
-                if chars.next() != Some(expected) || chars.next().is_some() {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-        index += 1;
-    }
-    true
-}
-
-fn remove_fillers(tokens: Vec<Token>) -> Vec<Token> {
-    let mut out = Vec::with_capacity(tokens.len());
-    let mut i = 0;
-    while i < tokens.len() {
-        let left_boundary = out.is_empty() || matches!(out.last(), Some(Token::Punct(_)));
-
-        let mut skipped = false;
-        if left_boundary {
-            for phrase in PHRASE_FILLERS {
-                let end = i + phrase.chars().count();
-                if end <= tokens.len()
-                    && matches_phrase(&tokens, i, phrase)
-                    && (end == tokens.len() || matches!(tokens[end], Token::Punct(_)))
-                {
-                    i = end;
-                    skipped = true;
-                    break;
-                }
-            }
-        }
-        if skipped {
-            continue;
-        }
-
-        if let Token::Word(word) = &tokens[i] {
-            // English hesitation words are standalone words; no boundary test
-            // is needed because they cannot be substrings of a longer word.
-            if is_english_filler(word) {
-                i += 1;
-                continue;
-            }
-            if SINGLE_FILLERS.contains(&word.as_str()) {
-                let right_boundary =
-                    i + 1 == tokens.len() || matches!(tokens[i + 1], Token::Punct(_));
-                let unambiguous = !AMBIGUOUS_FILLERS.contains(&word.as_str());
-                if (left_boundary && right_boundary)
-                    || (unambiguous && (left_boundary || right_boundary))
-                {
-                    i += 1;
-                    continue;
-                }
-            }
-        }
-
-        out.push(tokens[i].clone());
-        i += 1;
-    }
-    out
-}
-
-fn read_word_run(tokens: &[Token], start: usize, count: usize) -> Option<(Vec<String>, usize)> {
-    let mut words = Vec::with_capacity(count);
-    let mut index = start;
-    while words.len() < count {
-        match tokens.get(index) {
-            Some(Token::Word(word)) => {
-                words.push(word.clone());
-                index += 1;
-            }
-            _ => return None,
-        }
-    }
-    Some((words, index))
-}
-
-fn skip_soft_pauses(tokens: &[Token], mut index: usize) -> usize {
-    while let Some(Token::Punct(punct)) = tokens.get(index) {
-        if is_soft_pause(*punct) {
-            index += 1;
-        } else {
-            break;
-        }
-    }
-    index
-}
-
-fn is_protected_reduplication(word: &str) -> bool {
-    if word.chars().all(|c| c.is_ascii_alphanumeric()) {
-        let lowered = word.to_lowercase();
-        ENGLISH_VALID_REDUPLICATIONS.contains(&lowered.as_str())
-    } else {
-        VALID_REDUPLICATIONS.contains(&word)
-    }
-}
-
-fn is_protected_phrase(words: &[String]) -> bool {
-    let joined: String = words.concat();
-    VALID_PHRASE_REDUPLICATIONS.contains(&joined.as_str())
-}
-
-/// Fold false starts such as "我我我明天", "我觉得，我觉得" or "I think I
-/// think" while stepping over comma-like pauses, never over sentence ends.
-fn fold_stutters(mut tokens: Vec<Token>) -> Vec<Token> {
-    let mut i = 0;
-    while i < tokens.len() {
-        if !matches!(tokens[i], Token::Word(_)) {
-            i += 1;
-            continue;
-        }
-        let mut folded = false;
-        let max_window = (tokens.len() - i).min(MAX_STUTTER_WORDS);
-        for window in (1..=max_window).rev() {
-            let (first, after_first) = match read_word_run(&tokens, i, window) {
-                Some(value) => value,
-                None => continue,
-            };
-            if window == 1 && is_protected_reduplication(&first[0]) {
-                continue;
-            }
-            if window > 1 && is_protected_phrase(&first) {
-                continue;
-            }
-            let second_start = skip_soft_pauses(&tokens, after_first);
-            let (second, _) = match read_word_run(&tokens, second_start, window) {
-                Some(value) => value,
-                None => continue,
-            };
-            let same = if window == 1 && first[0].is_ascii() {
-                first[0].eq_ignore_ascii_case(&second[0])
-            } else {
-                first == second
-            };
-            if same {
-                tokens.drain(i..second_start);
-                folded = true;
-                break;
-            }
-        }
-        if !folded {
-            i += 1;
-        }
-    }
-    tokens
-}
-
 fn is_han_word(word: &str) -> bool {
     let mut chars = word.chars();
     matches!((chars.next(), chars.next()), (Some(c), None) if is_han(c))
@@ -377,7 +171,7 @@ enum TrailingPolicy {
     /// Segment closed by a natural pause: keep sentence-ending punctuation so
     /// concatenated segments remain properly punctuated.
     SegmentNatural,
-    /// Segment force-cut at the 10 s soft/hard limit: strip all sentence-ending
+    /// Segment force-cut at the 3 s soft/hard limit: strip all sentence-ending
     /// punctuation but preserve commas so a half-finished sentence is not
     /// artificially terminated.
     ForcedCut,
@@ -569,8 +363,6 @@ fn clean_punctuation(
 }
 
 fn clean_tokens(tokens: Vec<Token>, chinese_style: bool, trailing: TrailingPolicy) -> String {
-    let tokens = remove_fillers(tokens);
-    let tokens = fold_stutters(tokens);
     let cleaned = clean_punctuation(tokens, chinese_style, trailing);
     if trailing == TrailingPolicy::ForcedCut {
         strip_terminal_sentence_punctuation(&cleaned)
@@ -593,7 +385,7 @@ pub fn clean_voice_text(raw: &str, chinese: bool) -> String {
 ///
 /// * `is_forced_cut == false` (natural VAD pause): keep sentence-ending
 ///   punctuation so consecutive segments join naturally.
-/// * `is_forced_cut == true` (10 s soft/hard limit): additionally strip
+/// * `is_forced_cut == true` (3 s soft/hard limit): additionally strip
 ///   trailing sentence-ending punctuation (`。！？.!?`), keeping commas or no
 ///   punctuation so a mid-sentence cut is not turned into a hard stop.
 pub fn clean_voice_segment(raw: &str, chinese: bool, is_forced_cut: bool) -> String {
@@ -621,11 +413,14 @@ mod tests {
     }
 
     #[test]
-    fn removes_chinese_fillers_and_terminal_period() {
-        assert_eq!(zh("嗯，我想问一下，这个多少钱？"), "我想问一下，这个多少钱？");
-        assert_eq!(zh("我觉得，额，我觉得，这个金额不对。"), "我觉得，这个金额不对");
-        assert_eq!(zh("我我我明天去，谢谢妈妈。"), "我明天去，谢谢妈妈");
-        assert_eq!(zh("嗯，额。"), "");
+    fn keeps_chinese_fillers_and_terminal_period_policy() {
+        assert_eq!(zh("嗯，我想问一下，这个多少钱？"), "嗯，我想问一下，这个多少钱？");
+        assert_eq!(
+            zh("我觉得，额，我觉得，这个金额不对。"),
+            "我觉得，额，我觉得，这个金额不对"
+        );
+        assert_eq!(zh("我我我明天去，谢谢妈妈。"), "我我我明天去，谢谢妈妈");
+        assert_eq!(zh("嗯，额。"), "嗯，额");
         assert_eq!(zh("你好。"), "你好");
         assert_eq!(zh("你好！"), "你好！");
     }
@@ -640,21 +435,24 @@ mod tests {
     }
 
     #[test]
-    fn removes_discourse_phrases_only_when_isolated() {
-        assert_eq!(zh("那个，这个多少钱？"), "这个多少钱？");
+    fn keeps_discourse_phrases_verbatim() {
+        assert_eq!(zh("那个，这个多少钱？"), "那个，这个多少钱？");
         assert_eq!(zh("那个人是谁？"), "那个人是谁？");
-        assert_eq!(zh("就是说，我们明天见。"), "我们明天见");
+        assert_eq!(zh("就是说，我们明天见。"), "就是说，我们明天见");
         assert_eq!(zh("然后呢？"), "然后呢？");
     }
 
     #[test]
-    fn folds_repeated_phrases_and_single_chars() {
-        assert_eq!(zh("我我我觉得可以。"), "我觉得可以");
-        assert_eq!(zh("我觉得，我觉得，这个不行。"), "我觉得，这个不行");
-        assert_eq!(zh("这个，这个，那个，那个，我要。"), "这个，我要");
-        assert_eq!(zh("我，嗯，我明天去。"), "我明天去");
+    fn keeps_repeated_phrases_and_single_chars_verbatim() {
+        assert_eq!(zh("我我我觉得可以。"), "我我我觉得可以");
+        assert_eq!(zh("我觉得，我觉得，这个不行。"), "我觉得，我觉得，这个不行");
+        assert_eq!(
+            zh("这个，这个，那个，那个，我要。"),
+            "这个，这个，那个，那个，我要"
+        );
+        assert_eq!(zh("我，嗯，我明天去。"), "我，嗯，我明天去");
         assert_eq!(zh("看看，研究研究。"), "看看，研究研究");
-        assert_eq!(zh("我要项目项目资料。"), "我要项目资料");
+        assert_eq!(zh("我要项目项目资料。"), "我要项目项目资料");
     }
 
     #[test]
@@ -667,12 +465,13 @@ mod tests {
     }
 
     #[test]
-    fn cleans_english_fillers_stutters_and_punctuation() {
-        assert_eq!(en("Um, I I think this is fine."), "I think this is fine.");
-        assert_eq!(en("I think I think it works."), "I think it works.");
-        assert_eq!(en("I, um, think so."), "I, think so.");
-        assert_eq!(en("Uh, hello, um."), "hello.");
-        assert_eq!(en("Um."), "");
+    fn keeps_english_fillers_and_stutters_verbatim() {
+        assert_eq!(en("Um, I I think this is fine."), "Um, I I think this is fine.");
+        assert_eq!(en("I think I think it works."), "I think I think it works.");
+        assert_eq!(en("I, um, think so."), "I, um, think so.");
+        assert_eq!(en("Uh, hello, um."), "Uh, hello, um.");
+        assert_eq!(en("I like like this."), "I like like this.");
+        assert_eq!(en("Um."), "Um.");
     }
 
     #[test]
@@ -695,7 +494,7 @@ mod tests {
         assert_eq!(zh("今天去Apple Store。"), "今天去 Apple Store");
         assert_eq!(zh("帮我发一个PDF文件，可以吗？"), "帮我发一个 PDF 文件，可以吗？");
         assert_eq!(zh("请回复OK，谢谢。"), "请回复 OK，谢谢");
-        assert_eq!(zh("Um, 今天去Apple Store."), "今天去 Apple Store");
+        assert_eq!(zh("Um, 今天去Apple Store."), "Um，今天去 Apple Store");
     }
 
     #[test]
@@ -704,7 +503,7 @@ mod tests {
         assert_eq!(clean_voice_segment("你好！", true, false), "你好！");
         assert_eq!(clean_voice_segment("真的吗？", true, false), "真的吗？");
         assert_eq!(clean_voice_segment("Hello world.", false, false), "Hello world.");
-        assert_eq!(clean_voice_segment("嗯，今天天气很好。", true, false), "今天天气很好。");
+        assert_eq!(clean_voice_segment("嗯，今天天气很好。", true, false), "嗯，今天天气很好。");
     }
 
     #[test]
@@ -725,6 +524,6 @@ mod tests {
         assert_eq!(en("Please 帮我发一个PDF文件."), "Please 帮我发一个 PDF 文件.");
         assert_eq!(en("请发PDF, thanks!"), "请发 PDF, thanks!");
         assert_eq!(en("版本v2.0发布。"), "版本 v2.0 发布。");
-        assert_eq!(en("嗯，今天去Apple Store."), "今天去 Apple Store.");
+        assert_eq!(en("嗯，今天去Apple Store."), "嗯，今天去 Apple Store.");
     }
 }

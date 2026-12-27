@@ -21,28 +21,31 @@ class AudioSegmenterTest {
 
     @Test
     fun energyValleyFindsSilenceInContinuousSpeech() {
-        val pcm = sine(sampleRate * 10)
-        val valleyStart = sampleRate * 95 / 10 // 9.5 s
+        val pcm = sine(sampleRate * 3)
+        val valleyStart = sampleRate * 285 / 100 // 2.85 s
         val valleyLen = sampleRate * 100 / 1000 // 100 ms
         for (i in valleyStart until valleyStart + valleyLen) pcm[i] = 0f
-        val index = AudioSegmenter.findEnergyValley(pcm, sampleRate, 9_000, 10_200)
+        val index = AudioSegmenter.findEnergyValley(pcm, sampleRate, 2_700, 3_000)
         assertTrue("index=$index", index >= valleyStart && index < valleyStart + valleyLen)
     }
 
     @Test
     fun energyValleyOnPureSineStaysInsideSearchWindow() {
-        val pcm = sine(sampleRate * 10)
-        val index = AudioSegmenter.findEnergyValley(pcm, sampleRate, 9_000, 10_000)
-        assertTrue(index >= sampleRate * 9)
-        assertTrue(index < sampleRate * 10)
-        assertEquals(0, (index - sampleRate * 9) % frameLen)
+        val pcm = sine(sampleRate * 3)
+        val index = AudioSegmenter.findEnergyValley(pcm, sampleRate, 2_700, 3_000)
+        val windowStart = sampleRate * 2_700 / 1000
+        assertTrue(index >= windowStart)
+        assertTrue(index < sampleRate * 3)
+        assertEquals(0, (index - windowStart) % frameLen)
     }
 
     @Test
     fun constantsMatchSpec() {
-        assertEquals(160_000, AudioSegmenter.MAX_SEGMENT_SAMPLES)
+        assertEquals(48_000, AudioSegmenter.MAX_SEGMENT_SAMPLES)
         assertEquals(2_400, AudioSegmenter.OVERLAP_SAMPLES)
         assertEquals(700, AudioSegmenter.VAD_PAUSE_MS)
+        assertEquals(2_700, AudioSegmenter.SOFT_CUT_START_MS)
+        assertEquals(3_000, AudioSegmenter.HARD_CUT_MS)
     }
 
     @Test
@@ -64,7 +67,7 @@ class AudioSegmenterTest {
         assertEquals(AudioSegmenter.FlushReason.MAX_DURATION, chunk.reason)
         assertTrue(chunk.isForcedCut)
         assertEquals(AudioSegmenter.OVERLAP_SAMPLES, segmenter.pendingLengthSamples)
-        assertTrue(chunk.pcm.size >= sampleRate * 10)
+        assertTrue(chunk.pcm.size >= sampleRate * 3)
         val pending = segmenter.pendingPcm()
         val tail = chunk.pcm.copyOfRange(chunk.pcm.size - AudioSegmenter.OVERLAP_SAMPLES, chunk.pcm.size)
         assertTrue(pending.contentEquals(tail))
@@ -75,7 +78,7 @@ class AudioSegmenterTest {
         val segmenter = AudioSegmenter()
         var chunk: AudioSegmenter.AudioChunk? = null
         for (index in 0 until 600) {
-            val quiet = index in 450 until 460
+            val quiet = index in 135 until 140
             val frame = if (quiet) FloatArray(frameLen) else sine(frameLen)
             val out = segmenter.pushFrame(frame, 1f)
             if (out != null) {
@@ -101,7 +104,7 @@ class AudioSegmenterTest {
         assertTrue(segmenter.speechDetected)
         val silence = FloatArray(frameLen)
         var chunk: AudioSegmenter.AudioChunk? = null
-        for (index in 0 until 40) {
+        for (index in 0 until 200) {
             val out = segmenter.pushFrame(silence, 0f)
             if (out != null) {
                 assertEquals(AudioSegmenter.FlushReason.VAD_PAUSE, out.reason)
@@ -115,7 +118,7 @@ class AudioSegmenterTest {
     }
 
     @Test
-    fun twentyFiveSecondStreamYieldsThreeChunks() {
+    fun twentyFiveSecondStreamYieldsNineChunks() {
         val segmenter = AudioSegmenter()
         val frame = sine(frameLen)
         val chunks = ArrayList<AudioSegmenter.AudioChunk>()
@@ -123,14 +126,13 @@ class AudioSegmenterTest {
             segmenter.pushFrame(frame, 1f)?.let { chunks.add(it) }
         }
         segmenter.flushSessionStop()?.let { chunks.add(it) }
-        assertEquals(3, chunks.size)
+        assertEquals(9, chunks.size)
         val total = chunks.sumOf { it.durationMs }
-        assertTrue("total=$total", total in 24_600..25_600)
-        assertEquals(AudioSegmenter.FlushReason.MAX_DURATION, chunks[0].reason)
-        assertEquals(AudioSegmenter.FlushReason.MAX_DURATION, chunks[1].reason)
-        assertEquals(AudioSegmenter.FlushReason.SESSION_STOP, chunks[2].reason)
-        assertTrue(chunks[0].durationMs in 10_000..10_600)
-        assertTrue(chunks[2].durationMs in 3_000..5_000)
+        assertTrue("total=$total", total in 26_000..26_400)
+        assertTrue(chunks.dropLast(1).all { it.reason == AudioSegmenter.FlushReason.MAX_DURATION })
+        assertEquals(AudioSegmenter.FlushReason.SESSION_STOP, chunks.last().reason)
+        assertTrue(chunks[0].durationMs in 3_000..3_060)
+        assertTrue(chunks.last().durationMs in 2_100..2_300)
         assertEquals(0, segmenter.pendingLengthSamples)
     }
 
@@ -145,8 +147,11 @@ class AudioSegmenterTest {
             maxPending = maxOf(maxPending, segmenter.pendingLengthSamples)
         }
         segmenter.flushSessionStop()?.let { chunks.add(it) }
-        assertTrue("chunks=${chunks.size}", chunks.size in 6..7)
-        assertTrue("maxPending=$maxPending", maxPending <= 10_500 * sampleRate / 1000 + frameLen)
+        assertTrue("chunks=${chunks.size}", chunks.size in 20..23)
+        assertTrue(
+            "maxPending=$maxPending",
+            maxPending <= AudioSegmenter.HARD_CUT_MS * sampleRate / 1000 + frameLen
+        )
         assertTrue(chunks.dropLast(1).all { it.isForcedCut })
         assertEquals(AudioSegmenter.FlushReason.SESSION_STOP, chunks.last().reason)
         assertEquals(0, segmenter.pendingLengthSamples)
@@ -159,10 +164,10 @@ class AudioSegmenterTest {
         val silence = FloatArray(frameLen)
         val chunks = ArrayList<AudioSegmenter.AudioChunk>()
         repeat(5) {
-            repeat(3_000 / AudioSegmenter.FRAME_MS) {
+            repeat(2_000 / AudioSegmenter.FRAME_MS) {
                 segmenter.pushFrame(speech, 0.9f)?.let { c -> chunks.add(c) }
             }
-            repeat(800 / AudioSegmenter.FRAME_MS) {
+            repeat(AudioSegmenter.VAD_PAUSE_MS / AudioSegmenter.FRAME_MS) {
                 segmenter.pushFrame(silence, 0f)?.let { c -> chunks.add(c) }
             }
         }
@@ -170,7 +175,7 @@ class AudioSegmenterTest {
         assertEquals(5, chunks.size)
         assertTrue(chunks.all { it.reason == AudioSegmenter.FlushReason.VAD_PAUSE })
         assertTrue(chunks.all { !it.isForcedCut })
-        assertTrue(chunks.all { it.durationMs in 2_900..3_100 })
+        assertTrue(chunks.all { it.durationMs in 1_900..2_100 })
     }
 
     @Test
@@ -204,7 +209,7 @@ class AudioSegmenterTest {
         for (i in 0 until 100) {
             if (segmenter.pushFrame(speech, 0.9f) != null) paused = true
         }
-        for (i in 0 until 40) {
+        for (i in 0 until 200) {
             val out = segmenter.pushFrame(silence, 0f)
             if (out != null) {
                 assertEquals(AudioSegmenter.FlushReason.VAD_PAUSE, out.reason)

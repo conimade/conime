@@ -4,12 +4,14 @@
 
 ### 修复（长语音说话中途被自动停止录音）
 
-- Android：移除 `VoiceInputController` 中 60 秒自动调用 `stop()` 的会话定时器，长按录音只由松键、失焦/隐藏键盘或取消结束；后台继续按 700 ms 停顿与 10 秒滑窗切片分批定稿上屏，不打断持续说话。
-- 双端分段器（`AudioSegmenter.kt` / `conime-voice::segmenter`）：180 秒保护改为滚动窗口，到达上限时仅切分当前片段并保留 150 ms Overlap，随后继续接收音频，不再以粘性 `sessionLimitReached` 丢弃后续语音；补充越过熔断后仍持续切片输出的单元测试。
+- Android：移除 `VoiceInputController` 中 60 秒自动调用 `stop()` 的会话定时器，长按录音只由松键、失焦/隐藏键盘或取消结束；后台继续按 700 ms 自然停顿与 3 秒连续语音滑窗切片分批定稿上屏，不打断持续说话。
+- 双端分段器（`AudioSegmenter.kt` / `conime-voice::segmenter`）：180 秒保护改为滚动窗口，到达上限时仅切分当前片段并保留 150 ms Overlap，随后继续接收音频，不再以粘性 `sessionLimitReached` 丢弃后续语音；补充越过熔断后仍持续切片输出的单元测试；连续说话切片间隔由 10 秒调整为 3 秒（2.7–3.0 秒能量谷底软切分、3.0 秒硬切分），自然停顿仍为 700 ms。
+- 双端语音快捷键：Android 长按空格与 Windows 长按语音快捷键进入免手持长录音的阈值由 3 秒缩短为 1 秒；松手继续录音，再短按一次结束并提交剩余片段；分段定稿期间流式识别文本保留为提示且不被旧段定稿覆盖。
+- 双端语音转写（`conime-core::voice_clean`）：按用户要求改为“听到什么识别什么”，移除了语气词过滤（`嗯/额/um` 等）与重复词折叠（`我我我`、`like like` 等），仅保留中英混排空格、标点规范化、分段句末标点策略及简繁转换；Android 与 Windows 共用同一 Rust 核心，JNI 签名不变。
 
-### 重构（双端长语音 VAD + 10 秒滑窗分段定稿）
+### 重构（双端长语音 VAD + 3 秒滑窗分段定稿）
 
-- 共用算法：`conime-core` 新增 `clean_voice_segment(text, chinese, is_forced_cut)`，自然停顿保留句末标点，10 秒强制切分剥离末尾 `。！？.!?` 且保留逗号，并暴露 JNI `nativeCleanVoiceSegment`；`conime-voice::segmenter` 实现 `FlushReason`、20 ms 短时 RMS 能量谷底查找、9.0–10.5 秒软切分、10.5 秒硬切分 150 ms（2400 采样点）Overlap、700 ms 自然停顿与 180 秒会话熔断。
+- 共用算法：`conime-core` 新增 `clean_voice_segment(text, chinese, is_forced_cut)`，自然停顿保留句末标点，强制切分剥离末尾 `。！？.!?` 且保留逗号，并暴露 JNI `nativeCleanVoiceSegment`；`conime-voice::segmenter` 实现 `FlushReason`、20 ms 短时 RMS 能量谷底查找、2.7–3.0 秒软切分、3.0 秒硬切分 150 ms（2400 采样点）Overlap、700 ms 自然停顿与 180 秒会话熔断。
 - Windows：语音引擎改为「流式 Zipformer 预览 + 串行 SenseVoice bounded 队列」双通道，切段时重置流式状态并递增 `segment_id`；队列积压达到 2 段时自动降级为流式兜底文本，防止采集阻塞与内存上涨；松开热键仅发送 FlushAndStop，等待队列排空后依次发出 `SegmentCommit`、`Final` 与 `State(Idle)`。协议新增 `SegmentCommit { seq, text }` 与 `Partial.segment_id`（兼容旧无 id 的 `PARTIAL` 行）；TSF 按 `segment_id` 丢弃过期预览，收到 `SegmentCommit` 即替换并结束当前 `ITfComposition` 正式上屏，继续保持下一段组字；语音胶囊累计已上屏字数并触发 300 ms 绿色脉冲。
 - Android：新增纯 Kotlin `AudioSegmenter.kt`（与 Rust 相同参数与 150 ms Overlap）及 JVM 单测；`LocalSpeechRecognizer` 将流式预览与单线程 `ExecutorService` SenseVoice 串行定稿解耦，按 `segmentId` 有序提交，队列积压 ≥2 段时降级为流式兜底；`VoiceInputController` 新增 `onPartialResult(segmentId, text)` / `onSegmentCommit(segmentId, text)` / `onFinalSessionComplete()` 并过滤过期 `segmentId`；`ConimeImeService` 通过 `commitText` 无缝替换 composing 文本分段上屏；`VoicePanel` 显示「正在聆听…（已上屏 N 字）」；`SelfTestActivity` 新增分段边界、强制切分去句号及简繁四模式分段输出一致性断言。
 
@@ -69,8 +71,8 @@
 
 ### 验证
 
-- `cargo test -p conime-core`：16 项通过（含自然停顿保留句号、强制切分去句号/保留逗号）；`cargo test -p conime-voice-protocol`：5 项通过（含 `SegmentCommit` 与带 `segment_id` 的 `Partial` 往返）；`cargo test -p conime-voice --lib`：20 项通过（含 25 秒连续流三段切分、硬切 150 ms Overlap、700 ms 自然停顿与队列饱和降级）；`cargo build -p conime-tray` 无警告通过；`windows\build.ps1 -Test` 通过。
-- Android：`gradlew testDebugUnitTest --tests "com.conime.ime.voice.AudioSegmenterTest"` 通过（含 60 秒连续流与 5×3 秒+0.8 秒停顿用例）；`gradlew assembleDebug` 通过；真机 `adb shell am start -n com.conime.ime/.SelfTestActivity` 输出 `done checks=74391 failures=0`。
+- `cargo test -p conime-core`：16 项通过（含自然停顿保留句号、强制切分去句号/保留逗号）；`cargo test -p conime-voice-protocol`：5 项通过（含 `SegmentCommit` 与带 `segment_id` 的 `Partial` 往返）；`cargo test -p conime-voice --lib`：20 项通过（含 25 秒连续流九段切分、3 秒硬切 150 ms Overlap、700 ms 自然停顿与队列饱和降级）；`cargo build -p conime-tray` 无警告通过；`windows\build.ps1 -Test` 通过。
+- Android：`gradlew testDebugUnitTest --tests "com.conime.ime.voice.AudioSegmenterTest"` 通过（含 60 秒连续流与 5×2 秒+1 秒停顿用例）；`gradlew assembleDebug` 通过；真机 `adb shell am start -n com.conime.ime/.SelfTestActivity` 输出 `done checks=74391 failures=0`。
 - `cargo test --manifest-path Cargo.toml -p conime-voice`：12 项单元测试 + 6 项集成测试全部通过（含 `preload_keeps_models_resident_and_first_start_reuses_them` 与新增 `start_while_models_load_emits_initializing_and_buffers_audio`，覆盖启动预加载、常驻复用与禁用释放、加载期 `Initializing` 状态及缓冲音频在模型就绪后的完整识别）。
 - `windows\build.ps1 -Test`：Rust x64 Release 构建通过，全部工作区单元/集成测试、`engine_tests`（含 Shift 单击模式切换状态机与英文模式 26 字母大小写/透传/长按禁用用例）与 `com_smoke`（含 `conime_tsf.dll` 内嵌品牌图标与实现 DLL 中/英文状态图标资源加载及差异检查）通过；本次开始菜单修复后重新构建并复跑全部测试通过。
 - Android `gradlew :app:compileDebugKotlin --offline` 与 `:app:assembleRelease --offline` 均通过（仅既有弃用警告）；Release APK 318,791,933 字节（约 304 MiB），检查确认 `assets/sherpa/*.onnx` 与 `conime_core.bin` 均以 stored（未压缩）方式打包。

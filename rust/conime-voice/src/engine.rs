@@ -1062,7 +1062,7 @@ fn run_daemon(
                                     }
                                 }
                             }
-                            // Channel B: fixed 20 ms/700 ms pause/10 s valley
+                            // Channel B: fixed 20 ms/700 ms pause/3 s valley
                             // accumulator deciding when a chunk is committed.
                             let probability = if frame_rms(&outcome.stream_samples)
                                 >= ONLINE_SPEECH_RMS_THRESHOLD
