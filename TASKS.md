@@ -416,3 +416,181 @@
     - `InstallPayload` 先尝试直接改名，失败才删除旧目标并回退 `/REBOOTOK`；安装开始时清理陈旧的 `.old-*` / `.new`。
     - 新增 `EnsureChineseFirstInSortOrder`，非破坏性地把 `00000804` 提到 `HKCU\Software\Microsoft\CTF\SortOrder\Language` 首位并保留其余语言项；托盘继续通过 HKCU Run 在下次登录时以普通权限自启。
   - **验收标准**：`windows\package_nsis.ps1 -NoBuild` 编译通过；管理员静默覆盖安装退出码 0，`ImplementationDll` 与 `SortOrder\Language` 正确；记事本与 WinForms 中文输入正常；`uninstall.exe /S` 保留用户配置且能再次静默安装。
+
+
+
+# Conime 双端长语音「VAD + 10秒滑窗分段定稿」架构重构任务清单
+
+> **目标**：解决长语音持续说话导致 SenseVoice 整段重识别卡顿的问题。改为「自然停顿（600–800ms）优先 + 10 秒软切分兜底」的分段定稿（Chunked Commit）异步流水线，实现边说边上屏、零阻塞收尾。
+> **约束**：每完成一个任务必须确保对应模块编译通过且单元测试全绿，严禁破坏现有简繁转换与键盘输入逻辑。
+
+---
+
+## 阶段一：Rust 核心层文本清洗与切分算法（双端共用基础设施）
+
+- [ ] **V01：扩展 `conime-core` 语音后处理支持“强制切分尾部去句号”**
+  - **目标文件**：`rust/conime-core/src/`（语音文本清洗模块）及 `rust/conime-jni/src/lib.rs`
+  - **具体动作**：
+    1. 新增参数或函数 `clean_voice_segment(text: &str, is_forced_cut: bool) -> String`。
+    2. 当 `is_forced_cut == true`（由 10 秒硬上限触发切分，而非自然停顿触发）时，额外剥离文本末尾的句末终止标点（`。`、`！`、`？`、`.`、`!`、`?`），保留逗号或无标点，防止一句话说到一半被强行句读割裂。
+    3. 同步暴露 JNI 接口供 Android 端调用。
+  - **验收标准**：`cargo test -p conime-core` 新增单元测试覆盖自然停顿保留句号、10 秒强制切分剥离句号的场景。
+
+- [ ] **V02：实现纯 Rust 音频能量谷底查找与切分点计算器**
+  - **目标文件**：`rust/conime-voice/src/segmenter.rs`（新建模块）
+  - **具体动作**：
+    1. 定义 `FlushReason` 枚举：`VadPause`（自然停顿）、`MaxDurationSoftCut`（9.0s–10.5s 能量最低点软切分）、`MaxDurationHardCut`（10.5s 强制硬切分）、`SessionStop`（用户松开按键）。
+    2. 实现 `find_energy_valley(pcm: &[f32], sample_rate: usize, search_start_ms: usize, search_end_ms: usize) -> usize`：按 20ms 帧长计算短时 RMS 能量，返回搜索窗口内能量最低帧的采样点索引。
+    3. 当触发 `MaxDurationHardCut` 时，保留末尾 **150ms**（2400 个采样点 @16kHz）作为 Overlap 供下一段拼接，避免劈字吞音。
+  - **验收标准**：编写 `segmenter` 单元测试，构造含静音谷底和纯连续正弦波的模拟 PCM 数组，验证切分索引与 150ms Overlap 长度精确无误。
+
+- [ ] **V03：实现双端一致的 `ChunkedAudioAccumulator` 状态机**
+  - **目标文件**：`rust/conime-voice/src/segmenter.rs`
+  - **具体动作**：
+    1. 封装状态机结构，接收 16kHz 单声道 PCM 帧及当前帧的 VAD 语音概率（或静音帧计数）。
+    2. 维护 `pending_pcm: Vec<f32>` 与 `silence_duration_ms: u32`。
+    3. 切分判定逻辑：
+       - 若已有效发声且 `silence_duration_ms >= 700`（原 1200ms 缩短为 700ms），触发 `VadPause` 并弹出片段。
+       - 若 `pending_pcm` 总时长达到 `9000ms`，开启能量谷底扫描；一旦发现能量低于静音阈值或时长达到 `10500ms`，立即弹出片段（标记 `is_forced_cut = true`）并将尾部 150ms 留作下一段前缀。
+    4. 增加单次会话总时长熔断保护（默认上限 **180 秒**）。
+  - **验收标准**：模拟 25 秒连续语音流输入状态机，验证其自动输出 3 个片段（约 10s + 10s + 5s）且无内存泄漏。
+
+---
+
+## 阶段二：Windows 端通信协议与 `conime_tray` 后台流水线改造
+
+- [ ] **V04：扩充 `conime-voice-protocol` 命名管道消息协议**
+  - **目标文件**：`rust/conime-voice-protocol/src/lib.rs`
+  - **具体动作**：
+    1. 在服务端发往 TSF 客户端的协议消息枚举中新增变体：`SegmentCommit { seq: u64, text: String }`（表示中途分段定稿，**不关闭**录音状态与浮层）。
+    2. 为 `Partial` 消息增加 `segment_id: u64` 字段，确保切分瞬间旧片段的延迟流式包不会覆盖新片段的预览。
+    3. 保持向后兼容或同步更新版本号校验。
+  - **验收标准**：`cargo test -p conime-voice-protocol` 序列化/反序列化往返测试全绿。
+
+- [ ] **V05：重构 `conime-voice` 识别引擎为“流式预览 + 串行 SenseVoice 队列”双通道**
+  - **目标文件**：`rust/conime-voice/src/engine.rs`（或对应识别调度文件）
+  - **具体动作**：
+    1. 音频采集回调将 PCM 同时分发给：
+       - **通道 A（流式 Zipformer）**：实时产生 `Partial { segment_id, text }`。
+       - **通道 B（`ChunkedAudioAccumulator`）**：一旦弹出 `AudioChunk`，立即递减/递增 `current_segment_id`，调用流式 Zipformer 的 `reset()` 清空当前流式状态，并将 `AudioChunk` 推入 bounded channel（容量上限设为 3）。
+    2. 启动独立工作线程消费 bounded channel，严格按 FIFO 顺序调用 SenseVoice 推理 -> 简繁转换 -> `clean_voice_segment`，输出 `SegmentCommit`。
+  - **验收标准**：编译通过，确认工作线程在收到 `Stop` 信号时会排空队列中剩余片段后再发送最终结束信号。
+
+- [ ] **V06：实现 Windows 端队列积压自适应降级保护**
+  - **目标文件**：`rust/conime-voice/src/engine.rs`
+  - **具体动作**：
+    1. 每次切出 `AudioChunk` 时，同时快照保存该片段在通道 A 中已生成的 `fallback_streaming_text`。
+    2. 若 SenseVoice 工作线程通道已满（积压 >= 2 段，说明当前 CPU 推理过慢），跳过 SenseVoice 模型推理，直接对 `fallback_streaming_text` 执行简繁转换并作为 `SegmentCommit` 发出，防止音频丢帧或内存暴涨。
+  - **验收标准**：单元测试模拟阻塞 SenseVoice 推理 2 秒，验证降级路径能正常吐出流式兜底文本而不阻塞采集线程。
+
+- [ ] **V07：更新 `conime_tray` 管道广播与会话生命周期管理**
+  - **目标文件**：`rust/conime-tray/src/`（语音守护进程相关模块）
+  - **具体动作**：
+    1. 将 `conime-voice` 引擎产生的 `SegmentCommit` 事件通过命名管道实时转发给当前活跃的 TSF 宿主。
+    2. 修改松开快捷键（右 Alt / 右 Ctrl / F2 / F3）的处理逻辑：仅向引擎发送 `FlushAndStop` 指令，等待引擎排空最后一段（<=10s，耗时 <300ms）并发出 `SessionEnd` 后，再切换托盘语音状态为空闲。
+  - **验收标准**：运行 `cargo build -p conime-tray` 无警告编译通过。
+
+---
+
+## 阶段三：Windows 端 TSF 宿主上屏状态机与语音胶囊 UI 升级
+
+- [ ] **V08：改造 `conime-tsf-impl` 组合文本（Composition）分段提交逻辑**
+  - **目标文件**：`rust/conime-tsf-impl/src/`（TSF 语音接收与 `ITfComposition` 管理模块）
+  - **具体动作**：
+    1. 记录当前活跃的 `active_segment_id: u64`。
+    2. 收到 `Partial { segment_id, text }` 时：若 `segment_id < active_segment_id` 则直接丢弃（防过期包闪回）；否则更新当前 `ITfComposition` 虚线预览文本。
+    3. 收到 `SegmentCommit { seq, text }` 时：
+       - 更新 `active_segment_id = seq + 1`。
+       - 在 TSF EditSession 中，将当前 `ITfComposition` 内容替换为 `text` 并调用 `EndComposition` 完成正式上屏。
+       - 紧接着保持录音态，等待下一段 `Partial` 到来时自动创建新的 `ITfComposition`。
+  - **验收标准**：在记事本、浏览器、VS Code 中连续说话 30 秒，验证每隔约 10 秒文本自动去掉虚线变为正式上屏文字，且后续说话无缝衔接。
+
+- [ ] **V09：升级 Windows 语音状态胶囊（BandAwareWindow）分段反馈提示**
+  - **目标文件**：`rust/conime-ui/src/`（语音胶囊绘制模块）
+  - **具体动作**：
+    1. 在胶囊状态中新增累计已上屏字数统计 `committed_char_count: usize`。
+    2. 每次收到 `SegmentCommit` 时累加字数，胶囊底部或右侧显示轻量状态标签（例如：`正在聆听… · 已上屏 28 字`），并触发 300ms 绿色微光脉冲动画，给用户明确的“阶段性上屏成功”正反馈。
+    3. 会话彻底结束（`SessionEnd`）时隐藏胶囊并重置计数器。
+  - **验收标准**：高 DPI（100% / 150% / 200%）下胶囊文字排版不截断、不闪烁。
+
+- [ ] **V10：Windows 端编译构建与热重载集成测试**
+  - **目标文件**：`windows/build.ps1` 及 `rust/conime-win-tests/`
+  - **具体动作**：
+    1. 运行 `windows\build.ps1 -Test` 执行全套 `engine_tests` 与 `com_smoke`。
+    2. 针对长句（>25s）、快语速无停顿（触发 10s 软切分）、说完立刻松开按键（尾音完整性）进行端到端验证。
+  - **验收标准**：所有自动化测试通过，松开按键后 0.4 秒内完成最后一段上屏并关闭胶囊。
+
+---
+
+## 阶段四：Android 端流式分段定稿架构重构
+
+- [ ] **V11：抽取 Android 端音频切分accumulator `AudioSegmenter.kt`**
+  - **目标文件**：`app/src/main/java/com/conime/ime/voice/AudioSegmenter.kt`（新建）
+  - **具体动作**：
+    1. 将原先散落在 `LocalSpeechRecognizer.kt` 中的停顿计时逻辑抽离为独立类，对齐阶段一的切分参数：
+       - 自然停顿阈值从 `1200ms` 调整为 `700ms`。
+       - 单段最大采样点阈值设为 `160_000`（10 秒 @16kHz），在 `144_000 ~ 168_000`（9.0s–10.5s）窗口内扫描 20ms 帧能量谷底切分，硬切分保留 `2_400` 采样点（150ms）Overlap。
+       - 明确区分 `FlushReason.VAD_PAUSE` 与 `FlushReason.MAX_DURATION`。
+  - **验收标准**：编写 JUnit 本地单元测试，验证 10 秒切片边界与 Overlap 缓冲逻辑。
+
+- [ ] **V12：重构 `LocalSpeechRecognizer.kt` 为双协程异步推理管线**
+  - **目标文件**：`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`
+  - **具体动作**：
+    1. 维护单线程 `ExecutorService`（或 `Dispatchers.Default.limitedParallelism(1)`）作为 SenseVoice 串行定稿队列。
+    2. 当 `AudioSegmenter` 切出片段 `N` 时：
+       - 递增 `currentSegmentId`。
+       - 立即重置流式 Zipformer 解码器（`streamingRecognizer.reset(stream)`），清空流式临时文本，确保第 11 秒起的预览从空开始。
+       - 将片段 `N`（含 `isForcedCut` 标记及流式兜底文本）投递至 SenseVoice 串行队列。
+    3. 若队列待处理任务超过 `2` 个，触发降级保护，直接使用流式兜底文本触发定稿回调，防止低端机 OOM 或卡顿。
+  - **验收标准**：Android Studio / Gradle 编译通过，Logcat 无并发操作同一 `OnlineStream` 的原生崩溃。
+
+- [ ] **V13：新增分段定稿回调接口与 `VoiceInputController.kt` 状态机适配**
+  - **目标文件**：`app/src/main/java/com/conime/ime/voice/VoiceInputController.kt`
+  - **具体动作**：
+    1. 在语音监听器接口中区分：
+       - `onPartialResult(segmentId: Int, text: String)`
+       - `onSegmentCommit(segmentId: Int, text: String)`（中途上屏，保持 `LISTENING` 状态）
+       - `onFinalSessionComplete()`（松开空格且队列排空后真正退出 `RECOGNIZING` 回到 `IDLE`）
+    2. 过滤过期 `segmentId` 的 `onPartialResult`，杜绝异步竞态导致已上屏文字被流式预览覆写。
+    3. 引入 `VoiceText.kt` 与 `VoiceS2T.kt` 处理每个分段定稿的语言门禁、强制切分去句号及简繁转换。
+  - **验收标准**：状态机在 `LISTENING -> 中途多次 SegmentCommit -> 松开空格 -> RECOGNIZING -> IDLE` 路径下无死锁。
+
+- [ ] **V14：适配 `ConimeImeService.kt` 的 `InputConnection` 无缝分段上屏**
+  - **目标文件**：`app/src/main/java/com/conime/ime/ConimeImeService.kt`
+  - **具体动作**：
+    1. 收到 `onPartialResult` 时，调用 `currentInputConnection?.setComposingText(text, 1)`。
+    2. 收到 `onSegmentCommit` 时，先调用 `currentInputConnection?.commitText(text, 1)`（自动替换当前 composing 文本为定稿），随后立即将本地记录的 composing 状态置空，准备承接下一段 `onPartialResult`。
+    3. 检查微信、QQ、Chrome、系统备忘录等输入框在连续多次 `commitText` 时的光标位置是否正确停留在文本末尾。
+  - **验收标准**：在主流 App 中长按空格连续说话 40 秒，文字分批稳步上屏，无重复上屏、无光标乱跳。
+
+- [ ] **V15：升级 Android 端 `VoicePanel.kt` 录音浮层分段视觉反馈**
+  - **目标文件**：`app/src/main/java/com/conime/ime/voice/VoicePanel.kt`
+  - **具体动作**：
+    1. 统计本次长按会话累计已上屏字数。
+    2. 当收到首个 `onSegmentCommit` 后，浮层副标题动态更新为「正在聆听…（已上屏 N 字）」，让用户在长按空格不松手的情况下清晰知道前文已经安全上屏。
+  - **验收标准**：深色模式与浅色模式下浮层高度稳定，不引起键盘整体高度跳动。
+
+---
+
+## 阶段五：双端全量回归测试与文档同步
+
+- [ ] **V16：补充 Android 端调试自测用例（`SelfTestActivity`）**
+  - **目标文件**：`app/src/debug/java/com/conime/ime/SelfTestActivity.kt`
+  - **具体动作**：
+    1. 新增分段切分边界、强制切分去句号、简繁四模式下分段输出一致性的自动化断言测试。
+  - **验收标准**：`adb shell am start -n com.conime.ime/.SelfTestActivity` 执行全部通过（0 差异）。
+
+- [ ] **V17：双端极限场景真机压测**
+  - **具体动作**：
+    1. **场景 1（长演讲模式）**：连续朗读文章 60 秒不停顿，观察内存 PSS 波动与每 10 秒上屏延迟。
+    2. **场景 2（碎句停顿模式）**：每说 3 秒停顿 0.8 秒，连续 5 句，验证自然停顿切分与标点完整性。
+    3. **场景 3（快速点按误触）**：长按后 200ms 内松开，验证误触丢弃机制未被破坏。
+    4. **场景 4（中途切走焦点）**：分段上屏 1 次后突然点击其他应用使输入框失焦，验证胶囊关闭、队列安全取消、不向新窗口误上屏。
+  - **验收标准**：双端 4 个场景全部符合预期，无崩溃、无 ANR、无后台线程残留。
+
+- [ ] **V18：同步更新项目文档与版本说明**
+  - **目标文件**：`README.md`、`docs/windows-voice-architecture.md`、`CHANGELOG.md`
+  - **具体动作**：
+    1. 更新语音输入章节描述，注明已支持「VAD 自然停顿 + 10 秒滑窗自动分段上屏」，消除长语音识别延迟。
+    2. 在 `CHANGELOG.md` 中记录本次架构改进详情。
+  - **验收标准**：文档描述与实际代码行为 100% 一致。
