@@ -428,7 +428,7 @@
 
 ## 阶段一：Rust 核心层文本清洗与切分算法（双端共用基础设施）
 
-- [ ] **V01：扩展 `conime-core` 语音后处理支持“强制切分尾部去句号”**
+- [x] **V01：扩展 `conime-core` 语音后处理支持“强制切分尾部去句号”**
   - **目标文件**：`rust/conime-core/src/`（语音文本清洗模块）及 `rust/conime-jni/src/lib.rs`
   - **具体动作**：
     1. 新增参数或函数 `clean_voice_segment(text: &str, is_forced_cut: bool) -> String`。
@@ -436,7 +436,7 @@
     3. 同步暴露 JNI 接口供 Android 端调用。
   - **验收标准**：`cargo test -p conime-core` 新增单元测试覆盖自然停顿保留句号、10 秒强制切分剥离句号的场景。
 
-- [ ] **V02：实现纯 Rust 音频能量谷底查找与切分点计算器**
+- [x] **V02：实现纯 Rust 音频能量谷底查找与切分点计算器**
   - **目标文件**：`rust/conime-voice/src/segmenter.rs`（新建模块）
   - **具体动作**：
     1. 定义 `FlushReason` 枚举：`VadPause`（自然停顿）、`MaxDurationSoftCut`（9.0s–10.5s 能量最低点软切分）、`MaxDurationHardCut`（10.5s 强制硬切分）、`SessionStop`（用户松开按键）。
@@ -444,7 +444,7 @@
     3. 当触发 `MaxDurationHardCut` 时，保留末尾 **150ms**（2400 个采样点 @16kHz）作为 Overlap 供下一段拼接，避免劈字吞音。
   - **验收标准**：编写 `segmenter` 单元测试，构造含静音谷底和纯连续正弦波的模拟 PCM 数组，验证切分索引与 150ms Overlap 长度精确无误。
 
-- [ ] **V03：实现双端一致的 `ChunkedAudioAccumulator` 状态机**
+- [x] **V03：实现双端一致的 `ChunkedAudioAccumulator` 状态机**
   - **目标文件**：`rust/conime-voice/src/segmenter.rs`
   - **具体动作**：
     1. 封装状态机结构，接收 16kHz 单声道 PCM 帧及当前帧的 VAD 语音概率（或静音帧计数）。
@@ -459,7 +459,7 @@
 
 ## 阶段二：Windows 端通信协议与 `conime_tray` 后台流水线改造
 
-- [ ] **V04：扩充 `conime-voice-protocol` 命名管道消息协议**
+- [x] **V04：扩充 `conime-voice-protocol` 命名管道消息协议**
   - **目标文件**：`rust/conime-voice-protocol/src/lib.rs`
   - **具体动作**：
     1. 在服务端发往 TSF 客户端的协议消息枚举中新增变体：`SegmentCommit { seq: u64, text: String }`（表示中途分段定稿，**不关闭**录音状态与浮层）。
@@ -467,7 +467,7 @@
     3. 保持向后兼容或同步更新版本号校验。
   - **验收标准**：`cargo test -p conime-voice-protocol` 序列化/反序列化往返测试全绿。
 
-- [ ] **V05：重构 `conime-voice` 识别引擎为“流式预览 + 串行 SenseVoice 队列”双通道**
+- [x] **V05：重构 `conime-voice` 识别引擎为“流式预览 + 串行 SenseVoice 队列”双通道**
   - **目标文件**：`rust/conime-voice/src/engine.rs`（或对应识别调度文件）
   - **具体动作**：
     1. 音频采集回调将 PCM 同时分发给：
@@ -476,14 +476,14 @@
     2. 启动独立工作线程消费 bounded channel，严格按 FIFO 顺序调用 SenseVoice 推理 -> 简繁转换 -> `clean_voice_segment`，输出 `SegmentCommit`。
   - **验收标准**：编译通过，确认工作线程在收到 `Stop` 信号时会排空队列中剩余片段后再发送最终结束信号。
 
-- [ ] **V06：实现 Windows 端队列积压自适应降级保护**
+- [x] **V06：实现 Windows 端队列积压自适应降级保护**
   - **目标文件**：`rust/conime-voice/src/engine.rs`
   - **具体动作**：
     1. 每次切出 `AudioChunk` 时，同时快照保存该片段在通道 A 中已生成的 `fallback_streaming_text`。
     2. 若 SenseVoice 工作线程通道已满（积压 >= 2 段，说明当前 CPU 推理过慢），跳过 SenseVoice 模型推理，直接对 `fallback_streaming_text` 执行简繁转换并作为 `SegmentCommit` 发出，防止音频丢帧或内存暴涨。
   - **验收标准**：单元测试模拟阻塞 SenseVoice 推理 2 秒，验证降级路径能正常吐出流式兜底文本而不阻塞采集线程。
 
-- [ ] **V07：更新 `conime_tray` 管道广播与会话生命周期管理**
+- [x] **V07：更新 `conime_tray` 管道广播与会话生命周期管理**
   - **目标文件**：`rust/conime-tray/src/`（语音守护进程相关模块）
   - **具体动作**：
     1. 将 `conime-voice` 引擎产生的 `SegmentCommit` 事件通过命名管道实时转发给当前活跃的 TSF 宿主。
@@ -494,7 +494,7 @@
 
 ## 阶段三：Windows 端 TSF 宿主上屏状态机与语音胶囊 UI 升级
 
-- [ ] **V08：改造 `conime-tsf-impl` 组合文本（Composition）分段提交逻辑**
+- [x] **V08：改造 `conime-tsf-impl` 组合文本（Composition）分段提交逻辑**
   - **目标文件**：`rust/conime-tsf-impl/src/`（TSF 语音接收与 `ITfComposition` 管理模块）
   - **具体动作**：
     1. 记录当前活跃的 `active_segment_id: u64`。
@@ -505,7 +505,7 @@
        - 紧接着保持录音态，等待下一段 `Partial` 到来时自动创建新的 `ITfComposition`。
   - **验收标准**：在记事本、浏览器、VS Code 中连续说话 30 秒，验证每隔约 10 秒文本自动去掉虚线变为正式上屏文字，且后续说话无缝衔接。
 
-- [ ] **V09：升级 Windows 语音状态胶囊（BandAwareWindow）分段反馈提示**
+- [x] **V09：升级 Windows 语音状态胶囊（BandAwareWindow）分段反馈提示**
   - **目标文件**：`rust/conime-ui/src/`（语音胶囊绘制模块）
   - **具体动作**：
     1. 在胶囊状态中新增累计已上屏字数统计 `committed_char_count: usize`。
@@ -513,7 +513,7 @@
     3. 会话彻底结束（`SessionEnd`）时隐藏胶囊并重置计数器。
   - **验收标准**：高 DPI（100% / 150% / 200%）下胶囊文字排版不截断、不闪烁。
 
-- [ ] **V10：Windows 端编译构建与热重载集成测试**
+- [x] **V10：Windows 端编译构建与热重载集成测试**
   - **目标文件**：`windows/build.ps1` 及 `rust/conime-win-tests/`
   - **具体动作**：
     1. 运行 `windows\build.ps1 -Test` 执行全套 `engine_tests` 与 `com_smoke`。
