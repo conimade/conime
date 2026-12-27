@@ -176,6 +176,20 @@ pub struct VoiceCapsuleWindow {
     phase: f32,
     notice_text: String,
     preview_text: String,
+    /// Characters already committed through `SegmentCommit` in this session.
+    committed_char_count: usize,
+    /// Decaying 0..1 green pulse triggered by a fresh segment commit.
+    commit_pulse: f32,
+}
+
+fn blend_rgb(from: u32, to: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |shift: u32| -> u32 {
+        let a = (from >> shift) & 0xFF;
+        let b = (to >> shift) & 0xFF;
+        ((a as f32 + (b as f32 - a as f32) * t).round() as u32).min(255)
+    };
+    mix(0) | (mix(8) << 8) | (mix(16) << 16)
 }
 
 fn valid_anchor(anchor: Option<&RECT>) -> Option<RECT> {
@@ -263,6 +277,24 @@ impl VoiceCapsuleWindow {
             phase: 0.0,
             notice_text: String::new(),
             preview_text: String::new(),
+            committed_char_count: 0,
+            commit_pulse: 0.0,
+        }
+    }
+
+    pub fn committed_char_count(&self) -> usize {
+        self.committed_char_count
+    }
+
+    /// Update the number of already committed characters; an increase starts
+    /// a 300 ms green pulse to confirm that the segment reached the host.
+    pub fn set_committed_chars(&mut self, count: usize) {
+        if count > self.committed_char_count {
+            self.commit_pulse = 1.0;
+        }
+        self.committed_char_count = count;
+        if self.visible && self.state != CapsuleState::Hidden {
+            self.render_present();
         }
     }
 
@@ -576,6 +608,8 @@ impl VoiceCapsuleWindow {
         self.state = CapsuleState::Hidden;
         self.target_level = 0.0;
         self.display_level = 0.0;
+        self.committed_char_count = 0;
+        self.commit_pulse = 0.0;
     }
 
     pub fn reload_settings(&mut self) {
@@ -740,15 +774,23 @@ impl VoiceCapsuleWindow {
         if !self.ensure_font() {
             return;
         }
+        let committed = self.committed_char_count;
+        let with_committed = |base: &str| -> String {
+            if committed > 0 {
+                format!("{} · 已上屏 {} 字", base, committed)
+            } else {
+                base.to_string()
+            }
+        };
         let text = match self.state {
-            CapsuleState::Initializing => INITIALIZING_TEXT,
-            CapsuleState::Listening => LISTENING_TEXT,
-            CapsuleState::Preview => self.preview_text.as_str(),
-            CapsuleState::Recognizing => RECOGNIZING_TEXT,
-            CapsuleState::Notice => self.notice_text.as_str(),
+            CapsuleState::Initializing => INITIALIZING_TEXT.to_string(),
+            CapsuleState::Listening => with_committed(LISTENING_TEXT),
+            CapsuleState::Preview => with_committed(&self.preview_text),
+            CapsuleState::Recognizing => with_committed(RECOGNIZING_TEXT),
+            CapsuleState::Notice => self.notice_text.clone(),
             CapsuleState::Hidden => return,
         };
-        let text_u16 = wide(text);
+        let text_u16 = wide(&text);
         let (text_w, text_h) = self.measure_text(&text_u16);
 
         let pad_x = scale(14, dpi);
@@ -791,6 +833,22 @@ impl VoiceCapsuleWindow {
             FillRect(self.mem_dc, &full, bg);
             if !bg.is_null() {
                 DeleteObject(bg);
+            }
+            if self.commit_pulse > 0.0 {
+                let green = rgb(64, 190, 96);
+                let color = blend_rgb(colors.background, green, self.commit_pulse);
+                let glow = CreateSolidBrush(color);
+                let glow_w = scale(5, dpi).max(2);
+                let glow_rect = RECT {
+                    left: (width - glow_w).max(0),
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                };
+                FillRect(self.mem_dc, &glow_rect, glow);
+                if !glow.is_null() {
+                    DeleteObject(glow);
+                }
             }
 
             let mut text_left = pad_x;
@@ -933,6 +991,10 @@ impl VoiceCapsuleWindow {
                         self.phase += 0.42;
                         if self.phase > 1000.0 {
                             self.phase -= 1000.0;
+                        }
+                        if self.commit_pulse > 0.0 {
+                            // 33 ms tick x 9 = ~300 ms green pulse.
+                            self.commit_pulse = (self.commit_pulse - 0.112).max(0.0);
                         }
                         self.render_present();
                     } else {

@@ -388,6 +388,14 @@ struct Inner {
     voice_companion_ctrl: bool,
     voice_partial: String,
     voice_composition: bool,
+    /// Next segment id expected from the voice daemon; stale Partial frames
+    /// from an already committed segment are discarded.
+    voice_segment_id: u64,
+    /// Number of characters already committed through SegmentCommit.
+    voice_committed_chars: usize,
+    /// Text of the most recent SegmentCommit so the final duplicated legacy
+    /// Final payload is not inserted twice.
+    voice_last_committed: String,
     voice_client: Option<VoiceClient>,
     capsule: VoiceCapsule,
     host_hwnd: HWND,
@@ -592,6 +600,9 @@ impl Inner {
             voice_companion_ctrl: false,
             voice_partial: String::new(),
             voice_composition: false,
+            voice_segment_id: 0,
+            voice_committed_chars: 0,
+            voice_last_committed: String::new(),
             voice_client: None,
             capsule: VoiceCapsule::new(),
             host_hwnd: ptr::null_mut(),
@@ -1116,6 +1127,9 @@ impl Inner {
         self.voice_phase = VoicePhase::Listening;
         self.voice_partial.clear();
         self.voice_composition = false;
+        self.voice_segment_id = 0;
+        self.voice_committed_chars = 0;
+        self.voice_last_committed.clear();
     }
 
     fn start_voice_caret_tracking(&mut self) {
@@ -1210,6 +1224,9 @@ impl Inner {
         self.voice_hotkey_held = false;
         self.voice_companion_ctrl = false;
         self.voice_partial.clear();
+        self.voice_segment_id = 0;
+        self.voice_committed_chars = 0;
+        self.voice_last_committed.clear();
         self.stop_voice_caret_tracking();
         self.capsule.hide();
         if self.voice_composition {
@@ -1310,15 +1327,25 @@ impl Inner {
                     self.capsule.set_level(level);
                 }
             }
-            VoiceEvent::Partial(text) => {
+            VoiceEvent::Partial { segment_id, text } => {
                 self.ensure_voice_session();
-                if self.voice_active() {
+                if self.voice_active() && segment_id >= self.voice_segment_id {
+                    if segment_id > self.voice_segment_id {
+                        self.voice_partial.clear();
+                        self.voice_segment_id = segment_id;
+                    }
                     self.apply_voice_partial(&text);
                     if !text.is_empty() {
                         self.refresh_voice_caret();
                         let anchor = self.voice_anchor();
                         self.capsule.show_preview(anchor.as_ref(), &text);
                     }
+                }
+            }
+            VoiceEvent::SegmentCommit { seq, text } => {
+                self.ensure_voice_session();
+                if self.voice_active() {
+                    self.commit_voice_segment(seq, &text);
                 }
             }
             VoiceEvent::Final(text) => {
@@ -1356,9 +1383,57 @@ impl Inner {
         self.request_edit(&[], &units, true);
     }
 
+    /// Commit one mid-session segment: replace the dashed preview range with
+    /// the finalized text and end the composition, then keep listening so the
+    /// next Partial starts a fresh composition.
+    fn commit_voice_segment(&mut self, seq: u64, text: &str) {
+        self.voice_segment_id = seq.wrapping_add(1);
+        self.voice_partial.clear();
+        if !text.is_empty() && text != self.voice_last_committed {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            if !self.context.is_null() && self.client_id != TF_CLIENTID_NULL {
+                self.request_edit(&units, &[], false);
+            }
+            self.voice_composition = false;
+            self.voice_last_committed = text.to_string();
+            self.voice_committed_chars += text.chars().count();
+            self.refresh_voice_caret();
+            let anchor = self.voice_anchor();
+            self.capsule.set_committed_chars(self.voice_committed_chars);
+            if self.voice_phase == VoicePhase::Listening {
+                self.capsule.show_listening(anchor.as_ref());
+            }
+        } else {
+            if self.voice_composition && !self.composition.is_null() {
+                self.request_edit(&[], &[], false);
+            }
+            self.voice_composition = false;
+        }
+    }
+
     fn finish_voice_final(&mut self, text: String) {
         self.voice_hotkey_held = false;
         self.voice_partial.clear();
+        // The daemon repeats the last committed segment in Final for legacy
+        // single-segment compatibility; never insert it twice.
+        if self.voice_committed_chars > 0
+            && (text.is_empty() || text == self.voice_last_committed)
+        {
+            if self.voice_composition && !self.composition.is_null() {
+                self.request_edit(&[], &[], false);
+            }
+            self.voice_composition = false;
+            self.voice_phase = VoicePhase::Idle;
+            self.voice_segment_id = 0;
+            self.voice_committed_chars = 0;
+            self.voice_last_committed.clear();
+            self.stop_voice_caret_tracking();
+            self.capsule.hide();
+            return;
+        }
+        if !text.is_empty() {
+            self.voice_committed_chars += text.chars().count();
+        }
         if text.is_empty() {
             if self.voice_composition && !self.composition.is_null() {
                 self.request_edit(&[], &[], false);
@@ -1681,6 +1756,9 @@ impl Inner {
         self.voice_companion_ctrl = false;
         self.voice_partial.clear();
         self.voice_composition = false;
+        self.voice_segment_id = 0;
+        self.voice_committed_chars = 0;
+        self.voice_last_committed.clear();
         S_OK
     }
 
