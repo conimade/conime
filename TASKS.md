@@ -10,28 +10,6 @@
 
 ---
 
-### [ ] T-OPT-01: 创建跨平台 ONNX 离线图优化核心脚本 (`scripts/optimize_onnx.py`)
-- **前置依赖**: 无
-- **目标文件**: `scripts/optimize_onnx.py`
-- **实现要求**:
-  1. 实现 CLI 参数解析：`--input`（原始 `.onnx` 路径）、`--output`（输出 `.onnx` 路径）、`--target`（枚举值：`windows` | `android`）、`--force`（可选，忽略缓存强制重新优化）。
-  2. **架构分级图优化策略**：
-     - 当 `--target windows` 时，设置 `GraphOptimizationLevel.ORT_ENABLE_ALL`（开启含 NCHWc 内存布局转换及 x86 算子融合的全量优化）。
-     - 当 `--target android` 时，设置 `GraphOptimizationLevel.ORT_ENABLE_EXTENDED`（仅开启图级常量折叠与硬件无关算子融合，严禁生成特定芯片指令导致多厂商 ARM SoC 闪退）。
-  3. **元数据完整性校验 (`verify_metadata`)**：
-     - 使用 `onnx.load(..., load_external_data=False)` 对比输入与输出模型的 `metadata_props`。
-     - 断言 `sherpa-onnx` 依赖的所有键值对（如 `model_type`、`vocab_size`、`neg_mean`、`inv_stddev` 等）100% 保留；若缺失任何 key，立即抛出异常并删除临时文件。
-  4. **可加载性二次校验**：
-     - 使用 `GraphOptimizationLevel.ORT_DISABLE_ALL` 初始化临时 `InferenceSession`，验证序列化后的 `.onnx` 文件结构完整无损坏。
-  5. **幂等缓存与原子写入**：
-     - 计算 `SHA256(input_file) + target + ort.__version__` 并写入 `<output>.stamp`。若目标文件与 `.stamp` 匹配且未传 `--force`，输出 `[SKIP]` 并以退出码 `0` 结束。
-     - 先输出至 `<output>.tmp.onnx`，校验通过后调用 `os.replace()` 原子替换目标路径，避免中断产生半截损坏文件。
-- **验收标准 (DoD)**:
-  - 运行 `python scripts/optimize_onnx.py --help` 正常打印参数说明。
-  - 使用任意测试 `.onnx` 模型分别执行 `--target windows` 和 `--target android`，退出码为 `0`，生成 `.onnx` 与 `.stamp` 文件；二次执行输出 `[SKIP]`。
-
----
-
 ### [ ] T-OPT-02: 添加构建期 Python 依赖声明与版本对齐校验
 - **前置依赖**: T-OPT-01
 - **目标文件**: `scripts/requirements-build.txt`、`scripts/optimize_onnx.py`

@@ -681,3 +681,6 @@
   - `tools/ensure_sherpa_models.ps1` 更新两套归档下载 URL、归档 SHA256 校验（取自上游 `checksum.txt`）、解压文件模式映射与本地版本标记；升级后旧模型会被识别为过期并自动替换，`silero_vad.onnx` 保持逐文件 SHA256 校验。
   - README、Windows 语音架构文档与 CHANGELOG 同步更新模型版本说明。
 - **验证记录**：PowerShell 语法与 `-CheckOnly` 校验通过（旧模型被正确识别为需升级）；受当前环境访问 GitHub Release CDN 受限影响，未在本机完成 676 MB 归档下载与真机识别实测。
+
+## T-OPT-01: ONNX 离线图优化核心脚本
+- [x] 创建 `scripts/optimize_onnx.py`：支持 `--input/--output/--target/--force`，windows=ORT_ENABLE_ALL、android=ORT_ENABLE_EXTENDED；metadata 完整性校验、临时 session 可加载性校验、SHA256+target+ort 版本 stamp 幂等跳过、`.tmp.onnx` 原子替换；`--help` 与模拟 ONNX/ORT 流程验证通过（本机 Python 3.14 无 onnxruntime wheel，真实模型端到端待 T-OPT-04/05 环境验证）。
