@@ -457,6 +457,69 @@ pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeVoiceClear<'lo
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeVoiceEntries<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    offset: jint,
+    limit: jint,
+) -> jstring {
+    let encoded = catch_unwind(AssertUnwindSafe(|| {
+        let Some(native) = handle_ref(handle) else {
+            return String::new();
+        };
+        if offset < 0 || limit <= 0 {
+            return String::new();
+        }
+        let entries = native
+            .core
+            .voice_learner_entries(offset as usize, (limit as usize).min(300));
+        let mut out = String::new();
+        for entry in entries {
+            if !out.is_empty() {
+                out.push('\u{001E}');
+            }
+            out.push_str(&entry.wrong);
+            out.push('\u{001F}');
+            out.push_str(&entry.correct);
+            out.push('\u{001F}');
+            out.push_str(&entry.weight.to_string());
+            out.push('\u{001F}');
+            out.push_str(&entry.last_seq.to_string());
+        }
+        out
+    }))
+    .unwrap_or_default();
+    let units: Vec<u16> = encoded.encode_utf16().collect();
+    new_jstring(&env, &units)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeVoiceRemoveEntry<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    wrong: JString<'local>,
+) -> jboolean {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(native) = handle_ref(handle) else {
+            return JNI_FALSE;
+        };
+        let units = jstring_to_utf16(&env, &wrong);
+        let wrong = String::from_utf16_lossy(&units);
+        if wrong.is_empty() {
+            return JNI_FALSE;
+        }
+        if native.core.remove_voice_learner_entry(&wrong) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }))
+    .unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeCorrectVoiceText<'local>(
     env: JNIEnv<'local>,
     _this: JObject<'local>,

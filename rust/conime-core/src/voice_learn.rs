@@ -22,6 +22,15 @@ struct LearnedEntry {
     last_seq: u64,
 }
 
+/// Read-only view of one learned correction pair for settings/history UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceLearnerEntry {
+    pub wrong: String,
+    pub correct: String,
+    pub weight: u32,
+    pub last_seq: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LearnState {
     Idle,
@@ -433,6 +442,41 @@ impl VoiceCorrectionLearner {
             .map(|entry| (entry.replacement.clone(), entry.weight))
     }
 
+    /// Return learned pairs newest-first for paginated settings display.
+    pub fn entries_page(&self, offset: usize, limit: usize) -> Vec<VoiceLearnerEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut ordered: Vec<(&String, &LearnedEntry)> = self.entries.iter().collect();
+        ordered.sort_by(|(ka, ea), (kb, eb)| {
+            eb.last_seq
+                .cmp(&ea.last_seq)
+                .then_with(|| eb.weight.cmp(&ea.weight))
+                .then_with(|| ka.cmp(kb))
+        });
+        ordered
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(wrong, entry)| VoiceLearnerEntry {
+                wrong: wrong.clone(),
+                correct: entry.replacement.clone(),
+                weight: entry.weight,
+                last_seq: entry.last_seq,
+            })
+            .collect()
+    }
+
+    /// Remove one learned pair; returns true when an entry was deleted.
+    pub fn remove_entry(&mut self, wrong: &str) -> bool {
+        if self.entries.remove(wrong).is_some() {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -736,6 +780,27 @@ mod tests {
         assert!(!corrupt.load_from_file(&path));
         assert!(corrupt.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lists_pages_newest_first_and_removes_entry() {
+        let mut l = learner();
+        l.record_pair("aa", "bb");
+        l.record_pair("cc", "dd");
+        l.record_pair("ee", "ff");
+        let first = l.entries_page(0, 2);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].wrong, "ee");
+        assert_eq!(first[0].correct, "ff");
+        assert_eq!(first[0].last_seq, 3);
+        assert_eq!(first[1].wrong, "cc");
+        let second = l.entries_page(2, 2);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].wrong, "aa");
+        assert!(l.remove_entry("cc"));
+        assert!(!l.remove_entry("cc"));
+        assert!(l.is_dirty());
+        assert_eq!(l.entries_page(0, 10).len(), 2);
     }
 
     #[test]

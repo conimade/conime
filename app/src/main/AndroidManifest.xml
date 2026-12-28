@@ -38,6 +38,12 @@
         </activity>
 
         <activity
+            android:name=".VoiceLearnerActivity"
+            android:exported="false"
+            android:label="@string/voice_learner_title"
+            android:theme="@style/Theme.Conime.Settings" />
+
+        <activity
             android:name=".PermissionActivity"
             android:excludeFromRecents="true"
             android:exported="false"

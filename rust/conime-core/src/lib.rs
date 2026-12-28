@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 pub mod voice_clean;
 pub use voice_clean::{clean_voice_segment, clean_voice_text, merge_segment_overlap};
 pub mod voice_learn;
-pub use voice_learn::{VoiceCorrectionLearner, MAX_LEARNED_WORDS};
+pub use voice_learn::{VoiceCorrectionLearner, VoiceLearnerEntry, MAX_LEARNED_WORDS};
 
 pub const FORMAT_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 16;
@@ -903,6 +903,20 @@ impl<'a> Core<'a> {
             }
         }
         removed
+    }
+
+    /// Paginated learned-pair listing for settings/history UI (newest first).
+    pub fn voice_learner_entries(&self, offset: usize, limit: usize) -> Vec<VoiceLearnerEntry> {
+        self.voice_learner
+            .get()
+            .map(|learner| learner.entries_page(offset, limit))
+            .unwrap_or_default()
+    }
+
+    /// Remove one learned pair from memory; the caller persists via
+    /// `save_voice_learner` (or JNI wrapper) afterwards.
+    pub fn remove_voice_learner_entry(&mut self, wrong: &str) -> bool {
+        self.ensure_voice_learner().remove_entry(wrong)
     }
 
     /// Apply learned tone-tolerant homophone corrections to finalized text.

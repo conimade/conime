@@ -284,8 +284,14 @@ class SettingsActivity : Activity() {
             setLineSpacing(0f, 1.15f)
         }, marginParams(top = 10))
         voiceCard.addView(
-            actionButton(getString(R.string.settings_voice_reset)) { confirmVoiceReset() },
+            actionButton(getString(R.string.settings_voice_view)) {
+                startActivity(Intent(this@SettingsActivity, VoiceLearnerActivity::class.java))
+            },
             marginParams(top = 12)
+        )
+        voiceCard.addView(
+            actionButton(getString(R.string.settings_voice_reset)) { confirmVoiceReset() },
+            marginParams(top = 10)
         )
         root.addView(voiceCard, marginParams(top = 14))
 
@@ -499,6 +505,8 @@ class SettingsActivity : Activity() {
     }
 
     private fun resetVoiceLearner() {
+        // Load the learner if needed so the in-memory copy is cleared too.
+        NativeCore.ensure(applicationContext)
         NativeCore.clearVoiceLearner()
         val file = File(filesDir, "user_hotwords.bin")
         val removed = runCatching {

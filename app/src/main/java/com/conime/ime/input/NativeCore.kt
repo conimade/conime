@@ -181,6 +181,47 @@ internal object NativeCore {
         return nativeVoiceClear(current)
     }
 
+    data class VoiceLearnerEntry(
+        val wrong: String,
+        val correct: String,
+        val weight: Int,
+        val lastSeq: Long
+    )
+
+    /** Page through learned corrections newest-first; an empty page means the end. */
+    @Synchronized
+    fun voiceLearnerEntries(offset: Int, limit: Int): List<VoiceLearnerEntry> {
+        val current = handle
+        if (current == 0L || offset < 0 || limit <= 0) return emptyList()
+        val raw = try {
+            nativeVoiceEntries(current, offset, limit)
+        } catch (_: Throwable) {
+            null
+        } ?: return emptyList()
+        if (raw.isEmpty()) return emptyList()
+        return raw.split('\u001E').mapNotNull { record ->
+            val parts = record.split('\u001F')
+            if (parts.size < 4) return@mapNotNull null
+            val weight = parts[2].toIntOrNull() ?: return@mapNotNull null
+            val lastSeq = parts[3].toLongOrNull() ?: return@mapNotNull null
+            VoiceLearnerEntry(parts[0], parts[1], weight, lastSeq)
+        }
+    }
+
+    /** Delete one learned pair, clear it from memory and persist atomically. */
+    @Synchronized
+    fun removeVoiceLearnerEntry(wrong: String): Boolean {
+        val current = handle
+        if (current == 0L || wrong.isEmpty()) return false
+        val removed = try {
+            nativeVoiceRemoveEntry(current, wrong)
+        } catch (_: Throwable) {
+            false
+        }
+        if (!removed) return false
+        return saveVoiceLearner()
+    }
+
     /** Apply learned tone-tolerant homophone corrections before final output. */
     @Synchronized
     fun correctVoiceText(text: String): String {
@@ -228,6 +269,8 @@ internal object NativeCore {
     private external fun nativeVoiceFlush(handle: Long)
     private external fun nativeVoiceSave(handle: Long): Boolean
     private external fun nativeVoiceClear(handle: Long): Boolean
+    private external fun nativeVoiceEntries(handle: Long, offset: Int, limit: Int): String?
+    private external fun nativeVoiceRemoveEntry(handle: Long, wrong: String): Boolean
     private external fun nativeCorrectVoiceText(handle: Long, text: String): String?
     private external fun nativeCleanVoiceSegmentLearned(
         handle: Long,
