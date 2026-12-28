@@ -24,9 +24,14 @@ Format (little endian):
     t2s_pairs           {key u32, value u32}
     english_meta        {offset u32, length u16, reserved u16}
     english_data        UTF-8 bytes
+  Version 2 sections (appended, keeping all v1 sections intact):
+    zhuyin_prefixes     {key_off u32, key_len u16, reserved u16}, sorted by key code units
+    english_sorted      {word_off u32, word_len u16, rank u16}, sorted by ASCII bytes
+    english_prefix      {start u32, end u32}, ranges into english_sorted for 1-3 letter
+                        lowercase ASCII prefixes in length-then-base-26 order
 
 Run:
-  python tools/build_core_data.py
+  uv run python tools/build_core_data.py
 """
 from __future__ import annotations
 
@@ -39,9 +44,11 @@ ASSETS = ROOT / "app" / "src" / "main" / "assets"
 OUT = ASSETS / "conime_core.bin"
 
 MAGIC = b"CNIM"
-VERSION = 1
+VERSION = 2
 HEADER_SIZE = 16
 SECTION_ENTRY_SIZE = 16
+ENGLISH_PREFIX_MAX_LEN = 3
+ENGLISH_PREFIX_TABLE_SIZE = sum(26**n for n in range(1, ENGLISH_PREFIX_MAX_LEN + 1))
 
 # Keep this order in sync with rust/conime-core/src/lib.rs and the Windows core.
 SECTION_NAMES = [
@@ -57,6 +64,9 @@ SECTION_NAMES = [
     "t2s_pairs",
     "english_meta",
     "english_data",
+    "zhuyin_prefixes",
+    "english_sorted",
+    "english_prefix",
 ]
 
 
@@ -159,6 +169,9 @@ def build_sections() -> list[tuple[str, bytes, int]]:
     key_data: list[int] = []
     candidate_data: list[int] = []
     syllables = bytearray()
+    # Every non-empty prefix of every syllable (including the full syllable) so
+    # prefix checks can binary-search one sorted table.
+    zhuyin_prefixes: dict[tuple[int, ...], tuple[int, int]] = {}
     for key_cps, chars in zhuyin:
         key_off = len(key_data)
         key_data.extend(key_cps)
@@ -169,18 +182,59 @@ def build_sections() -> list[tuple[str, bytes, int]]:
         syllables += struct.pack(
             "<IHHII", key_off, len(key_cps), 0, cand_off, len(chars)
         )
+        for prefix_len in range(1, len(key_cps) + 1):
+            prefix = tuple(key_cps[:prefix_len])
+            if prefix not in zhuyin_prefixes:
+                zhuyin_prefixes[prefix] = (key_off, prefix_len)
+    zhuyin_prefix_data = bytearray()
+    for prefix in sorted(zhuyin_prefixes):
+        off, length = zhuyin_prefixes[prefix]
+        zhuyin_prefix_data += struct.pack("<IHH", off, length, 0)
 
     sc_bmp, sc_nonbmp = pack_bitset(sc)
     tc_bmp, tc_nonbmp = pack_bitset(tc)
 
     english_data = bytearray()
     english_meta = bytearray()
-    for word in english:
+    english_records: list[tuple[bytes, int, int]] = []
+    for rank, word in enumerate(english):
         raw = word.encode("utf-8")
         if len(raw) > 0xFFFF:
             raise SystemExit("english word too long: %r" % word)
-        english_meta += struct.pack("<IHH", len(english_data), len(raw), 0)
+        if rank > 0xFFFF:
+            raise SystemExit("english word rank exceeds u16")
+        word_off = len(english_data)
+        english_meta += struct.pack("<IHH", word_off, len(raw), 0)
         english_data += raw
+        if not raw or any(b < ord("a") or b > ord("z") for b in raw):
+            raise SystemExit("english word must be lowercase ASCII: %r" % word)
+        english_records.append((raw, word_off, rank))
+
+    english_records.sort(key=lambda item: item[0])
+    english_sorted = bytearray()
+    for raw, word_off, rank in english_records:
+        english_sorted += struct.pack("<IHH", word_off, len(raw), rank)
+
+    prefix_starts = [len(english_records)] * ENGLISH_PREFIX_TABLE_SIZE
+    prefix_ends = [0] * ENGLISH_PREFIX_TABLE_SIZE
+    for sorted_index, (raw, _, _) in enumerate(english_records):
+        for prefix_len in range(1, min(ENGLISH_PREFIX_MAX_LEN, len(raw)) + 1):
+            value = 0
+            for b in raw[:prefix_len]:
+                value = value * 26 + (b - ord("a"))
+            offset = sum(26**n for n in range(1, prefix_len))
+            slot = offset + value
+            if prefix_starts[slot] > sorted_index:
+                prefix_starts[slot] = sorted_index
+            if prefix_ends[slot] < sorted_index + 1:
+                prefix_ends[slot] = sorted_index + 1
+    english_prefix = bytearray()
+    for slot in range(ENGLISH_PREFIX_TABLE_SIZE):
+        start = prefix_starts[slot]
+        end = prefix_ends[slot]
+        if end < start:
+            end = start
+        english_prefix += struct.pack("<II", start, end)
 
     return [
         ("char_order", pack_u32(char_order), len(char_order)),
@@ -195,7 +249,33 @@ def build_sections() -> list[tuple[str, bytes, int]]:
         ("t2s_pairs", b"".join(struct.pack("<II", k, v) for k, v in t2s), len(t2s)),
         ("english_meta", bytes(english_meta), len(english)),
         ("english_data", bytes(english_data), len(english_data)),
+        ("zhuyin_prefixes", bytes(zhuyin_prefix_data), len(zhuyin_prefixes)),
+        ("english_sorted", bytes(english_sorted), len(english_records)),
+        ("english_prefix", bytes(english_prefix), ENGLISH_PREFIX_TABLE_SIZE),
     ]
+
+
+def validate_layout(blob: bytes, sections: list[tuple[str, bytes, int]]) -> None:
+    if blob[:4] != MAGIC:
+        raise SystemExit("bad magic")
+    version, count, _ = struct.unpack_from("<III", blob, 4)
+    if version != VERSION or count != len(sections):
+        raise SystemExit("header section count/version mismatch")
+    table_end = HEADER_SIZE + SECTION_ENTRY_SIZE * count
+    if table_end > len(blob):
+        raise SystemExit("section table exceeds file")
+    for index, (name, data, entry_count) in enumerate(sections):
+        offset, size, count_in_table, _ = struct.unpack_from(
+            "<IIII", blob, HEADER_SIZE + index * SECTION_ENTRY_SIZE
+        )
+        if offset % 8 != 0:
+            raise SystemExit("section %s offset %d not 8-byte aligned" % (name, offset))
+        if size != len(data) or count_in_table != entry_count:
+            raise SystemExit("section %s table entry mismatch" % name)
+        if offset < table_end or offset + size > len(blob):
+            raise SystemExit("section %s range out of bounds" % name)
+        if blob[offset : offset + size] != data:
+            raise SystemExit("section %s payload mismatch" % name)
 
 
 def main() -> int:
@@ -218,7 +298,9 @@ def main() -> int:
         print("%-20s %8d bytes, %8d entries" % (name, len(data), count))
 
     header = MAGIC + struct.pack("<III", VERSION, len(sections), 0)
-    OUT.write_bytes(header + bytes(table) + bytes(payload))
+    blob = header + bytes(table) + bytes(payload)
+    validate_layout(blob, sections)
+    OUT.write_bytes(blob)
     print("wrote %s (%d bytes)" % (OUT, OUT.stat().st_size))
     return 0
 

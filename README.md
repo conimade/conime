@@ -198,7 +198,7 @@ APK 约 319 MB（约 304 MiB），仅包含 `arm64-v8a`：其中 sherpa-onnx 原
 | `app/src/main/assets/script_chars.txt` | 简体 / 繁体候选字符集：简体 41,195 字、繁体 40,703 字（交集 37,508 字） |
 | `app/src/main/assets/script_s2t.txt` | 简→繁输出映射 3,881 条，含 1,141 个扩展区汉字 |
 | `app/src/main/assets/script_t2s.txt` | 繁→简输出映射 3,221 条，含 66 个扩展区汉字 |
-| `app/src/main/assets/conime_core.bin` | native 核心使用的紧凑二进制字典（784,477 字节，12 个 section），打包时不压缩并直接 mmap |
+| `app/src/main/assets/conime_core.bin` | native 核心使用的紧凑二进制字典（1,016,720 字节，15 个 section，v2 含有序注音前缀、英文索引与前缀区间表），打包时不压缩并直接 mmap |
 
 字典由 `tools/build_zhuyin_dict.py` 生成，来源：
 

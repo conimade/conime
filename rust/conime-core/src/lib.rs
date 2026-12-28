@@ -11,10 +11,11 @@ pub use voice_learn::{
     VoiceLearnerEntry, BUILTIN_VOICE_HOTWORDS, MAX_LEARNED_WORDS,
 };
 
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const HEADER_SIZE: usize = 16;
 pub const SECTION_ENTRY_SIZE: usize = 16;
-pub const SECTION_COUNT: usize = 12;
+pub const LEGACY_SECTION_COUNT: usize = 12;
+pub const SECTION_COUNT: usize = 15;
 
 const MAGIC: u32 = 0x4D49_4E43; // "CNIM" little endian
 const UNKNOWN_RANK: i32 = 100_000;
@@ -36,6 +37,13 @@ const S2T_PAIRS: usize = 8;
 const T2S_PAIRS: usize = 9;
 const ENGLISH_META: usize = 10;
 const ENGLISH_DATA: usize = 11;
+const ZHUYIN_PREFIXES: usize = 12;
+const ENGLISH_SORTED: usize = 13;
+const ENGLISH_PREFIX: usize = 14;
+const ZHUYIN_PREFIX_ENTRY_SIZE: usize = 8;
+const ENGLISH_SORTED_ENTRY_SIZE: usize = 8;
+const ENGLISH_PREFIX_ENTRY_SIZE: usize = 8;
+const ENGLISH_PREFIX_TABLE_SIZE: usize = 26 + 26 * 26 + 26 * 26 * 26;
 
 const TONE_CHARS: [u16; 4] = [0x02CA, 0x02C7, 0x02CB, 0x02D9];
 
@@ -191,10 +199,15 @@ impl<'a> Core<'a> {
             Some(value) => value,
             None => return false,
         };
-        if magic != MAGIC || version != FORMAT_VERSION || count as usize != SECTION_COUNT {
+        let section_count = match version {
+            1 if count as usize == LEGACY_SECTION_COUNT => LEGACY_SECTION_COUNT,
+            FORMAT_VERSION if count as usize == SECTION_COUNT => SECTION_COUNT,
+            _ => return false,
+        };
+        if magic != MAGIC {
             return false;
         }
-        let table_end = match HEADER_SIZE.checked_add(SECTION_COUNT * SECTION_ENTRY_SIZE) {
+        let table_end = match HEADER_SIZE.checked_add(section_count * SECTION_ENTRY_SIZE) {
             Some(value) => value,
             None => return false,
         };
@@ -202,7 +215,7 @@ impl<'a> Core<'a> {
             return false;
         }
 
-        for index in 0..SECTION_COUNT {
+        for index in 0..section_count {
             let base = HEADER_SIZE + index * SECTION_ENTRY_SIZE;
             let offset = match read_u32(data, base) {
                 Some(value) => value as usize,
@@ -294,6 +307,59 @@ impl<'a> Core<'a> {
             };
             if offset + length > english_data.data.len() as u64 {
                 return false;
+            }
+        }
+
+        if version == FORMAT_VERSION {
+            let zhuyin_prefixes = self.sections[ZHUYIN_PREFIXES];
+            let english_sorted = self.sections[ENGLISH_SORTED];
+            let english_prefix = self.sections[ENGLISH_PREFIX];
+            if !section_matches(zhuyin_prefixes, ZHUYIN_PREFIX_ENTRY_SIZE)
+                || !section_matches(english_sorted, ENGLISH_SORTED_ENTRY_SIZE)
+                || !section_matches(english_prefix, ENGLISH_PREFIX_ENTRY_SIZE)
+                || english_prefix.count as usize != ENGLISH_PREFIX_TABLE_SIZE
+                || english_sorted.count != english_meta.count
+            {
+                return false;
+            }
+            for index in 0..zhuyin_prefixes.count as usize {
+                let base = index * ZHUYIN_PREFIX_ENTRY_SIZE;
+                let (Some(offset), Some(length)) = (
+                    read_u32(zhuyin_prefixes.data, base),
+                    read_u16(zhuyin_prefixes.data, base + 4),
+                ) else {
+                    return false;
+                };
+                if u64::from(offset) + u64::from(length) > u64::from(key_data.count) {
+                    return false;
+                }
+            }
+            for index in 0..english_sorted.count as usize {
+                let base = index * ENGLISH_SORTED_ENTRY_SIZE;
+                let (Some(offset), Some(length), Some(rank)) = (
+                    read_u32(english_sorted.data, base),
+                    read_u16(english_sorted.data, base + 4),
+                    read_u16(english_sorted.data, base + 6),
+                ) else {
+                    return false;
+                };
+                if u64::from(offset) + u64::from(length) > english_data.data.len() as u64
+                    || u32::from(rank) >= english_meta.count
+                {
+                    return false;
+                }
+            }
+            for index in 0..english_prefix.count as usize {
+                let base = index * ENGLISH_PREFIX_ENTRY_SIZE;
+                let (Some(start), Some(end)) = (
+                    read_u32(english_prefix.data, base),
+                    read_u32(english_prefix.data, base + 4),
+                ) else {
+                    return false;
+                };
+                if start > end || u64::from(end) > u64::from(english_sorted.count) {
+                    return false;
+                }
             }
         }
 

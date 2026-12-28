@@ -710,3 +710,8 @@ oCompress += ['bin', 'onnx']。
   - **Android**：OnePlus GM1910 / Android 12 Debug APK 内置 `--target android`（ORT_ENABLE_EXTENDED）优化模型经 `OnlineRecognizer` / `OfflineRecognizer` / `Vad` 初始化与预热无 `OrtException`，识别输出 `啊，我觉得明天可以去公园。` 且 VAD 命中 1 段；外部同条件 2 次运行均值加载 12505 ms → 5529 ms（-55.8%），`VmHWM` 448.9 MB → 441.3 MB，PSS 389.6 MB → 383.3 MB；APK 内置 assets 模式加载 5854–5998 ms 同样正常。
   - **兼容性与兜底**：发现 Windows 目标优化产物含 `com.microsoft.nchwc:Conv`，不可跨目标用于 Android 运行时（报 `not a registered function/op`），双端构建已按 target 隔离；Android 灌入非法 `__fallback_test.onnx` 实测 `optimizeOnnxModelsForAndroid` 自动回退复制原始模型（`optimized=5, fallback=1, copied=2`）并清理恢复；原始模型双端均可正常加载识别。
   - **清理**：临时 Windows/Android 验证入口与设备端临时模型均已删除，无业务源码修改。
+
+## T-PERF-01: 二进制字典增加有序英文索引与前缀表
+- [x] `tools/build_core_data.py` 升级到 v2（15 个 section）：新增 `zhuyin_prefixes`（全部注音前缀去重排序，1746 条）、`english_sorted`（按 ASCII 字典序排列，含原始词频排名与偏移，9000 条）、`english_prefix`（1–3 字母前缀首末区间表，18278 条）；新增 `validate_layout` 校验段数量、偏移 8 字节对齐与载荷。
+- [x] `rust/conime-core` 同步支持 v1/v2 格式解析（v2 校验新增段边界/条目数），保持旧版兼容；重新生成 `app/src/main/assets/conime_core.bin`（1,016,720 字节）。
+- **验证记录**：`uv run python tools/build_core_data.py` 成功并完成对齐校验；`cargo test -p conime-core` 34 项通过；`cargo check --workspace` 通过。
