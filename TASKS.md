@@ -12,10 +12,6 @@
 
 ## 第一阶段：基础环境与条件编译隔离（Foundation）
 
-- [ ] **T-FV-03：配置 `rust/conime-voice-protocol` 与 `conime-config` 的 Verus 隔离骨架**
-  - **目标**：为 Windows 独占的管道协议与配置解析 crate 添加同样的 `verus_keep_ghost` 隔离配置。
-  - **验收标准**：Windows 构建链路不受任何影响，两个 crate 均可独立接受 `verus` 命令行校验。
-
 ---
 
 ## 第二阶段：Rust 共享核心算法 Verus 证明（`rust/conime-core`）

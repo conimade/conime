@@ -7,7 +7,12 @@ edition = "2021"
 name = "conime_voice_protocol"
 path = "src/lib.rs"
 
+[features]
+default = []
+verus_keep_ghost = ["dep:vstd"]
+
 [dependencies]
+vstd = { version = "=0.0.0-2026-12-27-0304", optional = true }
 windows-sys = { version = "=0.59.0", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -16,4 +21,13 @@ windows-sys = { version = "=0.59.0", features = [
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+] }
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(verus_keep_ghost)',
+    'cfg(verus_only)',
 ] }

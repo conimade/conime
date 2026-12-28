@@ -5,6 +5,9 @@
 //! lives in `conime-voice` and is linked into the tray process alone.
 #![cfg(windows)]
 
+#[cfg(verus_keep_ghost)]
+pub mod verified;
+
 use std::collections::HashMap;
 use std::io;
 use std::ptr;

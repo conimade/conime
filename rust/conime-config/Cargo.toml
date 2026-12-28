@@ -3,7 +3,12 @@ name = "conime-config"
 version = "1.2.5"
 edition = "2021"
 
+[features]
+default = []
+verus_keep_ghost = ["dep:vstd"]
+
 [dependencies]
+vstd = { version = "=0.0.0-2026-12-27-0304", optional = true }
 windows-sys = { version = "=0.59.0", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -14,4 +19,13 @@ windows-sys = { version = "=0.59.0", features = [
     "Win32_Storage_FileSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
+] }
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(verus_keep_ghost)',
+    'cfg(verus_only)',
 ] }

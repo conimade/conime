@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[cfg(verus_keep_ghost)]
+pub mod verified;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{self, File};
