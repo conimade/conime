@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 pub mod verified;
 
 pub mod bin_bounds;
+pub mod bopomofo_search;
 
 pub const FORMAT_VERSION: u32 = bin_bounds::FORMAT_VERSION;
 pub const HEADER_SIZE: usize = bin_bounds::HEADER_SIZE as usize;
@@ -435,19 +436,17 @@ impl<'a> Core<'a> {
     fn syllable_lower_bound(&self, order: &[u32], prefix: &[u16]) -> usize {
         let syllables = self.sections[SYLLABLES];
         let key_data = self.key_data();
-        let mut low = 0usize;
-        let mut high = order.len();
-        while low < high {
-            let mid = low + (high - low) / 2;
+        let (start, _) = bopomofo_search::search_prefix_range(order.len(), |mid| {
             let base = order[mid] as usize * SYLLABLE_ENTRY_SIZE;
             let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
             let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
-            match Self::compare_prefix_key(key_data, key_off, key_len, prefix) {
-                Ordering::Less => low = mid + 1,
-                Ordering::Equal | Ordering::Greater => high = mid,
-            }
-        }
-        low
+            bopomofo_search::compare_key_prefix(
+                key_len,
+                |index| read_u16_unchecked(key_data, key_off + index),
+                prefix,
+            )
+        });
+        start
     }
 
     fn rank_tables(&self) -> &RankTables {
@@ -898,23 +897,6 @@ impl<'a> Core<'a> {
         false
     }
 
-    fn compare_prefix_key(
-        key_data: &[u8],
-        key_off: usize,
-        key_len: usize,
-        prefix: &[u16],
-    ) -> Ordering {
-        let common = key_len.min(prefix.len());
-        for index in 0..common {
-            let unit = read_u16_unchecked(key_data, key_off + index);
-            match unit.cmp(&prefix[index]) {
-                Ordering::Equal => {}
-                other => return other,
-            }
-        }
-        key_len.cmp(&prefix.len())
-    }
-
     pub fn is_prefix(&self, prefix: &[u16]) -> bool {
         if !self.valid || prefix.is_empty() {
             return false;
@@ -922,20 +904,18 @@ impl<'a> Core<'a> {
         let key_data = self.key_data();
         if self.format_version >= FORMAT_VERSION {
             let table = self.sections[ZHUYIN_PREFIXES];
-            let mut low = 0usize;
-            let mut high = table.count as usize;
-            while low < high {
-                let mid = low + (high - low) / 2;
-                let base = mid * ZHUYIN_PREFIX_ENTRY_SIZE;
-                let key_off = read_u32(table.data, base).unwrap_or(0) as usize;
-                let key_len = read_u16(table.data, base + 4).unwrap_or(0) as usize;
-                match Self::compare_prefix_key(key_data, key_off, key_len, prefix) {
-                    Ordering::Less => low = mid + 1,
-                    Ordering::Greater => high = mid,
-                    Ordering::Equal => return true,
-                }
-            }
-            return false;
+            let (start, end) =
+                bopomofo_search::search_prefix_range(table.count as usize, |mid| {
+                    let base = mid * ZHUYIN_PREFIX_ENTRY_SIZE;
+                    let key_off = read_u32(table.data, base).unwrap_or(0) as usize;
+                    let key_len = read_u16(table.data, base + 4).unwrap_or(0) as usize;
+                    bopomofo_search::compare_key_prefix(
+                        key_len,
+                        |index| read_u16_unchecked(key_data, key_off + index),
+                        prefix,
+                    )
+                });
+            return start < end;
         }
         let syllables = self.sections[SYLLABLES];
         for index in 0..syllables.count as usize {

@@ -17,3 +17,4 @@ pub proof fn verified_skeleton_placeholder()
 } // verus!
 
 pub mod bin_bounds;
+pub mod bopomofo_search;

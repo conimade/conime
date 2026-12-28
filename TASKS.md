@@ -16,10 +16,6 @@
 
 ## 第二阶段：Rust 共享核心算法 Verus 证明（`rust/conime-core`）
 
-- [ ] **T-FV-05：抽离并证明注音前缀二分查找索引算法**
-  - **目标**：将注音前缀表的二分查找（Binary Search）索引定位逻辑抽离至 `verified::bopomofo_search`。
-  - **Verus 证明性质**：在已排序前缀数组前置条件（`requires`）下，证明循环必然终止（`decreases`），且返回的区间 `[low, high)` 满足：区间内所有元素均匹配目标前缀，区间外均不匹配。
-
 - [ ] **T-FV-06：抽离并证明简繁四模式（简体/繁体/繁简/简繁）集合不变式**
   - **目标**：将 `ScriptMode` 的候选集过滤（`is_allowed`）与上屏转换（`to_output`）核心逻辑抽离至 `verified::script_filter`。
   - **Verus 证明性质**：
