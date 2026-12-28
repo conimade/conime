@@ -14,6 +14,11 @@ pub const SOFT_CUT_START_MS: u32 = 2_700;
 pub const HARD_CUT_MS: u32 = 3_000;
 pub const OVERLAP_MS: usize = 400;
 pub const OVERLAP_SAMPLES: usize = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000; // 6400
+/// A stopped session must have at least this much new audio beyond the
+/// replayed overlap prefix before a trailing chunk is emitted. Shorter tails
+/// are just the previous segment's overlap and would otherwise be decoded a
+/// second time as spurious extra text after the hotkey is released.
+pub const MIN_STOP_TAIL_MS: u32 = 300;
 pub const DEFAULT_MAX_SESSION_MS: u64 = 180_000;
 /// Short-time RMS below this threshold is treated as a silence valley.
 pub const SILENCE_RMS_THRESHOLD: f32 = 0.02;
@@ -338,6 +343,18 @@ impl ChunkedAudioAccumulator {
     /// Trailing-only silence after a pause is discarded rather than sent to
     /// the recognizer as a meaningless final segment.
     pub fn flush_session_stop(&mut self) -> Option<AudioChunk> {
+        self.flush_session_stop_with_post_roll(0)
+    }
+
+    /// Same as [`Self::flush_session_stop`], but `post_roll_samples` trailing
+    /// samples captured after the hotkey release are ignored when deciding
+    /// whether the tail contains new speech. Background noise during the
+    /// post-roll must not turn a replayed overlap-only prefix into an extra
+    /// committed segment.
+    pub fn flush_session_stop_with_post_roll(
+        &mut self,
+        post_roll_samples: usize,
+    ) -> Option<AudioChunk> {
         if self.pending_pcm.is_empty() || (!self.has_speech && self.last_voice_end == 0) {
             self.reset_pending();
             return None;
@@ -347,10 +364,19 @@ impl ChunkedAudioAccumulator {
         } else {
             self.pending_pcm.len()
         };
+        let overlap_prefix = self.overlap_prefix_len();
+        let new_audio_end = if overlap_prefix > 0 {
+            let pre_post_roll = self.pending_pcm.len().saturating_sub(post_roll_samples);
+            end.min(pre_post_roll.max(overlap_prefix))
+        } else {
+            end
+        };
+        let new_audio = new_audio_end.saturating_sub(overlap_prefix);
+        let min_tail = self.ms_to_samples(MIN_STOP_TAIL_MS as usize);
+        let too_short_tail = overlap_prefix > 0 && new_audio < min_tail;
         let pcm = self.pending_pcm[..end].to_vec();
-        let only_overlap = end <= self.overlap_prefix_len();
         self.reset_pending();
-        if pcm.is_empty() || only_overlap {
+        if pcm.is_empty() || new_audio == 0 || too_short_tail {
             None
         } else {
             Some(self.make_chunk(pcm, FlushReason::SessionStop))
@@ -512,6 +538,63 @@ mod tests {
         }
         assert!(acc.flush_session_stop().is_none());
         assert_eq!(acc.pending_len(), 0);
+    }
+
+    #[test]
+    fn short_tail_after_forced_cut_is_not_committed_as_extra_segment() {
+        let frame_len = VOICE_SAMPLE_RATE * FRAME_MS / 1000;
+        let speech = sine(frame_len, 200.0, 0.3);
+        // 300 ms post-roll captures: 15 frames at 20 ms.
+        let post_roll_samples = VOICE_SAMPLE_RATE * 300 / 1000;
+        let make_cut = || {
+            let mut acc = ChunkedAudioAccumulator::new();
+            let mut cut = None;
+            for _ in 0..(HARD_CUT_MS / FRAME_MS as u32 + 1) {
+                if let Some(chunk) = acc.push_frame(&speech, 1.0) {
+                    cut = Some(chunk);
+                    break;
+                }
+            }
+            assert!(cut.is_some());
+            assert_eq!(acc.pending_len(), OVERLAP_SAMPLES);
+            acc
+        };
+
+        // Only 200 ms of new speech after the hard cut, followed by 300 ms of
+        // voiced post-roll noise that extends last_voice_end: must be dropped.
+        let mut short = make_cut();
+        for _ in 0..10 {
+            assert!(short.push_frame(&speech, 1.0).is_none());
+        }
+        for _ in 0..15 {
+            assert!(short.push_frame(&speech, 1.0).is_none());
+        }
+        assert!(
+            short
+                .flush_session_stop_with_post_roll(post_roll_samples)
+                .is_none(),
+            "overlap-dominated tail must not become an extra segment"
+        );
+        assert_eq!(short.pending_len(), 0);
+
+        // 300 ms (the minimum tail) of new speech after the cut plus post-roll
+        // noise: kept as the real final tail.
+        let mut enough = make_cut();
+        for _ in 0..15 {
+            assert!(enough.push_frame(&speech, 1.0).is_none());
+        }
+        for _ in 0..15 {
+            assert!(enough.push_frame(&speech, 1.0).is_none());
+        }
+        let tail = enough
+            .flush_session_stop_with_post_roll(post_roll_samples)
+            .expect("real tail should be committed");
+        assert_eq!(tail.reason, FlushReason::SessionStop);
+        assert!(!tail.is_forced_cut);
+        assert_eq!(
+            tail.pcm.len(),
+            OVERLAP_SAMPLES + VOICE_SAMPLE_RATE * 600 / 1000
+        );
     }
 
     #[test]
