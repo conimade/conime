@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
@@ -154,10 +155,43 @@ struct RankTables {
     non_bmp: Vec<(u32, u16)>,
 }
 
+/// Reusable scratch space for one candidate query. `marks` is indexed by
+/// character frequency rank and compared against the current `generation`, so
+/// every query resets the deduplication state in O(1) without allocating a map.
+struct QueryScratch {
+    marks: Vec<u32>,
+    positions: Vec<u32>,
+    generation: u32,
+    entries: Vec<(u32, i32, u32)>,
+}
+
+impl QueryScratch {
+    fn new(char_count: usize) -> Self {
+        Self {
+            marks: vec![0; char_count],
+            positions: vec![0; char_count],
+            generation: 0,
+            entries: Vec::with_capacity(2048),
+        }
+    }
+
+    fn begin_query(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.marks.fill(0);
+            self.generation = 1;
+        }
+        self.entries.clear();
+        self.generation
+    }
+}
+
 pub struct Core<'a> {
     sections: [Section<'a>; SECTION_COUNT],
     format_version: u32,
     ranks: OnceLock<RankTables>,
+    syllable_order: OnceLock<Vec<u32>>,
+    scratch: RefCell<QueryScratch>,
     zhuyin_index: OnceLock<HashMap<char, Vec<String>>>,
     voice_learner: OnceLock<VoiceCorrectionLearner>,
     voice_learner_path: Option<PathBuf>,
@@ -172,6 +206,8 @@ impl<'a> Core<'a> {
             sections: [Section::default(); SECTION_COUNT],
             format_version: 0,
             ranks: OnceLock::new(),
+            syllable_order: OnceLock::new(),
+            scratch: RefCell::new(QueryScratch::new(0)),
             zhuyin_index: OnceLock::new(),
             voice_learner: OnceLock::new(),
             voice_learner_path: None,
@@ -366,10 +402,57 @@ impl<'a> Core<'a> {
             }
         }
 
-        let _ = char_order;
+        self.scratch = RefCell::new(QueryScratch::new(char_order.count as usize));
         self.format_version = version;
         self.valid = true;
         true
+    }
+
+    fn syllable_order(&self) -> &Vec<u32> {
+        self.syllable_order.get_or_init(|| {
+            let syllables = self.sections[SYLLABLES];
+            let key_data = self.key_data();
+            let mut order: Vec<u32> = (0..syllables.count).collect();
+            order.sort_unstable_by(|&left, &right| {
+                let left_base = left as usize * SYLLABLE_ENTRY_SIZE;
+                let right_base = right as usize * SYLLABLE_ENTRY_SIZE;
+                let left_off = read_u32(syllables.data, left_base).unwrap_or(0) as usize;
+                let left_len = read_u16(syllables.data, left_base + 4).unwrap_or(0) as usize;
+                let right_off = read_u32(syllables.data, right_base).unwrap_or(0) as usize;
+                let right_len = read_u16(syllables.data, right_base + 4).unwrap_or(0) as usize;
+                let common = left_len.min(right_len);
+                for index in 0..common {
+                    let a = read_u16_unchecked(key_data, left_off + index);
+                    let b = read_u16_unchecked(key_data, right_off + index);
+                    match a.cmp(&b) {
+                        Ordering::Equal => {}
+                        other => return other,
+                    }
+                }
+                left_len.cmp(&right_len)
+            });
+            order
+        })
+    }
+
+    /// First syllable order index whose key is not lexicographically smaller
+    /// than `prefix`.
+    fn syllable_lower_bound(&self, order: &[u32], prefix: &[u16]) -> usize {
+        let syllables = self.sections[SYLLABLES];
+        let key_data = self.key_data();
+        let mut low = 0usize;
+        let mut high = order.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let base = order[mid] as usize * SYLLABLE_ENTRY_SIZE;
+            let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
+            let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
+            match Self::compare_prefix_key(key_data, key_off, key_len, prefix) {
+                Ordering::Less => low = mid + 1,
+                Ordering::Equal | Ordering::Greater => high = mid,
+            }
+        }
+        low
     }
 
     fn rank_tables(&self) -> &RankTables {
@@ -542,33 +625,54 @@ impl<'a> Core<'a> {
     }
 
     fn add_score(
-        map: &mut HashMap<u32, (i32, u32)>,
+        &self,
+        scratch: &mut QueryScratch,
+        generation: u32,
         sequence: &mut u32,
         code_point: u32,
+        rank: i32,
         score: i32,
     ) {
-        match map.get_mut(&code_point) {
-            Some(existing) => {
-                if score < existing.0 {
-                    existing.0 = score;
+        if rank != UNKNOWN_RANK && (rank as usize) < scratch.marks.len() {
+            let index = rank as usize;
+            if scratch.marks[index] == generation {
+                let position = scratch.positions[index] as usize;
+                if let Some(existing) = scratch.entries.get_mut(position) {
+                    if score < existing.1 {
+                        existing.1 = score;
+                    }
                 }
+                return;
             }
-            None => {
-                map.insert(code_point, (score, *sequence));
-                *sequence = sequence.wrapping_add(1);
-            }
+            scratch.marks[index] = generation;
+            scratch.positions[index] = scratch.entries.len() as u32;
+            scratch.entries.push((code_point, score, *sequence));
+            *sequence = sequence.wrapping_add(1);
+            return;
         }
+        // Characters outside `char_order` are rare; dedup them linearly so
+        // they still behave identically without touching a hash map.
+        if let Some(existing) = scratch
+            .entries
+            .iter_mut()
+            .find(|entry| entry.0 == code_point)
+        {
+            if score < existing.1 {
+                existing.1 = score;
+            }
+            return;
+        }
+        scratch.entries.push((code_point, score, *sequence));
+        *sequence = sequence.wrapping_add(1);
     }
 
-    fn sorted_points(map: &HashMap<u32, (i32, u32)>) -> Vec<u32> {
-        let mut items: Vec<(u32, (i32, u32))> = map
+    fn sorted_points(entries: &[(u32, i32, u32)]) -> Vec<u32> {
+        let mut items: Vec<(i32, u32, u32)> = entries
             .iter()
-            .map(|(&code_point, &score)| (code_point, score))
+            .map(|&(code_point, score, sequence)| (score, sequence, code_point))
             .collect();
-        items.sort_unstable_by(|left, right| {
-            left.1 .0.cmp(&right.1 .0).then(left.1 .1.cmp(&right.1 .1))
-        });
-        items.into_iter().map(|(code_point, _)| code_point).collect()
+        items.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+        items.into_iter().map(|(_, _, code_point)| code_point).collect()
     }
 
     fn scored_candidates(
@@ -589,21 +693,29 @@ impl<'a> Core<'a> {
 
         let syllables = self.sections[SYLLABLES];
         let key_data = self.key_data();
+        let order = self.syllable_order();
+        let start = self.syllable_lower_bound(order, prefix);
+        let mut matched: Vec<usize> = Vec::new();
+        for &entry in &order[start..] {
+            let base = entry as usize * SYLLABLE_ENTRY_SIZE;
+            let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
+            let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
+            if key_len < typed_length || !prefix_match(key_data, key_off, prefix, typed_length) {
+                break;
+            }
+            matched.push(entry as usize);
+        }
+        // Tie-breaking follows the original dictionary order, not the search
+        // index order, so sort the matched entries back by their table index.
+        matched.sort_unstable();
         let mut exact_ranges: Vec<(usize, usize)> = Vec::new();
         let mut extended_ranges: Vec<(usize, usize)> = Vec::new();
-        for index in 0..syllables.count as usize {
+        for index in matched {
             let base = index * SYLLABLE_ENTRY_SIZE;
             let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
             let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
             let cand_off = read_u32(syllables.data, base + 8).unwrap_or(0) as usize;
             let cand_len = read_u32(syllables.data, base + 12).unwrap_or(0) as usize;
-
-            if key_len < typed_length {
-                continue;
-            }
-            if !prefix_match(key_data, key_off, prefix, typed_length) {
-                continue;
-            }
 
             let mut only_tones = true;
             for unit in typed_length..key_len {
@@ -633,7 +745,8 @@ impl<'a> Core<'a> {
         }
 
         let candidate_data = self.candidate_data();
-        let mut map: HashMap<u32, (i32, u32)> = HashMap::with_capacity(2048);
+        let mut scratch = self.scratch.borrow_mut();
+        let generation = scratch.begin_query();
         let mut sequence = 0u32;
         let chunk_size = if emit.is_some() && chosen.len() > 1 {
             ((chosen.len() + 3) / 4).max(1)
@@ -649,6 +762,7 @@ impl<'a> Core<'a> {
                     if !self.is_display(code_point, traditional) {
                         continue;
                     }
+                    let rank = self.rank_of(code_point);
                     let score = if let Some(learned_chars) = learned_chars {
                         let mut value = UNKNOWN_RANK;
                         for (learned_index, &learned_cp) in learned_chars.iter().enumerate() {
@@ -658,19 +772,26 @@ impl<'a> Core<'a> {
                             }
                         }
                         if value == UNKNOWN_RANK {
-                            value = self.rank_of(code_point);
+                            value = rank;
                         }
                         value
                     } else {
-                        self.rank_of(code_point)
+                        rank
                     };
-                    Self::add_score(&mut map, &mut sequence, code_point, score);
+                    self.add_score(
+                        &mut scratch,
+                        generation,
+                        &mut sequence,
+                        code_point,
+                        rank,
+                        score,
+                    );
                 }
             }
             processed += chunk.len();
             let is_last = processed >= chosen.len();
             if let Some(callback) = emit.as_deref_mut() {
-                let snapshot = Self::sorted_points(&map);
+                let snapshot = Self::sorted_points(&scratch.entries);
                 let keep_going = callback(&snapshot, is_last);
                 if is_last {
                     final_points = snapshot;
@@ -678,7 +799,7 @@ impl<'a> Core<'a> {
                     return snapshot;
                 }
             } else if is_last {
-                final_points = Self::sorted_points(&map);
+                final_points = Self::sorted_points(&scratch.entries);
             }
         }
         final_points
@@ -739,20 +860,19 @@ impl<'a> Core<'a> {
         let typed_length = prefix.len();
         let syllables = self.sections[SYLLABLES];
         let key_data = self.key_data();
+        let order = self.syllable_order();
+        let start = self.syllable_lower_bound(order, prefix);
         let mut exact_ranges: Vec<(usize, usize)> = Vec::new();
         let mut extended_ranges: Vec<(usize, usize)> = Vec::new();
-        for index in 0..syllables.count as usize {
-            let base = index * SYLLABLE_ENTRY_SIZE;
+        for &entry in &order[start..] {
+            let base = entry as usize * SYLLABLE_ENTRY_SIZE;
             let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
             let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
+            if key_len < typed_length || !prefix_match(key_data, key_off, prefix, typed_length) {
+                break;
+            }
             let cand_off = read_u32(syllables.data, base + 8).unwrap_or(0) as usize;
             let cand_len = read_u32(syllables.data, base + 12).unwrap_or(0) as usize;
-            if key_len < typed_length {
-                continue;
-            }
-            if !prefix_match(key_data, key_off, prefix, typed_length) {
-                continue;
-            }
             let mut only_tones = true;
             for unit in typed_length..key_len {
                 if !is_tone(read_u16_unchecked(key_data, key_off + unit)) {
@@ -1328,6 +1448,73 @@ mod tests {
         let missing: Vec<u16> = "ㄅㄅ".encode_utf16().collect();
         assert_eq!(core.is_prefix(&missing), legacy_is_prefix(&core, &missing));
         assert!(!core.is_prefix(&[]));
+    }
+
+    #[test]
+    fn syllable_index_matches_legacy_prefix_scan() {
+        let (_data, core) = load_core();
+        let syllables = core.sections[SYLLABLES];
+        let key_data = core.key_data();
+        let order = core.syllable_order();
+        assert_eq!(order.len(), syllables.count as usize);
+        for index in 0..syllables.count as usize {
+            let base = index * SYLLABLE_ENTRY_SIZE;
+            let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
+            let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
+            if key_len == 0 || key_len > 8 {
+                continue;
+            }
+            let full: Vec<u16> = (0..key_len)
+                .map(|offset| read_u16_unchecked(key_data, key_off + offset))
+                .collect();
+            for len in 1..=full.len() {
+                let prefix = &full[..len];
+                let start = core.syllable_lower_bound(order, prefix);
+                let mut legacy = 0usize;
+                for other in 0..syllables.count as usize {
+                    let other_base = other * SYLLABLE_ENTRY_SIZE;
+                    let other_off = read_u32(syllables.data, other_base).unwrap_or(0) as usize;
+                    let other_len = read_u16(syllables.data, other_base + 4).unwrap_or(0) as usize;
+                    if other_len >= prefix.len()
+                        && prefix_match(key_data, other_off, prefix, prefix.len())
+                    {
+                        legacy += 1;
+                    }
+                }
+                let mut indexed = 0usize;
+                for &entry in &order[start..] {
+                    let other_base = entry as usize * SYLLABLE_ENTRY_SIZE;
+                    let other_off = read_u32(syllables.data, other_base).unwrap_or(0) as usize;
+                    let other_len = read_u16(syllables.data, other_base + 4).unwrap_or(0) as usize;
+                    if other_len < prefix.len()
+                        || !prefix_match(key_data, other_off, prefix, prefix.len())
+                    {
+                        break;
+                    }
+                    indexed += 1;
+                }
+                assert_eq!(indexed, legacy, "prefix={prefix:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_queries_reuse_marker_generation() {
+        let (_data, core) = load_core();
+        let prefixes: [&str; 4] = ["ㄅ", "ㄅㄧˋ", "ㄓㄨㄥ", "ㄕˇ"];
+        for _ in 0..3 {
+            for prefix in prefixes {
+                let units: Vec<u16> = prefix.encode_utf16().collect();
+                let first = core.candidates(&units, false);
+                let second = core.candidates(&units, false);
+                assert_eq!(first, second, "prefix={prefix}");
+                assert_eq!(
+                    first.len(),
+                    first.iter().copied().collect::<std::collections::HashSet<_>>().len(),
+                    "duplicate candidate for prefix={prefix}"
+                );
+            }
+        }
     }
 
     #[test]

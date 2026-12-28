@@ -721,3 +721,9 @@ oCompress += ['bin', 'onnx']。
 - [x] 英文联想查询在 v2 字典上通过 `english_prefix` 区间表定位 1–3 字母前缀切片（更长前缀先定位前 3 字母区间再按完整前缀过滤），仅遍历命中区间并按原始词频 `rank` 排序取前 `limit` 条，避免全量扫描；新增测试与旧版全量扫描顺序逐项一致（含空/非法/大写/超长前缀）。
 - [x] JNI `nativeEnglish` 改为直接返回 `jobjectArray`（`String[]`），移除换行拼接与 Kotlin 侧 `split('\n')`；同步适配 `NativeCore.kt` 与 `EnglishEngine.kt`。
 - **验证记录**：`cargo test -p conime-core` 35 项通过；`cargo check --all` 通过（仅既有 `conime-win-tests` 无用 `mut` 警告）；`gradlew.bat compileDebugKotlin` 构建成功。
+
+## T-PERF-03: 注音候选热路径消除哈希表与全量扫描
+- [x] `Core` 预分配与 `char_order` 等长的 `marks`/`positions` 标记数组与自增 `generation`（含回绕清空保护），每次候选查询以 O(1) 方式重置去重状态；候选打分去重与排序改用复用的顺序 `entries` 缓冲，移除热路径中的 `HashMap` 分配，未知字符保留线性兜底以保持语义一致。
+- [x] 为音节表建立按字典序排序的 `syllable_order` 索引，查询时通过二分定位前缀起始并仅遍历命中的音节条目，再将命中条目按原始字典顺序排序以保持与旧实现完全一致的候选并列顺序；`scored_candidates` 与 `has_candidates` 均接入该索引。
+- [x] 新增单元测试验证字典序区间与旧版全量前缀扫描逐项等价，以及跨多次查询的 generation 复用不产生重复或串扰候选。
+- **验证记录**：`cargo test -p conime-core` 37 项通过；`cargo check --all` 通过（仅既有 `conime-win-tests` 无用 `mut` 警告）。
