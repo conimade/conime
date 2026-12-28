@@ -187,7 +187,8 @@ class AudioSegmenterTest {
         assertEquals(5, chunks.size)
         assertTrue(chunks.all { it.reason == AudioSegmenter.FlushReason.VAD_PAUSE })
         assertTrue(chunks.all { !it.isForcedCut })
-        assertTrue(chunks.all { it.durationMs in 1_900..2_100 })
+        // 2 s speech + the 400 ms hangover kept after the last voiced frame.
+        assertTrue(chunks.all { it.durationMs in 2_300..2_500 })
     }
 
     @Test
@@ -231,6 +232,22 @@ class AudioSegmenterTest {
         }
         assertNull(segmenter.flushSessionStop())
         assertEquals(0, segmenter.pendingLengthSamples)
+    }
+
+    @Test
+    fun trailingWeakSpeechAfterLastVoicedFrameIsKept() {
+        val segmenter = AudioSegmenter()
+        val speech = sine(frameLen)
+        val weak = sine(frameLen, amplitude = 0.05f)
+        // 1 s voiced speech followed by 3 weak frames classified as silence.
+        for (i in 0 until 50) segmenter.pushFrame(speech, 1f)
+        for (i in 0 until 3) segmenter.pushFrame(weak, 0f)
+        val chunk = segmenter.flushSessionStop()
+        assertNotNull(chunk)
+        chunk!!
+        // The weak tail must be included (not truncated at the last voiced sample).
+        assertTrue(chunk.pcm.size > sampleRate)
+        assertEquals(sampleRate + 3 * frameLen, chunk.pcm.size)
     }
 
     @Test

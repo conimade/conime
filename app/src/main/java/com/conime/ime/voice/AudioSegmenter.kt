@@ -129,13 +129,30 @@ class AudioSegmenter(
         return emitted
     }
 
+    /**
+     * End index of the voiced region plus a short hangover. Weak final
+     * syllables/consonants often fall below the VAD threshold and would
+     * otherwise be truncated at [lastVoiceEnd], swallowing the last few
+     * characters of a sentence.
+     */
+    private fun voiceEndWithHangover(): Int {
+        val base = if (lastVoiceEnd > 0) lastVoiceEnd else pendingLength
+        val hangover = msToSamples(TAIL_HANGOVER_MS)
+        return minOf(pendingLength, base + hangover)
+    }
+
     private fun maybeFlush(): AudioChunk? {
         // Natural pause: require some speech and 700 ms of trailing silence.
         // Pause boundaries are silent, so no overlap is replayed.
         if (hasSpeech && silenceDurationMs >= VAD_PAUSE_MS) {
-            val end = if (lastVoiceEnd > 0) lastVoiceEnd else pendingLength
+            val overlap = overlapPrefixSamples.coerceAtMost(pendingLength)
+            if (overlap > 0 && lastVoiceEnd <= overlap) {
+                resetPending()
+                return null
+            }
+            val end = voiceEndWithHangover()
             val pcm = copyRange(0, end)
-            val hasNewAudio = end > overlapPrefixSamples.coerceAtMost(pendingLength)
+            val hasNewAudio = end > overlap
             resetPending()
             if (pcm.isNotEmpty() && hasNewAudio) {
                 return makeChunk(pcm, FlushReason.VAD_PAUSE)
@@ -213,13 +230,16 @@ class AudioSegmenter(
             resetPending()
             return null
         }
-        val end = if (lastVoiceEnd > 0 && lastVoiceEnd < pendingLength) {
-            lastVoiceEnd
-        } else {
-            pendingLength
+        val overlap = overlapPrefixSamples.coerceAtMost(pendingLength)
+        // No voiced audio beyond the replayed overlap: pure overlap + silence
+        // must not be committed again as a spurious final segment.
+        if (lastVoiceEnd <= overlap && overlap > 0) {
+            resetPending()
+            return null
         }
+        val end = voiceEndWithHangover()
         val pcm = copyRange(0, end)
-        val onlyOverlap = end <= overlapPrefixSamples.coerceAtMost(pendingLength)
+        val onlyOverlap = end <= overlap
         resetPending()
         return if (pcm.isEmpty() || onlyOverlap) {
             null
@@ -284,6 +304,7 @@ class AudioSegmenter(
         const val HARD_CUT_MS = 3_000
         const val OVERLAP_MS = 400
         const val OVERLAP_SAMPLES = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000 // 6400
+        const val TAIL_HANGOVER_MS = 400
         const val MAX_SEGMENT_SAMPLES = VOICE_SAMPLE_RATE * 3 // 48_000
         const val DEFAULT_MAX_SESSION_MS = 180_000L
         const val SILENCE_RMS_THRESHOLD = 0.02f

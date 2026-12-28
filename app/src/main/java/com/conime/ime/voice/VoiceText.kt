@@ -72,6 +72,34 @@ internal object VoiceText {
         return gated.length <= 1 && autoLike
     }
 
+    private val FILLER_CHARS = setOf(
+        '嗯', '恩', '额', '呃', '啊', '哦', '唔', '噢', '诶', '唉', '呣', '吖'
+    )
+
+    /**
+     * True when a segment contains nothing but hesitation fillers and
+     * punctuation (e.g. "嗯。", "额，"). SenseVoice frequently hallucinates
+     * these for noise / clipped audio; committing them looks like the IME is
+     * stuck outputting "嗯". Fillers inside real sentences are preserved.
+     */
+    fun isFillerOnly(text: String): Boolean {
+        val gated = supportedOnly(text)
+        if (gated.isEmpty()) return false
+        var hasContent = false
+        var i = 0
+        while (i < gated.length) {
+            val cp = gated.codePointAt(i)
+            i += Character.charCount(cp)
+            when {
+                cp == ' '.code -> Unit
+                isPunctuation(cp) -> Unit
+                cp <= 0xFFFF && cp.toChar() in FILLER_CHARS -> hasContent = true
+                else -> return false
+            }
+        }
+        return hasContent
+    }
+
     /** Keep Han/Latin letters, digits and punctuation; drop kana/hangul. */
     private fun supportedOnly(text: String): String {
         val out = StringBuilder(text.length)

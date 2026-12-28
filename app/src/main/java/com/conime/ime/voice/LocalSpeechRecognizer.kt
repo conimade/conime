@@ -86,9 +86,13 @@ class LocalSpeechRecognizer(private val context: Context) {
     @Volatile
     private var vad: Vad? = null
     @Volatile
+    private var liveVad: Vad? = null
+    @Volatile
     private var initFailed = false
     @Volatile
     private var vadFailed = false
+    @Volatile
+    private var liveVadFailed = false
     @Volatile
     private var preparing = false
     @Volatile
@@ -99,6 +103,7 @@ class LocalSpeechRecognizer(private val context: Context) {
     private var modelRoot: File? = null
     private val initLock = Any()
     private val vadLock = Any()
+    private val liveVadLock = Any()
 
     @Volatile
     private var running = false
@@ -135,6 +140,7 @@ class LocalSpeechRecognizer(private val context: Context) {
                     ensureOnline()
                     ensureOffline()
                     ensureVad()
+                    ensureLiveVad()
                     warmUpModelsLocked()
                 }
             }
@@ -315,11 +321,18 @@ class LocalSpeechRecognizer(private val context: Context) {
             } catch (_: Throwable) {
                 // Native release is best effort.
             }
+            try {
+                liveVad?.release()
+            } catch (_: Throwable) {
+                // Native release is best effort.
+            }
             online = null
             offline = null
             vad = null
+            liveVad = null
             initFailed = false
             vadFailed = false
+            liveVadFailed = false
             preparing = false
             warmedUp = false
         }
@@ -478,6 +491,7 @@ class LocalSpeechRecognizer(private val context: Context) {
         if (!warmedUp) {
             ensureOffline()
             ensureVad()
+            ensureLiveVad()
             warmUpModelsLocked()
         }
         engine
@@ -668,6 +682,46 @@ class LocalSpeechRecognizer(private val context: Context) {
         }
     }
 
+    /**
+     * Dedicated Silero VAD instance used for live segmentation on the audio
+     * loop. Kept separate from [vad] (which [extractSpeech] resets per chunk)
+     * so the streaming state is never clobbered by offline refinement.
+     */
+    private fun ensureLiveVad(): Vad? {
+        liveVad?.let { return it }
+        synchronized(initLock) {
+            liveVad?.let { return it }
+            if (closed || liveVadFailed) return null
+            return try {
+                val base = modelBaseLocked(MODEL_DIR)
+                val assetManager = modelAssetManagerLocked()
+                val config = VadModelConfig().apply {
+                    sileroVadModelConfig = SileroVadModelConfig().apply {
+                        model = "$base/silero_vad.onnx"
+                        threshold = 0.5f
+                        // Per-window speech state only; the 700 ms pause rule is
+                        // handled by AudioSegmenter, so no extra VAD hangover.
+                        minSilenceDuration = 0f
+                        minSpeechDuration = 0f
+                        windowSize = VAD_WINDOW_SIZE
+                    }
+                    sampleRate = SAMPLE_RATE
+                    numThreads = 1
+                    provider = "cpu"
+                    debug = false
+                }
+                Vad(assetManager, config).also {
+                    liveVad = it
+                    Log.i(TAG, "Live Silero VAD ready")
+                }
+            } catch (t: Throwable) {
+                liveVadFailed = true
+                Log.e(TAG, "Unable to load live Silero VAD model", t)
+                null
+            }
+        }
+    }
+
     private fun runSession(
         session: Session,
         languageTag: String,
@@ -710,6 +764,17 @@ class LocalSpeechRecognizer(private val context: Context) {
         }
         session.refineExecutor = refineExecutor
         val segmenter = AudioSegmenter()
+        val liveVadEngine = ensureLiveVad()
+        if (liveVadEngine != null) {
+            synchronized(liveVadLock) {
+                try {
+                    liveVadEngine.reset()
+                    liveVadEngine.clear()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Unable to reset live VAD", t)
+                }
+            }
+        }
         val sequencer = CommitSequencer(session, callback)
         var lastText = ""
         var lastShown = ""
@@ -802,12 +867,27 @@ class LocalSpeechRecognizer(private val context: Context) {
                         }
 
                         // Channel B: VAD pause / 3 s sliding-window segmenter.
-                        val probability =
+                        // Prefer real Silero VAD: a fixed energy threshold treats
+                        // room noise as speech (no pauses, chopped garbage that
+                        // SenseVoice cannot recognise) and drops weak trailing
+                        // syllables. Energy is only a fallback when VAD is absent.
+                        val probability = if (liveVadEngine != null) {
+                            synchronized(liveVadLock) {
+                                try {
+                                    liveVadEngine.acceptWaveform(samples)
+                                    if (liveVadEngine.isSpeechDetected()) 1f else 0f
+                                } catch (t: Throwable) {
+                                    Log.w(TAG, "Live VAD failed", t)
+                                    0f
+                                }
+                            }
+                        } else {
                             if (AudioSegmenter.frameRms(samples) >= SPEECH_RMS_THRESHOLD) {
                                 1f
                             } else {
                                 0f
                             }
+                        }
                         val chunk = segmenter.pushFrame(samples, probability)
                         if (chunk != null) {
                             val fallback = lastText
@@ -964,6 +1044,7 @@ class LocalSpeechRecognizer(private val context: Context) {
         isForcedCut: Boolean
     ): String {
         val cleaned = cleanedFallback(fallbackRaw, chinese, isForcedCut)
+        if (VoiceText.isFillerOnly(cleaned)) return ""
         return if (traditional) s2t.convert(cleaned) else cleaned
     }
 
@@ -1000,8 +1081,10 @@ class LocalSpeechRecognizer(private val context: Context) {
                     refined == null -> fallback
                     !VoiceText.languageAccepted(refined.lang) -> ""
                     else -> VoiceText.filterSegment(refined.text, chinese, isForcedCut)
-                        .ifEmpty { fallback }
                 }
+                // Empty/near-noise SenseVoice result must stay empty: falling
+                // back to the streaming preview injects its hallucinations.
+                if (VoiceText.isFillerOnly(result)) result = ""
             }
         }
         Log.i(
