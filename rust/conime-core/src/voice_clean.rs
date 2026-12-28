@@ -1005,16 +1005,12 @@ pub fn merge_segment_overlap(prev_tail: &str, curr_text: &str) -> String {
     let max_overlap = 4usize
         .min(prev_tail_chars.len())
         .min(curr_filtered.len());
-    let mut matched = 0usize;
-    let mut matched_start = 0usize;
-    for k in (1..=max_overlap).rev() {
-        let prev_start = prev_tail_chars.len() - k;
-        if prev_tail_chars[prev_start..] == curr_filtered[..k] {
-            matched = k;
-            matched_start = prev_start;
-            break;
-        }
-    }
+    let prev_start = prev_tail_chars.len() - max_overlap;
+    let matched = crate::overlap_merge::longest_overlap(
+        &prev_tail_chars[prev_start..],
+        &curr_filtered[..max_overlap],
+    );
+    let matched_start = prev_tail_chars.len() - matched;
     if matched == 0 {
         return curr_text.to_string();
     }

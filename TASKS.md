@@ -16,10 +16,6 @@
 
 ## 第二阶段：Rust 共享核心算法 Verus 证明（`rust/conime-core`）
 
-- [ ] **T-FV-07：证明 3 秒强制切分 400ms Overlap 文本去重合并算法**
-  - **目标**：将双端共用的流式分段定稿重叠去重逻辑（suffix-prefix overlap deduplication）抽离至 `verified::overlap_merge`。
-  - **Verus 证明性质**：证明任意两段字符串 `prev` 与 `next` 合并后，输出长度严格满足 `max(prev.len(), next.len()) <= out.len() <= prev.len() + next.len()`，绝不发生索引越界切片。
-
 - [ ] **T-FV-08：证明学习词频排序权重更新的单调性与防溢出不变式**
   - **目标**：将用户选字后的词频自增与重排优先级计算逻辑抽离至 `verified::learning_rank`。
   - **Verus 证明性质**：高频使用字的新权重严格大于或等于旧权重（饱和加法 `saturating_add`），且不会因长期使用发生 `u32` 回绕归零导致常用字跌落至末尾。
