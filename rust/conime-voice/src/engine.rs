@@ -253,7 +253,10 @@ fn refresh_hotwords_file() -> Option<PathBuf> {
     }
 }
 
-fn create_online_recognizer(sherpa: &Path, hotwords: Option<&Path>) -> Option<OnlineRecognizer> {
+fn build_online_recognizer_config(
+    sherpa: &Path,
+    hotwords: Option<&Path>,
+) -> OnlineRecognizerConfig {
     let encoder = sherpa.join("encoder.int8.onnx");
     let decoder = sherpa.join("decoder.int8.onnx");
     let joiner = sherpa.join("joiner.int8.onnx");
@@ -269,6 +272,10 @@ fn create_online_recognizer(sherpa: &Path, hotwords: Option<&Path>) -> Option<On
     online_config.model_config.num_threads = 2;
     online_config.model_config.provider = Some("cpu".into());
     online_config.model_config.model_type = Some("zipformer".into());
+    // sherpa-onnx exits the process (SHERPA_ONNX_EXIT(-1)) when hotwords are
+    // configured while modeling_unit is empty/invalid. Always set an explicit
+    // valid unit, matching Android, even if bpe_vocab is absent.
+    online_config.model_config.modeling_unit = Some("cjkchar".into());
     // Contextual biasing only works with modified_beam_search.
     online_config.decoding_method = Some("modified_beam_search".into());
     online_config.max_active_paths = 4;
@@ -277,6 +284,11 @@ fn create_online_recognizer(sherpa: &Path, hotwords: Option<&Path>) -> Option<On
         online_config.hotwords_file = Some(path.to_string_lossy().into_owned());
         online_config.hotwords_score = 2.0;
     }
+    online_config
+}
+
+fn create_online_recognizer(sherpa: &Path, hotwords: Option<&Path>) -> Option<OnlineRecognizer> {
+    let online_config = build_online_recognizer_config(sherpa, hotwords);
     OnlineRecognizer::create(&online_config)
 }
 
@@ -1804,6 +1816,22 @@ mod tests {
             .and_then(|name| name.to_str())
             .unwrap_or("")
             .contains(&std::process::id().to_string()));
+    }
+
+    #[test]
+    fn online_config_sets_valid_modeling_unit_with_hotwords() {
+        let sherpa = Path::new("assets").join("sherpa");
+        let hotwords = Path::new("hotwords.txt");
+        let config = build_online_recognizer_config(&sherpa, Some(hotwords));
+        assert_eq!(
+            config.model_config.modeling_unit.as_deref(),
+            Some("cjkchar")
+        );
+        assert_eq!(
+            config.hotwords_file.as_deref(),
+            Some(hotwords.to_string_lossy().as_ref())
+        );
+        assert_eq!(config.hotwords_score, 2.0);
     }
 
     #[test]
