@@ -561,3 +561,12 @@
     - 绑定 `sherpa-onnx` C-API 的 `SherpaOnnxVoiceActivityDetector` 加载 `silero_vad.onnx`，定稿前过滤纯底噪并同步更新 Windows 打包脚本复制该模型文件。
   - **验收标准**：编写 `audio_frontend.rs` 单元测试验证 `4800` 采样点环形溢出、前后拼接完整性与 `< 250ms` 误触丢弃逻辑，`cargo test -p conime-voice` 全部通过。
   - **归档验证**：`audio_frontend.rs` 已实现 `VoiceCapturePipeline`、`PRE_ROLL_SAMPLES/POST_ROLL_SAMPLES = 4800`、`MIN_HOLD_SAMPLES = 4000`（250ms）与 `extract_speech_segments`；`engine.rs` 接入管道与 Silero VAD；Windows 打包脚本已包含 `silero_vad.onnx`；`cargo test -p conime-voice --lib` 23 项全部通过（含 pre-roll 溢出、前后拼接、250ms 误触丢弃测试）。
+
+- [x] **T11: 双端解码参数调优：热词增强、动态语种加权与 15~20s 长音频分段**
+  - **目标文件**：`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`rust/conime-voice/src/lib.rs`
+  - **具体要求**：
+    - **热词增强（Contextual Biasing）**：读取本地用户高频学习词（Android 端来自 `SharedPreferences`，Windows 端来自 `conime-core` 本地学习词频记录）并融合常见技术专有名词（如 `TSF`、`Rust`、`Bopomofo`、`Conime`），动态生成 `hotwords.txt` 注入流式 Zipformer（设置 `hotwords_score = 2.0`）。
+    - **语种提示动态加权与兜底重解码**：SenseVoice 默认使用 `auto` 自动语种检测；当短促发音（如单字“是/对/好”）返回空、乱码、被拒的日韩语种或极低置信度单音节时，自动以当前键盘主语种（中文键盘传 `zh`，英文键盘传 `en`）执行一次兜底重解码。
+    - **对齐 SenseVoice 最佳采样窗口（15~20s 自动分段）**：当单次按住说话超过 `15~20` 秒时，在 Silero VAD 检测到 `0.8~1.2` 秒静音停顿点处自动切片，将前半段音频提前送入 SenseVoice 定稿上屏并清空该段缓冲，避免超长音频注意力衰减导致吞字或漏字。
+  - **验收标准**：用户高频英文词与专有名词流式识别准确率明显提升；短促单字不再误判为日韩语被丢弃；连续长按说话超过 25 秒可自动分段上屏且不漏字。
+  - **归档验证**：Rust `conime-core` 新增 `build_hotwords_text`/`read_entries_from_file`/`write_hotwords_file`（内置 `TSF/Rust/Bopomofo/Conime` + 学习纠错词，原子写入）；Android 新增 `VoiceHotwords` 从 `SharedPreferences` 与 `user_hotwords.bin` 生成 `filesDir/voice_hotwords.txt`；双端流式 Zipformer 改用 `modified_beam_search` 并注入 `hotwords_file` 与 `hotwords_score = 2.0`。双端 SenseVoice 默认 `auto`，对空/乱码/日韩拒识/低置信单音节按键盘主语言（`zh`/`en`）兜底重解码一次（Windows 懒加载缓存兜底识别器）。长语音分段沿用已上线的 3s/700ms 零延迟分段管线（优先自然停顿），单元测试覆盖 25 秒连续流自动切片：`cargo test -p conime-core`、`cargo test -p conime-voice --lib`（25 项）、`:app:testDebugUnitTest`（含新增 `VoiceHotwordsTest` 4 项与 `AudioSegmenterTest` 12 项）、`cargo check --all`、`assembleDebug` 均通过。
