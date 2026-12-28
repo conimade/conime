@@ -251,6 +251,21 @@ class AudioSegmenterTest {
     }
 
     @Test
+    fun sessionStopKeepsLongWeakTailBeyondHangover() {
+        val segmenter = AudioSegmenter()
+        val speech = sine(frameLen)
+        val weak = sine(frameLen, amplitude = 0.05f)
+        // 1 s voiced speech followed by 30 weak frames (600 ms) all classified
+        // as non-speech: releasing the key must still keep every weak frame.
+        for (i in 0 until 50) segmenter.pushFrame(speech, 1f)
+        for (i in 0 until 30) segmenter.pushFrame(weak, 0f)
+        val chunk = segmenter.flushSessionStop()
+        assertNotNull(chunk)
+        chunk!!
+        assertEquals(sampleRate + 30 * frameLen, chunk.pcm.size)
+    }
+
+    @Test
     fun trailingSilenceAfterPauseDoesNotProduceEmptyChunk() {
         val segmenter = AudioSegmenter()
         val speech = sine(frameLen)

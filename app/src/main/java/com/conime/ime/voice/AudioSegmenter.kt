@@ -237,7 +237,9 @@ class AudioSegmenter(
             resetPending()
             return null
         }
-        val end = voiceEndWithHangover()
+        // On key release keep the entire buffered tail (including post-roll
+        // and any weak final syllables the VAD did not flag as voiced).
+        val end = pendingLength
         val pcm = copyRange(0, end)
         val onlyOverlap = end <= overlap
         resetPending()

@@ -40,6 +40,23 @@
   - 语气词过滤只作用于“整段只有语气词”，不影响“嗯，我想问一下……”这类真实句内语气词（Rust 核心 `clean_voice_text` 行为未改动）。
   - 未修改任何持久化数据、协议或用户配置。
 
+## 追加修复：松键后最后一句仍被吞
+
+### 现象与日志
+- 真机复测（`adb logcat`）出现：
+  - `refine(auto) 2700ms ... 我看到最后几秒...` 后，松键尾部日志为
+    `segment speech=1720ms forced=false fallback=1 -> 0`，且没有 SenseVoice `refine` 日志。
+- 说明 `finalizeSegment` 中离线 `extractSpeech(pcm)` 的 Silero VAD 门禁把包含真实尾音的片段误判为“无语音”，直接返回空串，整个最后一句被丢弃。
+
+### 修复
+- `LocalSpeechRecognizer.finalizeSegment`：移除离线 VAD 的硬门禁，不再因为 `extractSpeech` 空结果直接丢弃片段；改为始终把完整片段送入 SenseVoice，由 SenseVoice 的 `<|nospeech|>` 语言标签、`languageAccepted` 与纯语气词过滤完成噪声门禁。
+- `AudioSegmenter.flushSessionStop`：松键收尾不再按 `lastVoiceEnd + 400ms` 截断，保留完整 `pendingLength`（含 300 ms post-roll 与 VAD 未标记的弱尾音），同时保留“仅 overlap + 静音不重复上屏”的判断。
+- 新增单测 `sessionStopKeepsLongWeakTailBeyondHangover`。
+
+### 追加验证
+- `.\gradlew.bat testDebugUnitTest --tests "com.conime.ime.voice.*" assembleDebug`：全部通过，APK 构建成功。
+- `adb install -r app\build\outputs\apk\debug\app-debug.apk`：真机覆盖安装成功（未清除应用数据）。
+
 ## 本机验证
 - **自动化测试**：
   - `.\gradlew.bat testDebugUnitTest --tests "com.conime.ime.voice.*"`：全部通过（含新增尾音保留用例与既有分段/overlap 用例）。

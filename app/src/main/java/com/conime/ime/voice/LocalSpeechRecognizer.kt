@@ -1067,25 +1067,20 @@ class LocalSpeechRecognizer(private val context: Context) {
         val fallback = cleanedFallback(fallbackRaw, chinese, isForcedCut)
         var result = fallback
         if (pcm.isNotEmpty()) {
-            val speech = extractSpeech(pcm)
-            if (speech != null && speech.isEmpty()) {
-                // No real speech (silence / background noise): never fall back
-                // to the streaming hallucination.
-                result = ""
-            } else {
-                // VAD only gates speech presence; feed the complete chunk
-                // (including the 400 ms overlap prefix) to SenseVoice so weak
-                // onsets/tails at cut boundaries are not swallowed.
-                val refined = refine(pcm, chinese)
-                result = when {
-                    refined == null -> fallback
-                    !VoiceText.languageAccepted(refined.lang) -> ""
-                    else -> VoiceText.filterSegment(refined.text, chinese, isForcedCut)
-                }
-                // Empty/near-noise SenseVoice result must stay empty: falling
-                // back to the streaming preview injects its hallucinations.
-                if (VoiceText.isFillerOnly(result)) result = ""
+            // Always run SenseVoice on the complete chunk (including the
+            // overlap prefix and trailing hangover). A separate offline VAD
+            // gate had false negatives on quiet tails and dropped the whole
+            // final segment; SenseVoice's own <|nospeech|> tag plus the
+            // language/filler checks are the authoritative noise gate.
+            val refined = refine(pcm, chinese)
+            result = when {
+                refined == null -> fallback
+                !VoiceText.languageAccepted(refined.lang) -> ""
+                else -> VoiceText.filterSegment(refined.text, chinese, isForcedCut)
             }
+            // Empty/near-noise SenseVoice result must stay empty: falling
+            // back to the streaming preview injects its hallucinations.
+            if (VoiceText.isFillerOnly(result)) result = ""
         }
         Log.i(
             TAG,
