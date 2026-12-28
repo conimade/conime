@@ -16,13 +16,6 @@
 
 ## 第二阶段：Rust 共享核心算法 Verus 证明（`rust/conime-core`）
 
-- [ ] **T-FV-06：抽离并证明简繁四模式（简体/繁体/繁简/简繁）集合不变式**
-  - **目标**：将 `ScriptMode` 的候选集过滤（`is_allowed`）与上屏转换（`to_output`）核心逻辑抽离至 `verified::script_filter`。
-  - **Verus 证明性质**：
-    1. 「繁体」模式下过滤结果中数学上绝不包含任何纯简体字符（`!is_strictly_simplified`）。
-    2. 「简体」模式下过滤结果中数学上绝不包含任何纯繁体字符（`!is_strictly_traditional`）。
-    3. 相同模式与相同字符下转换函数具有严格确定性。
-
 - [ ] **T-FV-07：证明 3 秒强制切分 400ms Overlap 文本去重合并算法**
   - **目标**：将双端共用的流式分段定稿重叠去重逻辑（suffix-prefix overlap deduplication）抽离至 `verified::overlap_merge`。
   - **Verus 证明性质**：证明任意两段字符串 `prev` 与 `next` 合并后，输出长度严格满足 `max(prev.len(), next.len()) <= out.len() <= prev.len() + next.len()`，绝不发生索引越界切片。
