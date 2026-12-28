@@ -4,18 +4,6 @@
 > 执行规范：严格按阶段顺序逐个认领并执行单个任务，完成当前任务的构建与验收后再进入下一个。
 
 
-## 阶段四：语音识别准确率进阶调优与音频前端保护
-
-- [ ] **T13: 升级双端语音识别主力模型至最新高精度版本（2025-09-09 SenseVoice + 2023-02-20 Zipformer）**
-  - **目标文件**：`build.cmd`（模型下载清单）、`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`rust/conime-voice/src/lib.rs`、`README.md`
-  - **具体要求**：
-    - **升级全平台离线定稿模型**：将定稿模型从旧版 `2024-07-17` 升级为 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09`（体积约 228 MB，保持 C-API/JNI 接口零改动原位替换，大幅提升中英混说、抗噪与标点断句准确率）。
-    - **升级双语流式预览模型**：将流式模型从 `small` 版（`2023-02-16`）升级为标准版 `sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20`（int8 量化版），提升流式预览跟手准确率并完整支持 `hotwords_file` 热词增强。
-    - **更新构建下载清单一并校验**：在 `build.cmd` 的自动检测下载逻辑中更新上述两套主力模型与 `silero_vad.onnx` 的下载 URL、文件名校验与解压映射路径，确保 Android APK 打包与 Windows MSI 打包均自动使用最新模型资产。
-  - **验收标准**：运行 `build.cmd` 可自动拉取 `2025-09-09` 版 SenseVoice 与 `2023-02-20` 版 Zipformer int8 模型并成功构建 Android 与 Windows 产物，双端实测中英混说与热词识别准确率正常生效。
-
----
-
 ## Phase: ONNX 模型构建期离线图优化（Windows & Android 零代码入侵方案）
 
 > **背景与目标**：由于 `sherpa-onnx` 2.0.4 的 C-API / Rust / Kotlin 封装均未暴露 `SessionOptions` 或 `optimized_model_filepath`，本阶段通过在构建期离线执行 ONNX Runtime 图融合与序列化，消除客户端首次加载时的图优化耗时与内存峰值，且不修改任何 Rust/Kotlin 运行时推理代码。

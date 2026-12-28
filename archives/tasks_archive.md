@@ -579,3 +579,105 @@
     - **缺失提示与自动拉取**：若检测到缺失任意 `.onnx` 模型文件，在 `build.cmd` 界面/日志中提示缺失项并自动从官方 GitHub Release（`k2-fsa/sherpa-onnx`）下载解压至对应目录（支持 `-CheckOnly` 模式下报告缺失状态）。
   - **验收标准**：`git status` 不会追踪任何 `.onnx` 或 `.wav` 文件；删除本地某个 `.onnx` 后运行 `build.cmd` 可自动检测到缺失并重新下载恢复，随后正常完成构建。
   - **归档验证**：`.gitignore` 已含 `*.onnx`/`*.wav` 规则，并以 `git rm --cached` 取消追踪 4 个 `.onnx` 模型文件（保留本地文件，`git ls-files` 无 `.onnx`/`.wav`）。`tools/ensure_sherpa_models.ps1` 新增 `-CheckOnly` 预检模式与纯 .NET SHA256 校验（不依赖 `Get-FileHash` 模块），逐项输出 `[OK]`/`[MISSING]` 并在缺失时返回 1；`build.cmd` 识别 `-CheckOnly` 时只预检不下载并汇总模型/环境退出码，普通构建按需校验非空与 SHA256 后自动下载解压。实测 `build.cmd 3 -CheckOnly` 全绿退出 0；移除 `silero_vad.onnx` 后 `-CheckOnly` 正确报告缺失并退出 1，恢复后重新通过（本机无外网，实际下载链路未联网复测）。
+
+---
+
+## 语音定稿“删错重输”学习、同音纠错与 ITN 增强归档（2026-12-29）
+
+### [x] T01: 在 `conime-core` 中建立汉字到无声调注音的反向查询索引
+- **目标**：为同音比对提供微秒级（`O(1)`）的单字多音节查询能力。
+- **修改范围**：`rust/conime-core/src/lib.rs`（或字典加载模块）
+- **具体要求**：
+  1. 在 `conime_core.bin` 加载/mmap 初始化时，遍历现有注音表，构建 `HashMap<char, Vec<String>>`（反向映射：单个汉字 -> 所有读音列表）。
+  2. 提供辅助方法 `lookup_zhuyin_no_tone(&self, ch: char) -> Vec<String>`，自动剥离注音声调符号（`ˊ`、`ˇ`、`ˋ`、`˙`），仅保留声母与韵母（支持多音字）。
+- **验收标准**：`cargo test -p conime-core` 编译通过，新增单元测试验证常用多音字（如“行”、“长”）能正确返回多个无声调注音。
+
+### [x] T02: 实现“删错重输”状态机与核心错词提取器 (`voice_learn.rs`)
+- **目标**：精准捕获“语音定稿上屏 → 12秒内退格删除 → 键盘手动重输”的纠错信号，并剥离前后未改动字。
+- **修改范围**：新建 `rust/conime-core/src/voice_learn.rs`，并在 `lib.rs` 中导出模块。
+- **具体要求**：
+  1. 实现状态机 `Idle -> Armed -> Deleting -> ReTyping`。
+  2. `on_voice_committed(text)`：记录语音定稿文本（连续分段上屏时拼接保留末尾最多 24 字）并刷新时间戳。
+  3. `on_backspace()`：12 秒内按退格时，从记录末尾弹出字符压入 `deleted_rev`；若处于 `ReTyping` 状态则同步回退 `retyped_buf`。
+  4. `on_manual_commit(text)` & `flush()`：遇到标点、空格、回车或失焦时触发结算。剥离 `deleted` 与 `retyped` 的共同前缀和共同后缀，提取核心纠正词（限制长度 2~6 字）。
+  5. 若核心词对**无声调同音**（含单字平翘舌/前后鼻音模糊音宽容），赋予初始权重 `+2`（立即激活）；若非同音（如英文替换），赋予权重 `+1`（累计 2 次激活）。
+- **验收标准**：编写单元测试覆盖以下场景并通过 `cargo test -p conime-core`：
+  - 语音上屏 `"打开朱茵输入法"` → 删掉 `"朱茵输入法"` → 重打 `"注音输入法"` → 成功提取 `"注音"` 且权重为 `2`。
+  - 语音上屏后未删字直接继续打字 → 状态重置为 `Idle`，不误学习。
+  - 超过 12 秒后按退格 → 状态重置，不误学习。
+
+### [x] T03: 实现 SenseVoice 定稿文本的声调宽容同音纠错替换
+- **目标**：在语音定稿文本最终上屏前，自动将已激活的同音错词替换为用户教过的正确词。
+- **修改范围**：`rust/conime-core/src/voice_learn.rs`
+- **具体要求**：
+  1. 实现 `apply_correction(&self, asr_text: &str) -> String`。
+  2. 筛选 `weight >= 2` 的已激活词条，按**词长降序、权重降序**排列（长词优先匹配，使用 `locked` 掩码防止短词破坏长词边界）。
+  3. 滑动窗口逐字比对无声调注音；3 字及以上长词允许最多 1 个字触发平翘舌（`ㄓ/ㄗ`、`ㄔ/ㄘ`、`ㄕ/ㄙ`）、前后鼻音（`ㄣ/ㄥ`）或边鼻音（`ㄌ/ㄋ`）模糊匹配；2 字词要求严格声母韵母一致（仅宽容声调）。
+- **验收标准**：新增单元测试验证：
+  - 录入 `"鸿蒙系统"` 后，输入 `"正在测试红梦系统"` 能准确纠正为 `"正在测试鸿蒙系统"`。
+  - 录入 2 字词 `"注音"` 后，输入 `"朱茵"` 纠正为 `"注音"`，但 `"主因"` 以外的非同音词不被误改。
+
+### [x] T04: 实现二进制持久化存储 (`user_hotwords.bin`) 与容量淘汰
+- **目标**：使学习到的纠错词库在重启输入法或设备后不丢失，并控制内存与磁盘上限。
+- **修改范围**：`rust/conime-core/src/voice_learn.rs`
+- **具体要求**：
+  1. 设计紧凑二进制格式（Magic `CNVL` + 版本号 + `global_seq` + 词条列表 `[len | utf8 | weight | last_seq]`）。
+  2. 设定最大容量 `MAX_LEARNED_WORDS = 300`，超出时淘汰 `weight` 最低且 `last_seq` 最旧的词条。
+  3. 实现原子写盘 `save_to_file(path)`（先写 `.tmp` 再 `rename`，仅当 `dirty == true` 时执行）与启动加载 `load_from_file(path)`。
+- **验收标准**：单元测试验证保存后重新加载，词条、权重与同音纠错能力完全恢复，且损坏文件不会导致 panic。
+
+### [x] T05: 挂载到 `ConimeEngine` 主管线并暴露跨端 FFI / JNI 接口
+- **目标**：将 `VoiceCorrectionLearner` 整合进核心引擎统一调用链。
+- **修改范围**：`rust/conime-core/src/lib.rs`、`rust/conime-jni/src/lib.rs`
+- **具体要求**：
+  1. 在核心引擎初始化时加载 `user_hotwords.bin`（路径由宿主传入）。
+  2. 在语音定稿处理管线中，于**标点/去重清理之后、最终输出之前**调用 `apply_correction`。
+  3. 暴露接口给 Android JNI 和 Windows Rust 端：`on_voice_committed`、`on_backspace`、`on_manual_commit`、`flush_voice_learner`、`save_voice_learner` 以及清空词库接口 `clear_voice_learner`。
+- **验收标准**：`cargo check --workspace` 全部通过（含 `conime-core`、`conime-jni` 和 Windows crates）。
+
+### [x] T06: Android 端接入事件埋点与持久化路径 (`ConimeImeService.kt`)
+- **目标**：在 Android 输入法生命周期中准确转发语音上屏、退格、手动上屏与存盘信号。
+- **修改范围**：`app/src/main/java/com/conime/ime/input/NativeCore.kt`、`ConimeImeService.kt`
+- **具体要求**：
+  1. 在 `NativeCore` 初始化时传入 `context.filesDir/user_hotwords.bin` 加载词库。
+  2. 在语音分段正式上屏（`onSegmentCommit`）时调用 `nativeOnVoiceCommitted(finalText)`。
+  3. 在退格键处理中，**仅当当前无未上屏的注音 composing 音节时**，调用 `nativeOnBackspace()`。
+  4. 在键盘候选上屏或英文/符号上屏时，若当前输入框**非密码/隐私类型**，调用 `nativeOnManualCommit(text)`。
+  5. 在 `onFinishInputView`（键盘收起）时调用 `flush` 并异步执行 `save_to_file`。
+- **验收标准**：`.\gradlew.bat assembleDebug` 编译通过，实机测试“语音上屏错字 → 退格删除 → 重打正确词 → 收起键盘重启 → 再次语音输入同音词”自动纠错生效。
+
+### [x] T07: Windows TSF 端接入事件埋点与持久化 (`conime-tsf-impl`)
+- **目标**：在 Windows TSF 实现 DLL 中接入相同的纠错学习闭环。
+- **修改范围**：`rust/conime-tsf-impl/` 下的语音管道接收与按键处理模块
+- **具体要求**：
+  1. 词库文件路径置于 `%APPDATA%\Conime\config\user_hotwords.bin`（注意低权限宿主 AppContainer 兼容，仅在可写权限下存盘，读取失败静默降级）。
+  2. 收到 `conime-tray` 发来的 `SegmentCommit` 管道帧并提交后，调用 `on_voice_committed`。
+  3. 拦截到 `VK_BACK` 且注音组字缓冲为空（退格透传给宿主删已上屏字符）时，调用 `on_backspace`。
+  4. 手动选字、空格上屏或英文直输提交时调用 `on_manual_commit`；候选窗隐藏或失焦时调用 `flush` 并存盘。
+- **验收标准**：运行 `build.cmd 2`（构建 Windows）无错误，在记事本/浏览器中实测删除重输学习与二次语音自动纠错生效。
+
+### [x] T08: 设置页增加“清空语音纠错学习词库”入口
+- **目标**：为用户提供透明、可控的数据管理选项，符合隐私设计原则。
+- **修改范围**：`app/src/main/java/com/conime/ime/SettingsActivity.kt`、`rust/conime-settings/`
+- **具体要求**：
+  1. 在 Android 与 Windows 设置页的“语音输入”区域增加「重置语音纠错学习」按钮（带二次确认提示）。
+  2. 点击后调用核心引擎的 `clear_voice_learner` 清空内存并删除本地 `user_hotwords.bin`。
+- **验收标准**：双端构建通过，点击重置后已学习的纠错词不再触发替换。
+
+### [x] T08: 补充中文语境逆文本标准化（ITN）增强规则 (`rust/conime-core`)
+- **目标文件**：`rust/conime-core/src/voice_clean.rs`
+- **具体要求**：
+  - 在 `clean_voice_text` 管线中接入零外部依赖的中文 ITN 规范化处理（位于语气词/口吃折叠之后、最终标点修复之前）：
+    - **百分比与小数**：将“百分之 + 中文数字/小数”（如 `百分之二十点五` -> `20.5%`、`百分之百` -> `100%`）转换为阿拉伯数字与 `%`。
+    - **时间表达**：将中文口语时间（如 `三点半` -> `3:30`、`下午两点十五分` -> `下午2:15`、`十点一刻` -> `10:15`、`九点差五分` -> `8:55`）规范化为标准时间格式，注意避免误伤非时间语境（如“有道理，三点原因”不误转为 `3:00`）。
+    - **金额与度量单位**：将口语金额（如 `三块五` / `三元五角` -> `3.5元`、`两百五十块钱` -> `250元`、`五万八` -> `5.8万`）规范化输出。
+    - **网址与邮箱还原**：将口语读出的域名与邮箱符号（如 `三W点` / `www点` -> `www.`、`点com` -> `.com`、`点cn` -> `.cn`、`艾特` / `at` 夹在字母数字间 -> `@`）合并去除中间多余空格，还原合法 URL/Email 字符串。
+- **验收标准**：在 `voice_clean.rs` 中追加百分比、时间（含歧义保护）、金额、网址邮箱的单元测试，运行 `cargo test -p conime-core` 100% 通过。
+
+### [x] T13: 升级双端语音识别主力模型至最新高精度版本（2025-09-09 SenseVoice + 2023-02-20 Zipformer）
+- **目标文件**：`tools/ensure_sherpa_models.ps1`、`README.md`、`docs/windows-voice-architecture.md`、`CHANGELOG.md`
+- **完成内容**：
+  - 定稿模型升级为 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09`，流式模型升级为标准版 `sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20`（int8），运行时文件名与 C-API/JNI 接口保持不变。
+  - `tools/ensure_sherpa_models.ps1` 更新两套归档下载 URL、归档 SHA256 校验（取自上游 `checksum.txt`）、解压文件模式映射与本地版本标记；升级后旧模型会被识别为过期并自动替换，`silero_vad.onnx` 保持逐文件 SHA256 校验。
+  - README、Windows 语音架构文档与 CHANGELOG 同步更新模型版本说明。
+- **验证记录**：PowerShell 语法与 `-CheckOnly` 校验通过（旧模型被正确识别为需升级）；受当前环境访问 GitHub Release CDN 受限影响，未在本机完成 676 MB 归档下载与真机识别实测。

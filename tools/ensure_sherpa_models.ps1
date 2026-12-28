@@ -31,11 +31,51 @@ function Get-Sha256 {
     }
 }
 
+function Get-StampPath {
+    param([string]$Relative)
+    $safe = ($Relative -replace '[\\/:*?"<>|]', '_')
+    return (Join-Path $Root ('rust\target\model-cache\stamps\' + $safe + '.stamp'))
+}
+
+function Test-Stamp {
+    param([hashtable]$Spec)
+    if (-not $Spec.Version) {
+        return $true
+    }
+    $stamp = Get-StampPath $Spec.Relative
+    if (-not (Test-Path -LiteralPath $stamp -PathType Leaf)) {
+        return $false
+    }
+    $value = ([System.IO.File]::ReadAllText($stamp)).Trim()
+    return ($value -eq $Spec.Version)
+}
+
+function Set-Stamp {
+    param([hashtable]$Spec)
+    if (-not $Spec.Version) {
+        return
+    }
+    $stamp = Get-StampPath $Spec.Relative
+    $dir = Split-Path -Parent $stamp
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    [System.IO.File]::WriteAllText($stamp, $Spec.Version, [System.Text.UTF8Encoding]::new($false))
+}
+
 function Test-Asset {
     param([hashtable]$Spec)
     $path = Join-Path $Root $Spec.Relative
-    $sha = Get-Sha256 $path
-    return ($null -ne $sha) -and ($sha -eq $Spec.Sha256)
+    $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    if ($null -eq $item -or $item.PSIsContainer -or $item.Length -le 0) {
+        return $false
+    }
+    if ($Spec.Sha256) {
+        $sha = Get-Sha256 $path
+        return ($null -ne $sha) -and ($sha -eq $Spec.Sha256)
+    }
+    if ($Spec.Match) {
+        return (Test-Stamp $Spec)
+    }
+    return $true
 }
 
 function Save-Download {
@@ -84,7 +124,8 @@ function Ensure-FromArchive {
     param(
         [array]$Specs,
         [string]$ArchiveUrl,
-        [string]$ArchiveName
+        [string]$ArchiveName,
+        [string]$ArchiveSha256
     )
     $missing = @($Specs | Where-Object { -not (Test-Asset $_) })
     if ($missing.Count -eq 0) {
@@ -97,8 +138,14 @@ function Ensure-FromArchive {
     $cacheDir = Join-Path $Root 'rust\target\model-cache'
     New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
     $archivePath = Join-Path $cacheDir $ArchiveName
+    if (Test-Path -LiteralPath $archivePath) {
+        $existingSha = Get-Sha256 $archivePath
+        if ($existingSha -ne $ArchiveSha256) {
+            Remove-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue
+        }
+    }
     if (-not (Test-Path -LiteralPath $archivePath) -or ((Get-Item -LiteralPath $archivePath).Length -eq 0)) {
-        Save-Download -Url $ArchiveUrl -Destination $archivePath
+        Save-VerifiedDownload -Url $ArchiveUrl -Destination $archivePath -ExpectedSha256 $ArchiveSha256
     }
 
     $extractDir = Join-Path $cacheDir ($ArchiveName + '.extracted')
@@ -123,21 +170,39 @@ function Ensure-FromArchive {
         $hashed[(Get-Sha256 $candidate.FullName)] = $candidate.FullName
     }
     foreach ($spec in $missing) {
-        if (-not $hashed.ContainsKey($spec.Sha256)) {
-            throw ('Model file not found in archive ' + $ArchiveName + ': ' + $spec.Relative)
+        $source = $null
+        if ($spec.Match) {
+            $matched = @($candidates | Where-Object { $_.Name -match $spec.Match })
+            if ($matched.Count -eq 0) {
+                throw ('Model file not found in archive ' + $ArchiveName + ': ' + $spec.Relative + ' (pattern ' + $spec.Match + ')')
+            }
+            if ($matched.Count -gt 1) {
+                $matched = @($matched | Sort-Object Length)
+            }
+            $source = $matched[0].FullName
+        } else {
+            if (-not $hashed.ContainsKey($spec.Sha256)) {
+                throw ('Model file not found in archive ' + $ArchiveName + ': ' + $spec.Relative)
+            }
+            $source = $hashed[$spec.Sha256]
         }
-        $source = $hashed[$spec.Sha256]
         $destination = Join-Path $Root $spec.Relative
         $destDir = Split-Path -Parent $destination
         New-Item -ItemType Directory -Path $destDir -Force | Out-Null
         $tmp = $destination + '.download'
         Copy-Item -LiteralPath $source -Destination $tmp -Force
-        $sha = Get-Sha256 $tmp
-        if ($sha -ne $spec.Sha256) {
+        if ($spec.Sha256) {
+            $sha = Get-Sha256 $tmp
+            if ($sha -ne $spec.Sha256) {
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                throw ('Checksum mismatch after extracting ' + $spec.Relative)
+            }
+        } elseif ((Get-Item -LiteralPath $tmp).Length -le 0) {
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-            throw ('Checksum mismatch after extracting ' + $spec.Relative)
+            throw ('Extracted model file is empty: ' + $spec.Relative)
         }
         Move-Item -LiteralPath $tmp -Destination $destination -Force
+        Set-Stamp $spec
         Write-Host ('[models] installed ' + $spec.Relative)
     }
 
@@ -150,33 +215,43 @@ $silero = @{
     Sha256 = '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6'
 }
 
+$streamArchiveName = 'streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2'
+$streamArchiveSha256 = '27ffbd9ee24ad186d99acc2f6354d7992b27bcab490812510665fa8f9389c5f8'
 $streamSpecs = @(
     @{
         Relative = 'app\src\main\assets\sherpa\encoder.int8.onnx'
-        Sha256 = 'db6f51551762e40e549166fe041ea3e45464370b595e9ad23f06478ec3794fbb'
+        Match = '^encoder.*\.int8\.onnx$'
+        Version = $streamArchiveSha256
     },
     @{
         Relative = 'app\src\main\assets\sherpa\decoder.int8.onnx'
-        Sha256 = '4b618d383af304cfae281dbf0a53e8bf442c2f0502256cd5694bd6567ebdd834'
+        Match = '^decoder.*\.int8\.onnx$'
+        Version = $streamArchiveSha256
     },
     @{
         Relative = 'app\src\main\assets\sherpa\joiner.int8.onnx'
-        Sha256 = 'bdda356d6f9b8c2d7cee9ee0e26075fa537490f7fd06520be408d287073667b9'
+        Match = '^joiner.*\.int8\.onnx$'
+        Version = $streamArchiveSha256
     },
     @{
         Relative = 'app\src\main\assets\sherpa\tokens.txt'
-        Sha256 = 'a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3'
+        Match = '^tokens\.txt$'
+        Version = $streamArchiveSha256
     }
 )
 
+$senseArchiveName = 'sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2'
+$senseArchiveSha256 = '7305f7905bfcf77fa0b39388a313f3da35c68d971661a65475b56fb2162c8e63'
 $senseSpecs = @(
     @{
         Relative = 'app\src\main\assets\sherpa\sensevoice\model.int8.onnx'
-        Sha256 = 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51'
+        Match = '^model.*\.int8\.onnx$'
+        Version = $senseArchiveSha256
     },
     @{
         Relative = 'app\src\main\assets\sherpa\sensevoice\tokens.txt'
-        Sha256 = 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc'
+        Match = '^tokens\.txt$'
+        Version = $senseArchiveSha256
     }
 )
 
@@ -197,13 +272,21 @@ if ($CheckOnly) {
             $missingCount++
             continue
         }
-        $sha = Get-Sha256 $path
-        if ($sha -ne $spec.Sha256) {
-            Write-Host ('[MISSING] model ' + $spec.Relative + ' - sha256 mismatch (got ' + $sha + ')')
+        if ($spec.Sha256) {
+            $sha = Get-Sha256 $path
+            if ($sha -ne $spec.Sha256) {
+                Write-Host ('[MISSING] model ' + $spec.Relative + ' - sha256 mismatch (got ' + $sha + ')')
+                $missingCount++
+                continue
+            }
+            Write-Host ('[OK]      model ' + $spec.Relative + ' - ' + $item.Length + ' bytes, sha256 verified')
+        } elseif (-not (Test-Stamp $spec)) {
+            Write-Host ('[MISSING] model ' + $spec.Relative + ' - outdated or unverified (run build.cmd to install the latest model)')
             $missingCount++
             continue
+        } else {
+            Write-Host ('[OK]      model ' + $spec.Relative + ' - ' + $item.Length + ' bytes, archive sha256 verified')
         }
-        Write-Host ('[OK]      model ' + $spec.Relative + ' - ' + $item.Length + ' bytes, sha256 verified')
     }
     if ($missingCount -gt 0) {
         Write-Host ('[models] ' + $missingCount + ' of ' + $allSpecs.Count + ' model assets are missing; run build.cmd to download them automatically.')
@@ -224,8 +307,8 @@ if ($SileroVadOnly) {
     exit 0
 }
 
-Ensure-FromArchive -Specs $streamSpecs -ArchiveUrl ($releaseBase + '/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2') -ArchiveName 'streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2'
-Ensure-FromArchive -Specs $senseSpecs -ArchiveUrl ($releaseBase + '/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2') -ArchiveName 'sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2'
+Ensure-FromArchive -Specs $streamSpecs -ArchiveUrl ($releaseBase + '/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2') -ArchiveName $streamArchiveName -ArchiveSha256 $streamArchiveSha256
+Ensure-FromArchive -Specs $senseSpecs -ArchiveUrl ($releaseBase + '/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2') -ArchiveName $senseArchiveName -ArchiveSha256 $senseArchiveSha256
 
 Write-Host '[models] all sherpa model assets are ready.'
 exit 0

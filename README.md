@@ -240,8 +240,8 @@ python tools\build_core_data.py    # 生成 app/src/main/assets/conime_core.bin
 
 ## 语音模型
 
-- 流式模型：[sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)，int8。
-- 定稿模型：[sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)，自动检测语言；中文键盘只接受 `zh` / `yue`，其他语言在上屏前丢弃。
+- 流式模型：[sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)，int8，支持 `hotwords_file` 热词增强。
+- 定稿模型：[sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)，自动检测语言；中文键盘只接受 `zh` / `yue`，其他语言在上屏前丢弃。
 - 运行时：[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) v2.0.4，本地 AAR 静态链接；模型与代码遵循上游 Apache-2.0 等许可。
 
 ## 隐私说明

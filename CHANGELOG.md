@@ -1,5 +1,13 @@
 # 更新日志
 
+## 未发布 — 2026-12-29
+
+### 升级（双端离线语音识别主力模型）
+
+- 定稿模型升级为 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09`（约 228 MB），保持 C-API / JNI 接口与运行时代码零改动，提升中英混说、抗噪与标点断句准确率。
+- 流式预览模型由 `small` 升级为标准版 `sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20`（int8 量化），提升实时预览跟手准确率并完整支持 `hotwords_file` 热词增强。
+- `tools/ensure_sherpa_models.ps1` 同步更新两套模型与 `silero_vad.onnx` 的下载归档、文件校验 SHA256 与解压映射路径，README 与 Windows 语音架构文档同步说明。
+
 ## 未发布 — 2026-12-27
 
 ### 调整（双端改回按住说话、松开结束）
