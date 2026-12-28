@@ -753,3 +753,8 @@ oCompress += ['bin', 'onnx']。
 - [x] Android 执行 `.\gradlew.bat testDebugUnitTest` 与 `.\gradlew.bat assembleDebug` 通过，`adb install -r` 安装到 OnePlus GM1910 / Android 12，`SelfTestActivity` 74,394 项检查 0 差异（注音前缀 11,647、转换 61,924、英文前缀 801、语音切分/强制切分与简繁模式）。
 - [x] 同机 `BenchmarkActivity`（停用 IME 避免语音模型干扰）两次实测：冷启动约 69–70 ms；四模式候选平均 0.89–1.00 / 0.80–0.89 / 0.77–0.74 / 0.67–0.59 ms（最坏 2.1–4.3 ms）；`toOutput` 20,000 次 53–55 ms；关闭语音 PSS 约 51 MB；候选栏更新 200 次 1.2 ms；键盘重排 + 绘制 200 次约 160 ms；展开候选面板 100 次约 420–426 ms（与 T-PERF-06 记录的 412 ms 同量级，总耗时仍由 `KeyboardHost` 展开态测量与动画主导）。基准与说明同步更新至 `README.md`。
 - **验证记录**：双端自动化测试全部通过；Android 基准数据已记录，`TASKS.md` 已清空性能优化专项待办并归档。
+
+## T-FV-01: 搭建仓库形式化验证目录与 CI/本地验证脚本
+- [x] 创建 ormal/ 目录及 ormal/README.md（说明 Quint 规约与 Verus 证明的职责边界、工具安装参考），为后续 ormal/*.qnt 规约落地预留位置。
+- [x] 新增统一验证入口 scripts/verify_formal.ps1（兼容 PowerShell 5.1/7+，UTF-8 BOM）与 scripts/verify_formal.sh：自动检测本机 erus / quint；发现 ust/*/src/verified/**/*.rs 时调用 erus 校验，发现 ormal/*.qnt 时调用 quint verify；工具缺失时输出清晰安装指引并跳过对应检查（默认退出 0，-Strict/--strict 下退出 1），支持 -Only verus|quint / --only verus|quint；未接入 uild.cmd，不影响正常构建。
+- **验证记录**：pwsh -File .\scripts\verify_formal.ps1 与 powershell -File .\scripts\verify_formal.ps1 均能正确检测缺失工具并输出安装指引（exit 0）；ash -n scripts/verify_formal.sh 因当前 Windows 环境未安装 bash 未执行（脚本采用标准 POSIX/bash 语法）。

@@ -12,10 +12,6 @@
 
 ## 第一阶段：基础环境与条件编译隔离（Foundation）
 
-- [ ] **T-FV-01：搭建仓库形式化验证目录与 CI/本地验证脚本**
-  - **目标**：创建 `formal/`（存放 Quint 规约文件）与 `scripts/verify_formal.ps1` / `scripts/verify_formal.sh` 统一入口脚本。
-  - **验收标准**：脚本可自动检测本地 `verus` 与 `quint` 可执行文件；未安装时输出清晰安装指引而不破坏正常 `build.cmd`。
-
 - [ ] **T-FV-02：配置 `rust/conime-core` 的 Verus 条件编译隔离骨架**
   - **目标**：在 `rust/conime-core/Cargo.toml` 中配置 `verus_keep_ghost` 特性开关与 `vstd` 可选依赖，创建 `rust/conime-core/src/verified/mod.rs` 占位模块。
   - **验收标准**：执行 `.\gradlew.bat assembleDebug`（Android）与 `windows\build.ps1 -Test`（Windows）均能正常编译，零新增警告；运行 `verus` 检查 `src/verified/mod.rs` 通过。
