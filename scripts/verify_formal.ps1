@@ -76,7 +76,7 @@ if ($Only -eq 'all' -or $Only -eq 'verus') {
             foreach ($file in $verifiedFiles) {
                 $rel = $file.FullName.Substring($Root.Length).TrimStart('\', '/')
                 Write-Info "verus: $rel"
-                & $verus $file.FullName
+                & $verus --crate-type=lib $file.FullName
                 if ($LASTEXITCODE -ne 0) {
                     Write-Warn "Verus 验证失败: $rel (exit $LASTEXITCODE)"
                     $failed = $true

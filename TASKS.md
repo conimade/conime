@@ -12,10 +12,6 @@
 
 ## 第一阶段：基础环境与条件编译隔离（Foundation）
 
-- [ ] **T-FV-02：配置 `rust/conime-core` 的 Verus 条件编译隔离骨架**
-  - **目标**：在 `rust/conime-core/Cargo.toml` 中配置 `verus_keep_ghost` 特性开关与 `vstd` 可选依赖，创建 `rust/conime-core/src/verified/mod.rs` 占位模块。
-  - **验收标准**：执行 `.\gradlew.bat assembleDebug`（Android）与 `windows\build.ps1 -Test`（Windows）均能正常编译，零新增警告；运行 `verus` 检查 `src/verified/mod.rs` 通过。
-
 - [ ] **T-FV-03：配置 `rust/conime-voice-protocol` 与 `conime-config` 的 Verus 隔离骨架**
   - **目标**：为 Windows 独占的管道协议与配置解析 crate 添加同样的 `verus_keep_ghost` 隔离配置。
   - **验收标准**：Windows 构建链路不受任何影响，两个 crate 均可独立接受 `verus` 命令行校验。

@@ -5,6 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+#[cfg(verus_keep_ghost)]
+pub mod verified;
+
 pub mod voice_clean;
 pub use voice_clean::{clean_voice_segment, clean_voice_text, merge_segment_overlap};
 pub mod voice_learn;

@@ -758,3 +758,8 @@ oCompress += ['bin', 'onnx']。
 - [x] 创建 ormal/ 目录及 ormal/README.md（说明 Quint 规约与 Verus 证明的职责边界、工具安装参考），为后续 ormal/*.qnt 规约落地预留位置。
 - [x] 新增统一验证入口 scripts/verify_formal.ps1（兼容 PowerShell 5.1/7+，UTF-8 BOM）与 scripts/verify_formal.sh：自动检测本机 erus / quint；发现 ust/*/src/verified/**/*.rs 时调用 erus 校验，发现 ormal/*.qnt 时调用 quint verify；工具缺失时输出清晰安装指引并跳过对应检查（默认退出 0，-Strict/--strict 下退出 1），支持 -Only verus|quint / --only verus|quint；未接入 uild.cmd，不影响正常构建。
 - **验证记录**：pwsh -File .\scripts\verify_formal.ps1 与 powershell -File .\scripts\verify_formal.ps1 均能正确检测缺失工具并输出安装指引（exit 0）；ash -n scripts/verify_formal.sh 因当前 Windows 环境未安装 bash 未执行（脚本采用标准 POSIX/bash 语法）。
+
+## T-FV-02: 配置 `rust/conime-core` 的 Verus 条件编译隔离骨架
+- [x] 在 `rust/conime-core/Cargo.toml` 增加 `verus_keep_ghost` feature、`vstd` 可选依赖（`dep:vstd`）、`[package.metadata.verus] verify = true` 及 `verus_keep_ghost`/`verus_only` check-cfg 声明；`src/lib.rs` 通过 `#[cfg(verus_keep_ghost)] pub mod verified;` 隔离模块，生产编译不引入 Verus 依赖。
+- [x] 新建 `rust/conime-core/src/verified/mod.rs` 占位模块（`use vstd::prelude::*;` + `verus!` 内验证占位证明项）；同步修正 `scripts/verify_formal.ps1/.sh` 调用 Verus 时补充 `--crate-type=lib`，保证独立模块文件可通过校验。
+- **验证记录**：`cargo test -p conime-core` 37 项通过；`cargo check -p conime-core` 零警告；`windows\build.ps1 -Test` 全套通过（`engine_tests` + `com_smoke`）；`.\gradlew.bat assembleDebug` 成功（仅现有 Kotlin 弃用警告）；使用 Verus 0.2026.12.27 执行 `verus --crate-type=lib rust\conime-core\src\verified\mod.rs` 输出 `1 verified, 0 errors`，`pwsh`/`powershell` 下 `scripts\verify_formal.ps1 -Only verus` 均通过。

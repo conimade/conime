@@ -84,7 +84,7 @@ if [ "$ONLY" = "all" ] || [ "$ONLY" = "verus" ]; then
         COUNT=$((COUNT + 1))
         rel="${file#$ROOT/}"
         info "verus: $rel"
-        if ! "$VERUS_BIN" "$file"; then
+        if ! "$VERUS_BIN" --crate-type=lib "$file"; then
           warn "Verus 验证失败: $rel"
           FAILED=1
         fi

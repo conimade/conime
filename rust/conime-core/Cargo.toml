@@ -5,3 +5,19 @@ edition = "2021"
 
 [lib]
 path = "src/lib.rs"
+
+[features]
+default = []
+verus_keep_ghost = ["dep:vstd"]
+
+[dependencies]
+vstd = { version = "=0.0.0-2026-12-27-0304", optional = true }
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(verus_keep_ghost)',
+    'cfg(verus_only)',
+] }
