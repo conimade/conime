@@ -8,7 +8,11 @@ class EnglishEngine(private val context: Context) {
     private var loaded = false
     private var nativeReady = false
     private val learned = ArrayList<String>()
+    private val learnedLock = Any()
     private val prefs = context.getSharedPreferences("english_words", Context.MODE_PRIVATE)
+    private val saver = DebouncedPrefsWriter.forPrefs(prefs, "learned") {
+        synchronized(learnedLock) { learned.joinToString("\n") }
+    }
     private val cache = HashMap<String, List<String>>()
 
     fun ensureLoaded() {
@@ -30,7 +34,8 @@ class EnglishEngine(private val context: Context) {
         val result = ArrayList<String>(limit)
         val seen = HashSet<String>()
 
-        for (word in learned) {
+        val learnedSnapshot = synchronized(learnedLock) { learned.toList() }
+        for (word in learnedSnapshot) {
             if (result.size >= limit) break
             if (word.startsWith(lower) && seen.add(word)) result.add(word)
         }
@@ -54,12 +59,22 @@ class EnglishEngine(private val context: Context) {
         if (!normalized.all { it.isLetter() || it == '\'' }) return
         ensureLoaded()
         val lower = normalized.lowercase()
-        learned.remove(lower)
-        learned.add(0, lower)
-        while (learned.size > 300) learned.removeAt(learned.size - 1)
-        prefs.edit().putString("learned", learned.joinToString("\n")).apply()
+        synchronized(learnedLock) {
+            learned.remove(lower)
+            learned.add(0, lower)
+            while (learned.size > 300) learned.removeAt(learned.size - 1)
+        }
+        // Debounced background snapshot: no joinToString / preference write on
+        // the selection hot path.
+        saver.markDirty()
         cache.clear()
     }
+
+    /** Persist pending learning changes asynchronously (keyboard hidden). */
+    fun flushAsync() = saver.flush()
+
+    /** Persist pending learning changes and release the writer thread. */
+    fun flushAndShutdown() = saver.flushAndShutdown()
 
     /** Copy the capitalisation of [sample] onto [word]. */
     fun matchCase(word: String, sample: String): String {

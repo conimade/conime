@@ -12,13 +12,6 @@
 
 ### 第二阶段：Android 端首字响应与内存/绘制优化
 
-- [ ] **T-PERF-05：学习记录防抖批量写入（Debounced Save）**
-  - **目标文件**：`app/src/main/java/com/conime/ime/input/ZhuyinEngine.kt`、`EnglishEngine.kt`、`ConimeImeService.kt`
-  - **执行内容**：
-    1. 选字更新本地调频时，仅修改内存映射并置位 `dirty = true`，移除每次选字立即执行全量 `joinToString` 写 `SharedPreferences` 的逻辑。
-    2. 增加 2.5 秒防抖延迟任务，并在 `onFinishInputView`（键盘收起）及 `onDestroy` 时触发一次异步 `apply()` 落盘。
-  - **验收标准**：快速连续选字 50 次无主线程磁盘序列化开销；收起键盘或重启应用后，学习词频完整保留。
-
 - [ ] **T-PERF-06：展开候选面板分页测量缓存**
   - **目标文件**：`app/src/main/java/com/conime/ime/keyboard/CandidateGridView.kt`
   - **执行内容**：

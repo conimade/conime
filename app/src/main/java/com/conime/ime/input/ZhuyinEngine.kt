@@ -25,7 +25,15 @@ class ZhuyinEngine(
     private val rawCache = LinkedHashMap<String, List<String>>()
     private val cache = LinkedHashMap<String, List<String>>()
     private val learned = LinkedHashMap<String, MutableList<String>>()
+    private val learnedLock = Any()
     private val prefs = context.getSharedPreferences("zhuyin_learned_$assetName", Context.MODE_PRIVATE)
+    private val saver = DebouncedPrefsWriter.forPrefs(prefs, "data") {
+        synchronized(learnedLock) {
+            learned.entries.joinToString("\n") { (key, chars) ->
+                key + "\t" + chars.joinToString("")
+            }
+        }
+    }
     private var scriptMode = ScriptMode.TRADITIONAL
     private var learningEnabled = true
 
@@ -160,17 +168,24 @@ class ZhuyinEngine(
         if (buffer.isEmpty() || chosen.isEmpty()) return
         ensureLoaded()
         val symbols = buffer.trimEnd { it.toString() in KeyLayouts.TONES }
-        val list = learned.getOrPut(symbols) { mutableListOf() }
-        list.remove(chosen)
-        list.add(0, chosen)
-        while (list.size > 6) list.removeAt(list.size - 1)
-        val data = learned.entries.joinToString("\n") { (key, chars) ->
-            key + "\t" + chars.joinToString("")
+        synchronized(learnedLock) {
+            val list = learned.getOrPut(symbols) { mutableListOf() }
+            list.remove(chosen)
+            list.add(0, chosen)
+            while (list.size > 6) list.removeAt(list.size - 1)
         }
-        prefs.edit().putString("data", data).apply()
+        // Only touch memory on the selection hot path; the debounced writer
+        // serialises and persists a snapshot in the background.
+        saver.markDirty()
         if (nativeReady) NativeCore.learn(buffer, chosen.codePointAt(0))
         clearCaches()
     }
+
+    /** Persist pending learning changes asynchronously (keyboard hidden). */
+    fun flushAsync() = saver.flush()
+
+    /** Persist pending learning changes and release the writer thread. */
+    fun flushAndShutdown() = saver.flushAndShutdown()
 
     private fun clearCaches() {
         rawCache.clear()

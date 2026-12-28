@@ -71,8 +71,10 @@ class ConimeImeService : InputMethodService(),
 
     // One dictionary covers simplified and traditional characters; the script
     // mode filters displayed candidates and converts committed text.
-    private val zhuyinEngine by lazy { ZhuyinEngine(this, "zhuyin.txt") }
-    private val english by lazy { EnglishEngine(this) }
+    private val zhuyinEngineDelegate = lazy { ZhuyinEngine(this, "zhuyin.txt") }
+    private val zhuyinEngine by zhuyinEngineDelegate
+    private val englishDelegate = lazy { EnglishEngine(this) }
+    private val english by englishDelegate
 
     private var mode = Mode.ZHUYIN
     private var returnMode = Mode.ZHUYIN
@@ -161,6 +163,7 @@ class ConimeImeService : InputMethodService(),
         voice?.stopPreRoll()
         NativeCore.flushVoiceLearner()
         NativeCore.saveVoiceLearnerAsync()
+        flushLearningAsync()
         resetComposingState()
         super.onFinishInputView(finishingInput)
     }
@@ -183,9 +186,17 @@ class ConimeImeService : InputMethodService(),
     override fun onDestroy() {
         settingsPrefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
         handler.removeCallbacksAndMessages(null)
+        if (zhuyinEngineDelegate.isInitialized()) zhuyinEngine.flushAndShutdown()
+        if (englishDelegate.isInitialized()) english.flushAndShutdown()
         voice?.destroy()
         voice = null
         super.onDestroy()
+    }
+
+    /** Flush debounced learning state without instantiating unused engines. */
+    private fun flushLearningAsync() {
+        if (zhuyinEngineDelegate.isInitialized()) zhuyinEngine.flushAsync()
+        if (englishDelegate.isInitialized()) english.flushAsync()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

@@ -732,3 +732,9 @@ oCompress += ['bin', 'onnx']。
 - [x] `GlyphCache` 增加后台预热完成标志 `prewarmComplete`（`isPrewarmComplete()`）；`ZhuyinEngine` 拆分原始候选缓存与已过滤缓存，预热未完成时仅对候选条前 10 个候选同步做字形过滤、其余候选原样返回，预热完成后恢复全量过滤并缓存结果。
 - [x] `ZhuyinEngine.filterGlyphs(items, start, end)` 支持仅校验当前可见区间并按需移除无字形候选；`KeyboardHost` 在展开面板/翻页渲染时调用可见区间过滤器并同步回 `ConimeImeService` 的候选列表，保证候选栏与展开面板均不出现空框且点击索引一致。
 - **验证记录**：`.\gradlew.bat assembleDebug` 构建成功。
+
+## T-PERF-05: 学习记录防抖批量写入（Debounced Save）
+- [x] 新增 `DebouncedPrefsWriter`：选字只更新内存调频并标记 `dirty`，通过主线程 `Handler` 做 2.5 秒防抖；快照序列化与 `SharedPreferences.apply()` 在单个后台线程按 FIFO 执行，避免旧快照覆盖新数据。`ZhuyinEngine` 与 `EnglishEngine` 的 `learn()` 已移除同步全量 `joinToString` 与直接写盘，并用锁保护内存学习表。
+- [x] `ConimeImeService.onFinishInputView` 运行 `flushLearningAsync()` 触发异步落盘，`onDestroy` 对已初始化的引擎执行 `flushAndShutdown()`（排空最后写入并释放后台线程）；未使用过的引擎不会被实例化。
+- [x] 新增 `DebouncedPrefsWriterTest` 覆盖 50 次连续写标记合并为一次延迟写、手动 flush 取消延迟任务、关闭时写入最终快照并拒绝后续修改。
+- **验证记录**：`.\gradlew.bat testDebugUnitTest` 全部 19 项通过（含新增 3 项）；`.\gradlew.bat assembleDebug` 构建成功并 `adb install -r` 安装成功。
