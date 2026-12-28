@@ -21,8 +21,8 @@ use conime_engine::{
 };
 use conime_ui::{
     prewarm_candidate_font, resolve_voice_anchor, text_ext_anchor, Attachment, CandidateWindow,
-    FloatingBarState, FloatingBarWindow, VirtualKeyboard, VoiceCapsule, WindowJoinEdge,
-    CANDIDATE_STREAM_MESSAGE,
+    FloatingBarAction, FloatingBarState, FloatingBarWindow, VirtualKeyboard, VoiceCapsule,
+    WindowJoinEdge, CANDIDATE_STREAM_MESSAGE,
 };
 use conime_voice_protocol::{
     Command, ScriptMode, StartOptions, VoiceError, VoiceEvent, VoiceState,
@@ -628,6 +628,15 @@ impl Inner {
             inner.reload_voice_settings();
             inner.update_candidate_window();
         }));
+        self.floating_bar
+            .set_action_callback(Box::new(move |action| unsafe {
+                let object = owner as *mut ServiceObject;
+                if object.is_null() {
+                    return;
+                }
+                let inner = &mut *(*object).inner.get();
+                inner.apply_floating_bar_action(action);
+            }));
         self.window.set_commit_delay_callback(Box::new(move || unsafe {
             let object = owner as *mut ServiceObject;
             if object.is_null() {
@@ -984,6 +993,32 @@ impl Inner {
         self.sync_input_mode_compartment();
         self.notify_langbar();
         self.update_floating_bar();
+    }
+
+    fn apply_floating_bar_action(&mut self, action: FloatingBarAction) {
+        match action {
+            FloatingBarAction::ToggleEnglish => {
+                if self.active && !self.context.is_null() {
+                    self.toggle_input_mode();
+                }
+            }
+            FloatingBarAction::SetScriptMode(mode) => {
+                let normalized = config::normalize_script_mode(&mode);
+                if config::save_script_mode(&normalized) {
+                    self.engine.reload_script_mode();
+                    config::notify_settings_changed();
+                    self.reload_voice_settings();
+                }
+            }
+            FloatingBarAction::ToggleVoice => {
+                let enabled = !config::load_voice_enabled();
+                let hotkey = config::load_voice_hotkey_vk();
+                if config::save_voice_settings(enabled, hotkey) {
+                    config::notify_settings_changed();
+                    self.reload_voice_settings();
+                }
+            }
+        }
     }
 
     fn update_floating_bar(&mut self) {

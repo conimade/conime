@@ -11,7 +11,7 @@ mod window_band;
 pub use candidate_window::{
     prewarm_candidate_font, CandidateWindow, WindowJoinEdge, CANDIDATE_STREAM_MESSAGE,
 };
-pub use floating_bar::{FloatingBarState, FloatingBarWindow};
+pub use floating_bar::{FloatingBarAction, FloatingBarState, FloatingBarWindow};
 pub use virtual_keyboard::{
     next_virtual_key_color, Attachment, VirtualKeyboard, VIRTUAL_KEY_COLOR_COUNT,
 };

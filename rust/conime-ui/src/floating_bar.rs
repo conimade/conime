@@ -27,22 +27,38 @@ use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, LoadCursorW, RegisterClassExW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, UnregisterClassW, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN,
-    SM_CXVIRTUALSCREEN,
-    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA,
-    SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GetCursorPos,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TrackPopupMenu, UnregisterClassW, CREATESTRUCTW, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
+    MF_CHECKED, MF_STRING, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_TOPALIGN, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_NULL, WM_PAINT,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+const CLICK_TIMER_ID: usize = 0x4642_434C;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FloatingBarAction {
+    ToggleEnglish,
+    SetScriptMode(String),
+    ToggleVoice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClickTarget {
+    Mode,
+    Script,
+    Voice,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FloatingBarState {
@@ -205,6 +221,12 @@ pub struct FloatingBarWindow {
     drag_offset_x: i32,
     drag_offset_y: i32,
     drag_moved: bool,
+    mode_rect: RECT,
+    script_rect: RECT,
+    voice_rect: RECT,
+    action_callback: Option<Box<dyn FnMut(FloatingBarAction)>>,
+    pending_click: Option<ClickTarget>,
+    click_timer_active: bool,
     font: HFONT,
     font_px: i32,
     font_family: String,
@@ -241,10 +263,35 @@ impl FloatingBarWindow {
             drag_offset_x: 0,
             drag_offset_y: 0,
             drag_moved: false,
+            mode_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            script_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            voice_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            action_callback: None,
+            pending_click: None,
+            click_timer_active: false,
             font: ptr::null_mut(),
             font_px: 0,
             font_family: String::new(),
         }
+    }
+
+    pub fn set_action_callback(&mut self, callback: Box<dyn FnMut(FloatingBarAction)>) {
+        self.action_callback = Some(callback);
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -280,7 +327,7 @@ impl FloatingBarWindow {
         unsafe {
             let mut wc: WNDCLASSEXW = std::mem::zeroed();
             wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
-            wc.style = CS_HREDRAW | CS_VREDRAW;
+            wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
             wc.lpfnWndProc = Some(Self::static_wnd_proc);
             wc.hInstance = instance;
             wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
@@ -328,6 +375,7 @@ impl FloatingBarWindow {
                 ReleaseCapture();
                 self.dragging = false;
             }
+            self.cancel_pending_click();
             if !self.font.is_null() {
                 DeleteObject(self.font);
                 self.font = ptr::null_mut();
@@ -381,6 +429,7 @@ impl FloatingBarWindow {
     }
 
     pub fn hide(&mut self) {
+        self.cancel_pending_click();
         if self.dragging {
             unsafe {
                 ReleaseCapture();
@@ -646,6 +695,31 @@ impl FloatingBarWindow {
             let old_font = SelectObject(self.mem_dc, self.font);
             SetBkMode(self.mem_dc, TRANSPARENT as i32);
             let mut x = pad_x + grip_w + gap;
+            let hit_pad = scale(3, dpi);
+            let mode_left = x;
+            let mode_right = mode_left + mode_w + hit_pad;
+            let script_left = mode_right + sep_gap + sep_w + sep_gap - hit_pad;
+            let script_right = script_left + script_w + hit_pad * 2;
+            let voice_left = script_right + sep_gap + sep_w + sep_gap - hit_pad;
+            let voice_right = (width - pad_x + hit_pad).min(voice_left + voice_w + hit_pad * 2);
+            self.mode_rect = RECT {
+                left: mode_left - hit_pad,
+                top: 0,
+                right: mode_right,
+                bottom: height,
+            };
+            self.script_rect = RECT {
+                left: script_left,
+                top: 0,
+                right: script_right,
+                bottom: height,
+            };
+            self.voice_rect = RECT {
+                left: voice_left,
+                top: 0,
+                right: voice_right,
+                bottom: height,
+            };
             let dc = self.mem_dc;
             let draw = |text: &[u16], text_w: i32, color: u32, left: &mut i32| {
                 SetTextColor(dc, color);
@@ -702,6 +776,75 @@ impl FloatingBarWindow {
         }
     }
 
+    fn cancel_pending_click(&mut self) {
+        if self.click_timer_active && !self.hwnd.is_null() {
+            unsafe {
+                KillTimer(self.hwnd, CLICK_TIMER_ID);
+            }
+        }
+        self.click_timer_active = false;
+        self.pending_click = None;
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> Option<ClickTarget> {
+        fn inside(rect: &RECT, x: i32, y: i32) -> bool {
+            x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+        }
+        if inside(&self.mode_rect, x, y) {
+            Some(ClickTarget::Mode)
+        } else if inside(&self.script_rect, x, y) {
+            Some(ClickTarget::Script)
+        } else if inside(&self.voice_rect, x, y) {
+            Some(ClickTarget::Voice)
+        } else {
+            None
+        }
+    }
+
+    fn emit_action(&mut self, action: FloatingBarAction) {
+        if let Some(callback) = self.action_callback.as_mut() {
+            callback(action);
+        }
+    }
+
+    unsafe fn show_script_menu(&mut self) {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let current = config::normalize_script_mode(&self.state.script_mode);
+        let items = [
+            ("简体", "sc"),
+            ("繁体", "tc"),
+            ("繁→简", "tc_sc"),
+            ("简→繁", "sc_tc"),
+        ];
+        for (index, (label, mode)) in items.iter().enumerate() {
+            let label_w = wide_nul(label);
+            let flags = MF_STRING | if *mode == current { MF_CHECKED } else { 0 };
+            AppendMenuW(menu, flags, index + 1, label_w.as_ptr());
+        }
+        let mut point = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut point);
+        SetForegroundWindow(self.hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            point.x,
+            point.y,
+            0,
+            self.hwnd,
+            ptr::null(),
+        );
+        PostMessageW(self.hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        if command > 0 {
+            if let Some((_, mode)) = items.get((command - 1) as usize) {
+                self.emit_action(FloatingBarAction::SetScriptMode((*mode).to_string()));
+            }
+        }
+    }
+
     unsafe extern "system" fn static_wnd_proc(
         hwnd: HWND,
         message: u32,
@@ -737,7 +880,13 @@ impl FloatingBarWindow {
             }
             WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
             WM_NCHITTEST => HTCLIENT as LRESULT,
+            WM_LBUTTONDBLCLK => {
+                self.cancel_pending_click();
+                config::open_settings_app();
+                0
+            }
             WM_LBUTTONDOWN => {
+                self.cancel_pending_click();
                 let mut cursor = POINT { x: 0, y: 0 };
                 let mut rect = RECT {
                     left: 0,
@@ -788,9 +937,41 @@ impl FloatingBarWindow {
                     if self.drag_moved {
                         self.save_position();
                         self.drag_moved = false;
+                    } else {
+                        let x = (lparam & 0xFFFF) as i16 as i32;
+                        let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                        if let Some(target) = self.hit_test(x, y) {
+                            self.pending_click = Some(target);
+                            let delay = GetDoubleClickTime().clamp(200, 1000);
+                            SetTimer(self.hwnd, CLICK_TIMER_ID, delay, None);
+                            self.click_timer_active = true;
+                        }
                     }
                 }
                 0
+            }
+            WM_TIMER => {
+                if wparam == CLICK_TIMER_ID {
+                    if self.click_timer_active {
+                        KillTimer(self.hwnd, CLICK_TIMER_ID);
+                        self.click_timer_active = false;
+                    }
+                    match self.pending_click.take() {
+                        Some(ClickTarget::Mode) => {
+                            self.emit_action(FloatingBarAction::ToggleEnglish);
+                        }
+                        Some(ClickTarget::Script) => {
+                            self.show_script_menu();
+                        }
+                        Some(ClickTarget::Voice) => {
+                            self.emit_action(FloatingBarAction::ToggleVoice);
+                        }
+                        None => {}
+                    }
+                    0
+                } else {
+                    DefWindowProcW(self.hwnd, message, wparam, lparam)
+                }
             }
             WM_CAPTURECHANGED => {
                 if self.dragging {
