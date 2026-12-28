@@ -565,6 +565,11 @@ class LocalSpeechRecognizer(private val context: Context) {
                         debug = false
                         provider = "cpu"
                         modelType = "zipformer"
+                        // sherpa-onnx calls exit(-1) while parsing hotwords when
+                        // modeling_unit is empty (the Kotlin default), which
+                        // kills the IME process on startup. Use character-level
+                        // units so the native parser never aborts.
+                        modelingUnit = "cjkchar"
                     }
                     // Contextual biasing requires modified_beam_search.
                     decodingMethod = "modified_beam_search"
