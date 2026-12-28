@@ -46,12 +46,38 @@ class CandidateGridView(context: Context) : View(context) {
     private val touchSlop = 8f * density
 
     private var source: List<String> = emptyList()
+    private var sourceVersion = 0L
     private var startIndex = 0
     private var itemCount = 0
     private var columns = 4
     private var downX = 0f
     private var downY = 0f
     private var pressedIndex = -1
+
+    /** Pre-computed geometry and ellipsized label for one candidate cell. */
+    private class CachedCell {
+        var left = 0f
+        var top = 0f
+        var right = 0f
+        var bottom = 0f
+        var centerX = 0f
+        var baseline = 0f
+        var textSize = 0f
+        var label: String = ""
+    }
+
+    private data class PageCacheKey(
+        val version: Long,
+        val start: Int,
+        val count: Int,
+        val columns: Int,
+        val width: Int,
+        val smallSize: Float,
+        val longSize: Float,
+    )
+
+    private var cacheKey: PageCacheKey? = null
+    private var cachedCells: Array<CachedCell> = emptyArray()
 
     init {
         isClickable = true
@@ -61,13 +87,29 @@ class CandidateGridView(context: Context) : View(context) {
     }
 
     fun setPage(candidates: List<String>, start: Int, count: Int, columns: Int) {
-        source = candidates
+        if (candidates !== source) {
+            source = candidates
+            sourceVersion++
+        }
+        val newCount = count.coerceAtLeast(0)
+        val newColumns = columns.coerceAtLeast(1)
+        val sizeChanged = newCount != itemCount || newColumns != this.columns
         startIndex = start
-        itemCount = count.coerceAtLeast(0)
-        this.columns = columns.coerceAtLeast(1)
+        itemCount = newCount
+        this.columns = newColumns
         pressedIndex = -1
-        requestLayout()
+        // The grid's measured height only depends on itemCount and columns, so
+        // paging within one page size does not need a parent layout pass.
+        if (sizeChanged) requestLayout()
         invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw || h != oldh) {
+            cacheKey = null
+            cachedCells = emptyArray()
+        }
     }
 
     /** Number of rows that fit completely inside the given viewport height. */
@@ -105,6 +147,51 @@ class CandidateGridView(context: Context) : View(context) {
         return if (index in 0 until itemCount) index else -1
     }
 
+    private fun ensureCells(): Array<CachedCell> {
+        val key = PageCacheKey(
+            version = sourceVersion,
+            start = startIndex,
+            count = itemCount,
+            columns = columns,
+            width = width,
+            smallSize = smallSize,
+            longSize = longSize,
+        )
+        if (key == cacheKey && cachedCells.size == itemCount) return cachedCells
+        val cells = Array(itemCount) { CachedCell() }
+        val step = columnWidth()
+        val insetH = 8f * density
+        for (index in 0 until itemCount) {
+            val cell = cells[index]
+            val row = index / columns
+            val column = index % columns
+            val left = column * step + cellGap
+            val top = topInset + row * rowHeight + cellGap
+            val right = (column + 1) * step - cellGap
+            val bottom = top + cellHeight
+            cell.left = left
+            cell.top = top
+            cell.right = right
+            cell.bottom = bottom
+            cell.centerX = (left + right) / 2f
+
+            val text = source[startIndex + index]
+            val size = if (text.length <= 2) smallSize else longSize
+            textPaint.textSize = size
+            cell.textSize = size
+            val available = right - left - insetH
+            cell.label = if (textPaint.measureText(text) > available) {
+                TextUtils.ellipsize(text, textPaint, available, TextUtils.TruncateAt.END).toString()
+            } else {
+                text
+            }
+            cell.baseline = (top + bottom) / 2f - (textPaint.ascent() + textPaint.descent()) / 2f
+        }
+        cacheKey = key
+        cachedCells = cells
+        return cells
+    }
+
     override fun onDraw(canvas: Canvas) {
         if (itemCount == 0) return
         val defaultText = palette.candidateText
@@ -112,35 +199,23 @@ class CandidateGridView(context: Context) : View(context) {
         val defaultBg = palette.key
         val firstBg = palette.accentSoft
         val pressedBg = palette.pressed
-        val step = columnWidth()
         val radius = cellRadius
+        val cells = ensureCells()
+        val pressed = pressedIndex
         for (index in 0 until itemCount) {
-            val row = index / columns
-            val column = index % columns
-            val left = column * step + cellGap
-            val top = topInset + row * rowHeight + cellGap
-            val right = (column + 1) * step - cellGap
-            val bottom = top + cellHeight
+            val cell = cells[index]
             val selected = startIndex + index == 0
             backgroundPaint.color = when {
-                pressedIndex == index -> pressedBg
+                pressed == index -> pressedBg
                 selected -> firstBg
                 else -> defaultBg
             }
-            rect.set(left, top, right, bottom)
+            rect.set(cell.left, cell.top, cell.right, cell.bottom)
             canvas.drawRoundRect(rect, radius, radius, backgroundPaint)
 
-            val text = source[startIndex + index]
-            val size = if (text.length <= 2) smallSize else longSize
-            textPaint.textSize = size
+            textPaint.textSize = cell.textSize
             textPaint.color = if (selected) firstText else defaultText
-            var label = text
-            val available = right - left - 8f * density
-            if (textPaint.measureText(text) > available) {
-                label = TextUtils.ellipsize(text, textPaint, available, TextUtils.TruncateAt.END).toString()
-            }
-            val baseline = (top + bottom) / 2f - (textPaint.ascent() + textPaint.descent()) / 2f
-            canvas.drawText(label, (left + right) / 2f, baseline, textPaint)
+            canvas.drawText(cell.label, cell.centerX, cell.baseline, textPaint)
         }
     }
 

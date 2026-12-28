@@ -12,13 +12,6 @@
 
 ### 第二阶段：Android 端首字响应与内存/绘制优化
 
-- [ ] **T-PERF-06：展开候选面板分页测量缓存**
-  - **目标文件**：`app/src/main/java/com/conime/ime/keyboard/CandidateGridView.kt`
-  - **执行内容**：
-    1. 引入页级绘制缓存结构，按 `(候选列表版本, 页码, 列数, 字体大小)` 缓存当前页每个格子的裁剪后文本（`ellipsize` 结果）与绘制 X 偏移量。
-    2. 在 `onDraw` 中直接复用缓存绘制，仅在数据源更新、翻页或视图尺寸变化时失效重建。
-  - **验收标准**：`BenchmarkActivity` 中展开候选面板 100 次渲染总耗时从 `384 ms` 降至 `120 ms` 以内。
-
 - [ ] **T-PERF-07：常用键盘布局 Slot 与 Drawable 缓存**
   - **目标文件**：`app/src/main/java/com/conime/ime/keyboard/KeyboardView.kt`、`KeyLayouts.kt`
   - **执行内容**：

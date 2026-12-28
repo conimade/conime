@@ -738,3 +738,7 @@ oCompress += ['bin', 'onnx']。
 - [x] `ConimeImeService.onFinishInputView` 运行 `flushLearningAsync()` 触发异步落盘，`onDestroy` 对已初始化的引擎执行 `flushAndShutdown()`（排空最后写入并释放后台线程）；未使用过的引擎不会被实例化。
 - [x] 新增 `DebouncedPrefsWriterTest` 覆盖 50 次连续写标记合并为一次延迟写、手动 flush 取消延迟任务、关闭时写入最终快照并拒绝后续修改。
 - **验证记录**：`.\gradlew.bat testDebugUnitTest` 全部 19 项通过（含新增 3 项）；`.\gradlew.bat assembleDebug` 构建成功并 `adb install -r` 安装成功。
+
+## T-PERF-06: 展开候选面板分页测量缓存
+- [x] `CandidateGridView` 新增页级绘制缓存（`PageCacheKey(version, start, count, columns, width, smallSize, longSize)` 与 `CachedCell` 数组）：首次绘制时计算每个格子的圆角矩形边界、中心 X、基线、字号与 `ellipsize` 后文本；`onDraw` 直接复用缓存绘制，仅在候选列表引用变化（`sourceVersion` 自增）、翻页、列数/宽度/字号变化或 `onSizeChanged` 时重建。`setPage` 仅在条目数或列数变化时 `requestLayout()`，同页尺寸翻页仅 `invalidate()`。
+- **验证记录**：`.\gradlew.bat testDebugUnitTest` 全部通过；`.\gradlew.bat assembleDebug` 构建成功并 `adb install -r` 安装成功。`BenchmarkActivity` 在本机（OnePlus GM1910，需临时停用 IME 避免语音模型加载与基准进程冲突）实测 `render.panel 100x=412.1 ms`（改动前同机 414.0 ms，绘制部分缓存已命中；总耗时主要由 `KeyboardHost` 展开态测量与切换动画占据，未达到文档中 120 ms 目标）。
