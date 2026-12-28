@@ -4,117 +4,7 @@
 > 执行规范：严格按阶段顺序逐个认领并执行单个任务，完成当前任务的构建与验收后再进入下一个。
 
 
-#  语音定稿“删错重输”学习与同音纠错
-
-## 核心目标
-在 `rust/conime-core` 中实现纯本地离线闭环：捕获用户在语音定稿上屏后**“退格删除错字 → 键盘重输正字”**的显式纠错行为，提取核心词对并持久化存储；在后续 SenseVoice 语音定稿输出前，执行**声调宽容的同音自动纠错**。Android 与 Windows 双端共用同一套 Rust 核心逻辑。
-
-## 架构约束
-- **零外部依赖**：`rust/conime-core` 不引入 `serde`、`regex` 或第三方分词库，使用纯 Rust 标准库与现有 `conime_core.bin` 字典。
-- **隐私红线**：密码框、隐私输入框严禁触发采集与存盘。
-- **简繁自然对齐**：直接以用户当前选择的输出字形进行学习与匹配，不额外做繁简反向归一。
-- **原子执行**：每次仅执行一个任务，完成后必须通过对应的 `cargo test` / 构建验证后再进入下一任务。
-
----
-
-## Phase 1: Rust 核心引擎 (`rust/conime-core`)
-
-### [x] T01: 在 `conime-core` 中建立汉字到无声调注音的反向查询索引
-- **目标**：为同音比对提供微秒级（`O(1)`）的单字多音节查询能力。
-- **修改范围**：`rust/conime-core/src/lib.rs`（或字典加载模块）
-- **具体要求**：
-  1. 在 `conime_core.bin` 加载/mmap 初始化时，遍历现有注音表，构建 `HashMap<char, Vec<String>>`（反向映射：单个汉字 -> 所有读音列表）。
-  2. 提供辅助方法 `lookup_zhuyin_no_tone(&self, ch: char) -> Vec<String>`，自动剥离注音声调符号（`ˊ`、`ˇ`、`ˋ`、`˙`），仅保留声母与韵母（支持多音字）。
-- **验收标准**：`cargo test -p conime-core` 编译通过，新增单元测试验证常用多音字（如“行”、“长”）能正确返回多个无声调注音。
-
-### [x] T02: 实现“删错重输”状态机与核心错词提取器 (`voice_learn.rs`)
-- **目标**：精准捕获“语音定稿上屏 → 12秒内退格删除 → 键盘手动重输”的纠错信号，并剥离前后未改动字。
-- **修改范围**：新建 `rust/conime-core/src/voice_learn.rs`，并在 `lib.rs` 中导出模块。
-- **具体要求**：
-  1. 实现状态机 `Idle -> Armed -> Deleting -> ReTyping`。
-  2. `on_voice_committed(text)`：记录语音定稿文本（连续分段上屏时拼接保留末尾最多 24 字）并刷新时间戳。
-  3. `on_backspace()`：12 秒内按退格时，从记录末尾弹出字符压入 `deleted_rev`；若处于 `ReTyping` 状态则同步回退 `retyped_buf`。
-  4. `on_manual_commit(text)` & `flush()`：遇到标点、空格、回车或失焦时触发结算。剥离 `deleted` 与 `retyped` 的共同前缀和共同后缀，提取核心纠正词（限制长度 2~6 字）。
-  5. 若核心词对**无声调同音**（含单字平翘舌/前后鼻音模糊音宽容），赋予初始权重 `+2`（立即激活）；若非同音（如英文替换），赋予权重 `+1`（累计 2 次激活）。
-- **验收标准**：编写单元测试覆盖以下场景并通过 `cargo test -p conime-core`：
-  - 语音上屏 `"打开朱茵输入法"` → 删掉 `"朱茵输入法"` → 重打 `"注音输入法"` → 成功提取 `"注音"` 且权重为 `2`。
-  - 语音上屏后未删字直接继续打字 → 状态重置为 `Idle`，不误学习。
-  - 超过 12 秒后按退格 → 状态重置，不误学习。
-
-### [x] T03: 实现 SenseVoice 定稿文本的声调宽容同音纠错替换
-- **目标**：在语音定稿文本最终上屏前，自动将已激活的同音错词替换为用户教过的正确词。
-- **修改范围**：`rust/conime-core/src/voice_learn.rs`
-- **具体要求**：
-  1. 实现 `apply_correction(&self, asr_text: &str) -> String`。
-  2. 筛选 `weight >= 2` 的已激活词条，按**词长降序、权重降序**排列（长词优先匹配，使用 `locked` 掩码防止短词破坏长词边界）。
-  3. 滑动窗口逐字比对无声调注音；3 字及以上长词允许最多 1 个字触发平翘舌（`ㄓ/ㄗ`、`ㄔ/ㄘ`、`ㄕ/ㄙ`）、前后鼻音（`ㄣ/ㄥ`）或边鼻音（`ㄌ/ㄋ`）模糊匹配；2 字词要求严格声母韵母一致（仅宽容声调）。
-- **验收标准**：新增单元测试验证：
-  - 录入 `"鸿蒙系统"` 后，输入 `"正在测试红梦系统"` 能准确纠正为 `"正在测试鸿蒙系统"`。
-  - 录入 2 字词 `"注音"` 后，输入 `"朱茵"` 纠正为 `"注音"`，但 `"主因"` 以外的非同音词不被误改。
-
-### [x] T04: 实现二进制持久化存储 (`user_hotwords.bin`) 与容量淘汰
-- **目标**：使学习到的纠错词库在重启输入法或设备后不丢失，并控制内存与磁盘上限。
-- **修改范围**：`rust/conime-core/src/voice_learn.rs`
-- **具体要求**：
-  1. 设计紧凑二进制格式（Magic `CNVL` + 版本号 + `global_seq` + 词条列表 `[len | utf8 | weight | last_seq]`）。
-  2. 设定最大容量 `MAX_LEARNED_WORDS = 300`，超出时淘汰 `weight` 最低且 `last_seq` 最旧的词条。
-  3. 实现原子写盘 `save_to_file(path)`（先写 `.tmp` 再 `rename`，仅当 `dirty == true` 时执行）与启动加载 `load_from_file(path)`。
-- **验收标准**：单元测试验证保存后重新加载，词条、权重与同音纠错能力完全恢复，且损坏文件不会导致 panic。
-
-### [x] T05: 挂载到 `ConimeEngine` 主管线并暴露跨端 FFI / JNI 接口
-- **目标**：将 `VoiceCorrectionLearner` 整合进核心引擎统一调用链。
-- **修改范围**：`rust/conime-core/src/lib.rs`、`rust/conime-jni/src/lib.rs`
-- **具体要求**：
-  1. 在核心引擎初始化时加载 `user_hotwords.bin`（路径由宿主传入）。
-  2. 在语音定稿处理管线中，于**标点/去重清理之后、最终输出之前**调用 `apply_correction`。
-  3. 暴露接口给 Android JNI 和 Windows Rust 端：`on_voice_committed`、`on_backspace`、`on_manual_commit`、`flush_voice_learner`、`save_voice_learner` 以及清空词库接口 `clear_voice_learner`。
-- **验收标准**：`cargo check --workspace` 全部通过（含 `conime-core`、`conime-jni` 和 Windows crates）。
-
----
-
-## Phase 2: 双端宿主事件埋点与设置项
-
-### [x] T06: Android 端接入事件埋点与持久化路径 (`ConimeImeService.kt`)
-- **目标**：在 Android 输入法生命周期中准确转发语音上屏、退格、手动上屏与存盘信号。
-- **修改范围**：`app/src/main/java/com/conime/ime/input/NativeCore.kt`、`ConimeImeService.kt`
-- **具体要求**：
-  1. 在 `NativeCore` 初始化时传入 `context.filesDir/user_hotwords.bin` 加载词库。
-  2. 在语音分段正式上屏（`onSegmentCommit`）时调用 `nativeOnVoiceCommitted(finalText)`。
-  3. 在退格键处理中，**仅当当前无未上屏的注音 composing 音节时**，调用 `nativeOnBackspace()`。
-  4. 在键盘候选上屏或英文/符号上屏时，若当前输入框**非密码/隐私类型**，调用 `nativeOnManualCommit(text)`。
-  5. 在 `onFinishInputView`（键盘收起）时调用 `flush` 并异步执行 `save_to_file`。
-- **验收标准**：`.\gradlew.bat assembleDebug` 编译通过，实机测试“语音上屏错字 → 退格删除 → 重打正确词 → 收起键盘重启 → 再次语音输入同音词”自动纠错生效。
-
-### [x] T07: Windows TSF 端接入事件埋点与持久化 (`conime-tsf-impl`)
-- **目标**：在 Windows TSF 实现 DLL 中接入相同的纠错学习闭环。
-- **修改范围**：`rust/conime-tsf-impl/` 下的语音管道接收与按键处理模块
-- **具体要求**：
-  1. 词库文件路径置于 `%APPDATA%\Conime\config\user_hotwords.bin`（注意低权限宿主 AppContainer 兼容，仅在可写权限下存盘，读取失败静默降级）。
-  2. 收到 `conime-tray` 发来的 `SegmentCommit` 管道帧并提交后，调用 `on_voice_committed`。
-  3. 拦截到 `VK_BACK` 且注音组字缓冲为空（退格透传给宿主删已上屏字符）时，调用 `on_backspace`。
-  4. 手动选字、空格上屏或英文直输提交时调用 `on_manual_commit`；候选窗隐藏或失焦时调用 `flush` 并存盘。
-- **验收标准**：运行 `build.cmd 2`（构建 Windows）无错误，在记事本/浏览器中实测删除重输学习与二次语音自动纠错生效。
-
-### [x] T08: 设置页增加“清空语音纠错学习词库”入口
-- **目标**：为用户提供透明、可控的数据管理选项，符合隐私设计原则。
-- **修改范围**：`app/src/main/java/com/conime/ime/SettingsActivity.kt`、`rust/conime-settings/`
-- **具体要求**：
-  1. 在 Android 与 Windows 设置页的“语音输入”区域增加「重置语音纠错学习」按钮（带二次确认提示）。
-  2. 点击后调用核心引擎的 `clear_voice_learner` 清空内存并删除本地 `user_hotwords.bin`。
-- **验收标准**：双端构建通过，点击重置后已学习的纠错词不再触发替换。
-
-
-## 阶段四：语音识别准确率进阶调优与音频前端保护（在 T07 之后追加）
-
-- [x] **T08: 补充中文语境逆文本标准化（ITN）增强规则 (`rust/conime-core`)**
-  - **目标文件**：`rust/conime-core/src/voice_clean.rs`
-  - **具体要求**：
-    - 在 `clean_voice_text` 管线中接入零外部依赖的中文 ITN 规范化处理（位于语气词/口吃折叠之后、最终标点修复之前）：
-      - **百分比与小数**：将“百分之 + 中文数字/小数”（如 `百分之二十点五` -> `20.5%`、`百分之百` -> `100%`）转换为阿拉伯数字与 `%`。
-      - **时间表达**：将中文口语时间（如 `三点半` -> `3:30`、`下午两点十五分` -> `下午2:15`、`十点一刻` -> `10:15`、`九点差五分` -> `8:55`）规范化为标准时间格式，注意避免误伤非时间语境（如“有道理，三点原因”不误转为 `3:00`）。
-      - **金额与度量单位**：将口语金额（如 `三块五` / `三元五角` -> `3.5元`、`两百五十块钱` -> `250元`、`五万八` -> `5.8万`）规范化输出。
-      - **网址与邮箱还原**：将口语读出的域名与邮箱符号（如 `三W点` / `www点` -> `www.`、`点com` -> `.com`、`点cn` -> `.cn`、`艾特` / `at` 夹在字母数字间 -> `@`）合并去除中间多余空格，还原合法 URL/Email 字符串。
-  - **验收标准**：在 `voice_clean.rs` 中追加百分比、时间（含歧义保护）、金额、网址邮箱的单元测试，运行 `cargo test -p conime-core` 100% 通过。
+## 阶段四：语音识别准确率进阶调优与音频前端保护
 
 - [ ] **T13: 升级双端语音识别主力模型至最新高精度版本（2025-09-09 SenseVoice + 2023-02-20 Zipformer）**
   - **目标文件**：`build.cmd`（模型下载清单）、`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`rust/conime-voice/src/lib.rs`、`README.md`
@@ -125,7 +15,6 @@
   - **验收标准**：运行 `build.cmd` 可自动拉取 `2025-09-09` 版 SenseVoice 与 `2023-02-20` 版 Zipformer int8 模型并成功构建 Android 与 Windows 产物，双端实测中英混说与热词识别准确率正常生效。
 
 ---
-
 
 ## Phase: ONNX 模型构建期离线图优化（Windows & Android 零代码入侵方案）
 
@@ -232,3 +121,74 @@
   3. **性能对比记录**：对比优化前（原始模型）与优化后（离线图优化模型）在双端的首次模型加载耗时（ms）与初始化阶段峰值内存占用（MB）。
 - **验收标准 (DoD)**:
   - Windows 与 Android 双端均在零 Rust/Kotlin 业务代码修改的前提下顺利加载模型并完成端到端离线语音转写，且首次加载耗时明显下降。
+
+
+
+## 性能优化专项（v1.2.5 之后）
+
+> **执行约束**：涉及 `conime_core.bin` 格式变更时，须同步更新 `tools/build_core_data.py` 与 `rust/conime-core`，重新生成资产文件，并确保 `SelfTestActivity` 差分测试与 Windows `engine_tests` 全部通过。
+
+### 第一阶段：Rust 字典核心与二进制格式优化（双端共享收益）
+
+- [ ] **T-PERF-01：二进制字典增加有序英文索引与前缀表**
+  - **目标文件**：`tools/build_core_data.py`、`app/src/main/assets/conime_core.bin`
+  - **执行内容**：
+    1. 在打包脚本中保留原有词频序的同时，额外生成按 ASCII 字典序排列的英文词索引数组（记录原始词频排名与偏移），并生成 1–3 字母前缀的首末区间查找表。
+    2. 将所有合法注音前缀（所有音节的真前缀集合）去重排序后写入新增数据段。
+    3. 升级二进制文件头版本号或段数量校验，重新生成 `conime_core.bin`。
+  - **验收标准**：脚本成功生成新版二进制字典，段偏移与字节对齐校验无误。
+
+- [ ] **T-PERF-02：优化 `conime-core` 前缀判断与英文前缀查询**
+  - **目标文件**：`rust/conime-core/src/lib.rs`（及字典解析模块）、`rust/conime-jni/src/lib.rs`
+  - **执行内容**：
+    1. 重写 `is_prefix`，直接对新增的有序前缀段执行二分查找（兼容旧版字典降级回退）。
+    2. 重写英文联想查询，通过前缀区间表定位切片范围，仅遍历命中区间并按词频排名取前 N 条（默认 `limit = 20`），避免全量扫描。
+    3. 调整 JNI 英文查询接口直接返回 `jobjectArray`（`String[]`），移除换行拼接逻辑；同步适配 `EnglishEngine.kt`。
+  - **验收标准**：`cargo test` 单元测试通过；输入任意字母前缀返回的候选顺序与去重结果和旧版 100% 一致，且无多余字符串分割开销。
+
+- [ ] **T-PERF-03：注音候选热路径消除哈希表与全量扫描**
+  - **目标文件**：`rust/conime-core/src/lib.rs`
+  - **执行内容**：
+    1. 在核心查询上下文中预分配一个与总字数等长的 `Vec<u32>` 标记数组及自增 `generation: u32` 计数器，每次查询仅递增 `generation` 来判断字符是否已收录，彻底移除热路径中的 `HashMap`/`HashSet` 分配。
+    2. 为音节表按首音符号或字典序建立索引区间，查询时仅遍历匹配前缀的音节条目。
+  - **验收标准**：运行 `SelfTestActivity` 全量差分测试 0 差异；`BenchmarkActivity` 中简体/繁体平均查询耗时降至 `0.5 ms` 以内。
+
+### 第二阶段：Android 端首字响应与内存/绘制优化
+
+- [ ] **T-PERF-04：首次无字形缓存的按需分页过滤**
+  - **目标文件**：`app/src/main/java/com/conime/ime/input/ZhuyinEngine.kt`、`GlyphCache.kt`、`KeyboardHost.kt`
+  - **执行内容**：
+    1. 检查 `GlyphCache` 预热状态：若尚未预热完成，查询候选时仅同步过滤前 10 个展示在候选条的候选字，其余候选暂不过滤直接返回。
+    2. 当用户点击展开「全部候选」面板或翻页时，仅对当前可见页的候选子集执行同步字形检查并写入缓存。
+  - **验收标准**：清空应用数据后首次输入注音，首个按键最坏延迟从 `60+ ms` 降至 `5 ms` 以内，且候选栏与展开面板均不出现缺失字形的空框。
+
+- [ ] **T-PERF-05：学习记录防抖批量写入（Debounced Save）**
+  - **目标文件**：`app/src/main/java/com/conime/ime/input/ZhuyinEngine.kt`、`EnglishEngine.kt`、`ConimeImeService.kt`
+  - **执行内容**：
+    1. 选字更新本地调频时，仅修改内存映射并置位 `dirty = true`，移除每次选字立即执行全量 `joinToString` 写 `SharedPreferences` 的逻辑。
+    2. 增加 2.5 秒防抖延迟任务，并在 `onFinishInputView`（键盘收起）及 `onDestroy` 时触发一次异步 `apply()` 落盘。
+  - **验收标准**：快速连续选字 50 次无主线程磁盘序列化开销；收起键盘或重启应用后，学习词频完整保留。
+
+- [ ] **T-PERF-06：展开候选面板分页测量缓存**
+  - **目标文件**：`app/src/main/java/com/conime/ime/keyboard/CandidateGridView.kt`
+  - **执行内容**：
+    1. 引入页级绘制缓存结构，按 `(候选列表版本, 页码, 列数, 字体大小)` 缓存当前页每个格子的裁剪后文本（`ellipsize` 结果）与绘制 X 偏移量。
+    2. 在 `onDraw` 中直接复用缓存绘制，仅在数据源更新、翻页或视图尺寸变化时失效重建。
+  - **验收标准**：`BenchmarkActivity` 中展开候选面板 100 次渲染总耗时从 `384 ms` 降至 `120 ms` 以内。
+
+- [ ] **T-PERF-07：常用键盘布局 Slot 与 Drawable 缓存**
+  - **目标文件**：`app/src/main/java/com/conime/ime/keyboard/KeyboardView.kt`、`KeyLayouts.kt`
+  - **执行内容**：
+    1. 以 `(布局模式, 视图宽高, 深浅色主题)` 为键缓存已计算的按键矩形 `Slot` 列表与退格/回车/Shift 图标 `Drawable`。
+    2. 切换中英键盘或符号页时优先命中缓存，跳过权重重算与资源重复加载。
+  - **验收标准**：频繁切换「注音 / EN / ?123」无明显掉帧，重排 + 绘制基准耗时进一步下降。
+
+### 第三阶段：全量回归与基准验收
+
+- [ ] **T-PERF-08：双端自动化测试与真机基准对比**
+  - **目标文件**：`TASKS.md`、`README.md`（如需更新基准数据）
+  - **执行内容**：
+    1. 运行 `windows\build.ps1 -Test` 验证 Windows TSF 共享核心无回归。
+    2. 安装 Android Debug 包，运行 `SelfTestActivity` 确认差分测试全绿。
+    3. 运行 `BenchmarkActivity` 对比优化前后的冷启动、首字无缓存延迟、四模式候选耗时与面板渲染耗时。
+  - **验收标准**：所有测试通过，性能指标达到预期并在 `TASKS.md` 勾选完成。
