@@ -537,3 +537,27 @@
     1. 更新语音输入章节描述，注明已支持「VAD 自然停顿 + 10 秒滑窗自动分段上屏」，消除长语音识别延迟。
     2. 在 `CHANGELOG.md` 中记录本次架构改进详情。
   - **验收标准**：文档描述与实际代码行为 100% 一致。
+
+---
+
+## 语音识别准确率进阶调优与音频前端保护（归档于 2026-12-29）
+
+- [x] **T09: 集成 Silero VAD 与前后各 300ms 防吞字环形缓冲区（Android 端）**
+  - **目标文件**：`app/src/main/assets/sherpa/silero_vad.onnx`、`app/src/main/java/com/conime/ime/voice/LocalSpeechRecognizer.kt`、`app/src/main/java/com/conime/ime/voice/VoiceInputController.kt`
+  - **具体要求**：
+    - 引入 `silero_vad.onnx`（约 1.8 MB）至 `app/src/main/assets/sherpa/` 并配置 `SileroVadModelConfig`（16kHz, `windowSize = 512`, `threshold = 0.5f`, `minSilenceDuration = 0.5f`, `minSpeechDuration = 0.2f`）。
+    - **前 300ms 环形缓冲（Pre-roll）**：仅在键盘展开且语音开关开启时维持定长 `4800` 采样点（300ms @ 16kHz）的环形缓冲区；键盘收起时立即停止采集并清空缓冲以保障隐私与功耗；按下空格瞬间导出全部 300ms 历史音频拼入流式与定稿输入开头。
+    - **后 300ms 尾音补采（Post-roll）**：松开空格瞬间 UI 立即切换为「识别中…」，后台录音线程继续采集 `300ms` 尾音后再停止并触发定稿；若总按住时长低于 `250ms`（误触轻点），直接丢弃不触发识别。
+    - **VAD 有效人声切片**：定稿推理前先通过 `Vad` 提取有效人声片段（`SpeechSegment`）拼接后送入 SenseVoice；若未检测到有效人声，直接返回空结果触发「没有听清，请再说一次」，杜绝纯噪音幻觉乱码。
+  - **验收标准**：快速按下空格即刻说话不吞首字、说完立即松开不吞尾音；纯环境底噪下按住空格不会误上屏幻觉文字。
+  - **归档验证**：`LocalSpeechRecognizer.kt` 已配置 Silero VAD 模型参数、300ms pre-roll/post-roll 环形缓冲、`MIN_HOLD_MS = 250ms` 误触丢弃及 `extractSpeech()` 有效人声切片；`VoiceInputController` 在语音开关/键盘状态变化时启停 pre-roll；模型资产已纳入构建脚本校验。
+
+- [x] **T10: 集成 Silero VAD 与前后各 300ms 防吞字环形缓冲区（Windows 端 `rust/conime-voice`）**
+  - **目标文件**：`rust/conime-voice/src/audio_frontend.rs`、`rust/conime-voice/src/lib.rs`、`windows/package_msi.ps1`
+  - **具体要求**：
+    - 在 `conime-voice` 中实现四阶段音频捕获状态机 `VoiceCapturePipeline`（`PreRolling` -> `Recording` -> `PostRolling` -> `PreRolling`）：
+      - **Pre-roll（前 300ms）**：输入法处于激活上下文且开启语音时在后台维护 `4800` 采样点定长环形缓冲；失焦切出立即停止采集并清空缓冲；按下热键瞬间导出全部历史样本拼入开头。
+      - **Post-roll（后 300ms）**：收到 `StopVoice` 后继续补采 `4800` 采样点尾音再结束本轮采集；按住总时长 `< 250ms` 视为误触直接丢弃。
+    - 绑定 `sherpa-onnx` C-API 的 `SherpaOnnxVoiceActivityDetector` 加载 `silero_vad.onnx`，定稿前过滤纯底噪并同步更新 Windows 打包脚本复制该模型文件。
+  - **验收标准**：编写 `audio_frontend.rs` 单元测试验证 `4800` 采样点环形溢出、前后拼接完整性与 `< 250ms` 误触丢弃逻辑，`cargo test -p conime-voice` 全部通过。
+  - **归档验证**：`audio_frontend.rs` 已实现 `VoiceCapturePipeline`、`PRE_ROLL_SAMPLES/POST_ROLL_SAMPLES = 4800`、`MIN_HOLD_SAMPLES = 4000`（250ms）与 `extract_speech_segments`；`engine.rs` 接入管道与 Silero VAD；Windows 打包脚本已包含 `silero_vad.onnx`；`cargo test -p conime-voice --lib` 23 项全部通过（含 pre-roll 溢出、前后拼接、250ms 误触丢弃测试）。
