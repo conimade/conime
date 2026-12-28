@@ -1,0 +1,5 @@
+# Build-time ONNX toolchain for scripts/optimize_onnx.py.
+# Keep these ranges in sync with the constants in scripts/optimize_onnx.py and
+# with the ONNX Runtime bundled in sherpa-onnx 2.0.4.
+onnx>=1.15.0,<1.18.0
+onnxruntime>=1.17.0,<1.20.0

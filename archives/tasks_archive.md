@@ -684,3 +684,7 @@
 
 ## T-OPT-01: ONNX 离线图优化核心脚本
 - [x] 创建 `scripts/optimize_onnx.py`：支持 `--input/--output/--target/--force`，windows=ORT_ENABLE_ALL、android=ORT_ENABLE_EXTENDED；metadata 完整性校验、临时 session 可加载性校验、SHA256+target+ort 版本 stamp 幂等跳过、`.tmp.onnx` 原子替换；`--help` 验证通过；通过 uv 安装 Python 3.12 + onnx 1.17.0 + onnxruntime 1.19.2，使用公开测试 ONNX 模型实测 windows/android 优化均以退出码 0 生成 `.onnx` 与 `.stamp`，二次执行输出 `[SKIP]`，`--force` 可重新优化，输出 metadata 完整保留。
+
+## T-OPT-02: 添加构建期 Python 依赖声明与版本对齐校验
+- [x] 新增 `scripts/requirements-build.txt`，锁定 `onnx>=1.15.0,<1.18.0`、`onnxruntime>=1.17.0,<1.20.0`（与 `sherpa-onnx` 2.0.4 内置 ONNX Runtime 对齐）；`scripts/optimize_onnx.py` 启动时打印 `onnx` / `onnxruntime` 版本与输入、优化后模型的带域名 `opset_import`，对依赖版本超出锁定范围、`ai.onnx` opset > 21 或存在实际 `com.microsoft` 算子/过高 contrib opset 输出明确 `[WARN]` 提示。
+- **验证记录**：用 uv 创建干净的 Python 3.12.16 虚拟环境，`python -m pip install -r scripts/requirements-build.txt` 成功安装（onnx 1.17.0、onnxruntime 1.19.2，退出码 0）；合成 Opset 17 + metadata 的 Identity 模型实测 windows/android 优化退出码 0、无正常路径 `[WARN]`、metadata 完整保留、二次执行 `[SKIP]`；通过函数级测试覆盖 onnx/onnxruntime 高低版本越界、Opset 22、`com.microsoft` 算子与 contrib opset 2 的 `[WARN]` 输出。

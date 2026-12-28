@@ -10,17 +10,6 @@
 
 ---
 
-### [ ] T-OPT-02: 添加构建期 Python 依赖声明与版本对齐校验
-- **前置依赖**: T-OPT-01
-- **目标文件**: `scripts/requirements-build.txt`、`scripts/optimize_onnx.py`
-- **实现要求**:
-  1. 创建 `scripts/requirements-build.txt`，锁定与 `sherpa-onnx` 2.0.4 兼容的 `onnx` 与 `onnxruntime` 版本范围（如 `onnx>=1.15.0,<1.18.0`、`onnxruntime>=1.17.0,<1.20.0`），确保导出的 Opset 与 Contrib Ops（如 `com.microsoft` 融合算子）能被 `sherpa-onnx` 内置 runtime 识别。
-  2. 在 `scripts/optimize_onnx.py` 启动时打印当前 `onnxruntime.__version__` 与模型的 `opset_import` 版本，并在版本超出锁定范围、Opset 过新或存在 `com.microsoft` 算子兼容性风险时输出明确 `[WARN]` 提示。
-- **验收标准 (DoD)**:
-  - `pip install -r scripts/requirements-build.txt` 可在纯净环境中顺利安装完成。
-  - 本机（仅 Python 3.14 时）可通过 uv 管理的 Python 3.12 环境正常安装并运行。
-
----
 
 ### [ ] T-OPT-03: 隔离原始模型与优化产物目录并更新 `.gitignore`
 - **前置依赖**: 无

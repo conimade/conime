@@ -29,6 +29,17 @@ except ImportError as exc:  # pragma: no cover - handled after argparse
     _IMPORT_ERROR = exc
 
 
+# Keep in sync with scripts/requirements-build.txt and with sherpa-onnx 2.0.4's
+# bundled ONNX Runtime.
+ONNX_MIN_VERSION = (1, 15, 0)
+ONNX_MAX_VERSION = (1, 18, 0)  # exclusive
+ORT_MIN_VERSION = (1, 17, 0)
+ORT_MAX_VERSION = (1, 20, 0)  # exclusive
+MAX_SUPPORTED_OPSET = 21
+MAX_CONTRIB_OPSET_VERSION = 1
+CONTRIB_DOMAIN = "com.microsoft"
+
+
 def require_deps() -> None:
     if _IMPORT_ERROR is not None:
         print(f"[ERROR] Missing build dependency: {_IMPORT_ERROR}", file=sys.stderr)
@@ -37,6 +48,54 @@ def require_deps() -> None:
             file=sys.stderr,
         )
         sys.exit(2)
+
+
+def _parse_version(version: str) -> tuple[int, int, int]:
+    parts: list[int] = []
+    for piece in str(version).split("."):
+        digits = ""
+        for ch in piece:
+            if not ch.isdigit():
+                break
+            digits += ch
+        if not digits:
+            break
+        parts.append(int(digits))
+    while len(parts) < 3:
+        parts.append(0)
+    return parts[0], parts[1], parts[2]
+
+
+def version_in_range(
+    version: str, minimum: tuple[int, int, int], maximum: tuple[int, int, int]
+) -> bool:
+    parsed = _parse_version(version)
+    return minimum <= parsed < maximum
+
+
+def format_version_range(
+    minimum: tuple[int, int, int], maximum: tuple[int, int, int]
+) -> str:
+    return f">={'.'.join(map(str, minimum))},<{'.'.join(map(str, maximum))}"
+
+
+def warn_dependency_versions() -> None:
+    onnx_version = getattr(onnx, "__version__", "unknown")
+    ort_version = getattr(ort, "__version__", "unknown")
+    if not version_in_range(onnx_version, ONNX_MIN_VERSION, ONNX_MAX_VERSION):
+        print(
+            f"[WARN] onnx {onnx_version} is outside the locked build range "
+            f"{format_version_range(ONNX_MIN_VERSION, ONNX_MAX_VERSION)} "
+            "(scripts/requirements-build.txt); exported graphs may not match "
+            "sherpa-onnx 2.0.4's bundled ONNX Runtime."
+        )
+    if not version_in_range(ort_version, ORT_MIN_VERSION, ORT_MAX_VERSION):
+        print(
+            f"[WARN] onnxruntime {ort_version} is outside the locked build range "
+            f"{format_version_range(ORT_MIN_VERSION, ORT_MAX_VERSION)} "
+            "(scripts/requirements-build.txt); optimized graphs may contain ops "
+            "unsupported by sherpa-onnx 2.0.4's bundled ONNX Runtime."
+        )
 
 
 def target_levels():
@@ -70,9 +129,59 @@ def metadata_props(path: Path) -> Dict[str, str]:
     return {kv.key: kv.value for kv in model.metadata_props}
 
 
-def opset_versions(path: Path) -> list[int]:
+def inspect_model(path: Path) -> tuple[list[tuple[str, int]], list[str]]:
     model = onnx.load(str(path), load_external_data=False)
-    return sorted({op.version for op in model.opset_import})
+    opsets = sorted(
+        (op.domain or "ai.onnx", int(op.version)) for op in model.opset_import
+    )
+    contrib_ops = sorted(
+        {node.op_type for node in model.graph.node if node.domain == CONTRIB_DOMAIN}
+    )
+    return opsets, contrib_ops
+
+
+def format_opset_imports(opsets: list[tuple[str, int]]) -> str:
+    return ", ".join(f"{domain}={version}" for domain, version in opsets)
+
+
+def warn_model_compatibility(
+    path: Path,
+    opsets: list[tuple[str, int]],
+    contrib_ops: list[str],
+    role: str,
+) -> None:
+    default_opset = max(
+        (version for domain, version in opsets if domain == "ai.onnx"), default=0
+    )
+    if default_opset > MAX_SUPPORTED_OPSET:
+        print(
+            f"[WARN] {role} {path}: ai.onnx opset {default_opset} is newer than "
+            f"the conservative safe opset {MAX_SUPPORTED_OPSET}; "
+            "sherpa-onnx 2.0.4's bundled ONNX Runtime may reject this model."
+        )
+
+    contrib_versions = sorted(
+        {version for domain, version in opsets if domain == CONTRIB_DOMAIN}
+    )
+    # ORT may serialize extra domain opset imports even when no contrib ops are
+    # used, so only warn on an actual contrib node or an unsupported contrib opset.
+    if not contrib_ops and not any(v > MAX_CONTRIB_OPSET_VERSION for v in contrib_versions):
+        return
+
+    contrib_opset = (
+        ",".join(str(v) for v in contrib_versions)
+        if contrib_versions
+        else "unspecified"
+    )
+    risk = ""
+    if any(v > MAX_CONTRIB_OPSET_VERSION for v in contrib_versions):
+        risk = f" (contrib opset > {MAX_CONTRIB_OPSET_VERSION})"
+    ops_text = ", ".join(contrib_ops) if contrib_ops else "none"
+    print(
+        f"[WARN] {role} {path}: {CONTRIB_DOMAIN} opset={contrib_opset}, "
+        f"ops=[{ops_text}]{risk}; verify these ops are supported by "
+        "sherpa-onnx 2.0.4's bundled ONNX Runtime, otherwise fall back to the raw model."
+    )
 
 
 def verify_metadata(src: Path, dst: Path) -> None:
@@ -154,16 +263,23 @@ def main(argv: list[str] | None = None) -> int:
     output_path = Path(args.output).resolve()
     stamp_path = output_path.with_name(output_path.name + ".stamp")
 
+    print(
+        f"[INFO] onnx {onnx.__version__} | onnxruntime {ort.__version__} | "
+        f"target={args.target}"
+    )
+    warn_dependency_versions()
+
     if not input_path.is_file():
         print(f"[ERROR] input model not found: {input_path}", file=sys.stderr)
         return 2
 
-    print(f"[INFO] onnxruntime {ort.__version__} | target={args.target}")
     try:
-        print(f"[INFO] opset_import={opset_versions(input_path)}")
+        opsets, contrib_ops = inspect_model(input_path)
     except Exception as exc:
         print(f"[ERROR] failed to read input ONNX model: {exc}", file=sys.stderr)
         return 2
+    print(f"[INFO] input opset_import={format_opset_imports(opsets)}")
+    warn_model_compatibility(input_path, opsets, contrib_ops, "input model")
 
     stamp = build_stamp(input_path, args.target)
     if (
@@ -179,6 +295,15 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"[ERROR] optimization failed for {input_path}: {exc}", file=sys.stderr)
         return 1
+
+    try:
+        out_opsets, out_contrib_ops = inspect_model(output_path)
+        print(f"[INFO] optimized opset_import={format_opset_imports(out_opsets)}")
+        warn_model_compatibility(
+            output_path, out_opsets, out_contrib_ops, "optimized model"
+        )
+    except Exception as exc:
+        print(f"[WARN] failed to inspect optimized model {output_path}: {exc}")
 
     try:
         tmp_stamp = stamp_path.with_name(stamp_path.name + ".tmp")
