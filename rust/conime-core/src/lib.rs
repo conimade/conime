@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub mod voice_clean;
@@ -144,6 +146,8 @@ pub struct Core<'a> {
     sections: [Section<'a>; SECTION_COUNT],
     ranks: OnceLock<RankTables>,
     zhuyin_index: OnceLock<HashMap<char, Vec<String>>>,
+    voice_learner: OnceLock<VoiceCorrectionLearner>,
+    voice_learner_path: Option<PathBuf>,
     learned: HashMap<Vec<u16>, Vec<u32>>,
     learning_enabled: bool,
     valid: bool,
@@ -155,6 +159,8 @@ impl<'a> Core<'a> {
             sections: [Section::default(); SECTION_COUNT],
             ranks: OnceLock::new(),
             zhuyin_index: OnceLock::new(),
+            voice_learner: OnceLock::new(),
+            voice_learner_path: None,
             learned: HashMap::new(),
             learning_enabled: true,
             valid: false,
@@ -819,6 +825,111 @@ impl<'a> Core<'a> {
         self.learning_enabled = enabled;
     }
 
+    fn ensure_voice_learner(&mut self) -> &mut VoiceCorrectionLearner {
+        if self.voice_learner.get().is_none() {
+            let lookup = self.zhuyin_index().clone();
+            let _ = self
+                .voice_learner
+                .set(VoiceCorrectionLearner::from_lookup(lookup));
+        }
+        self.voice_learner
+            .get_mut()
+            .expect("voice learner initialized above")
+    }
+
+    /// Initialize the voice correction learner and load `user_hotwords.bin`
+    /// from the host-provided path. Missing or corrupt files are tolerated.
+    pub fn load_voice_learner<P: AsRef<Path>>(&mut self, path: P) -> bool {
+        let path = path.as_ref().to_path_buf();
+        let loaded = self.ensure_voice_learner().load_from_file(&path);
+        self.voice_learner_path = Some(path);
+        loaded
+    }
+
+    /// Load an already constructed learner (used by tests and embedders that
+    /// keep the word list elsewhere).
+    pub fn install_voice_learner(&mut self, learner: VoiceCorrectionLearner) {
+        let _ = self.voice_learner.set(learner);
+    }
+
+    pub fn voice_learner_mut(&mut self) -> &mut VoiceCorrectionLearner {
+        self.ensure_voice_learner()
+    }
+
+    pub fn voice_learner(&self) -> Option<&VoiceCorrectionLearner> {
+        self.voice_learner.get()
+    }
+
+    pub fn on_voice_committed(&mut self, text: &str) {
+        self.ensure_voice_learner().on_voice_committed(text);
+    }
+
+    pub fn on_backspace(&mut self) {
+        self.ensure_voice_learner().on_backspace();
+    }
+
+    pub fn on_manual_commit(&mut self, text: &str) {
+        self.ensure_voice_learner().on_manual_commit(text);
+    }
+
+    pub fn flush_voice_learner(&mut self) {
+        if let Some(learner) = self.voice_learner.get_mut() {
+            learner.flush();
+        }
+    }
+
+    pub fn save_voice_learner(&mut self) -> bool {
+        let Some(path) = self.voice_learner_path.clone() else {
+            return false;
+        };
+        self.save_voice_learner_to(path)
+    }
+
+    pub fn save_voice_learner_to<P: AsRef<Path>>(&mut self, path: P) -> bool {
+        let path = path.as_ref().to_path_buf();
+        let saved = self.ensure_voice_learner().save_to_file(&path);
+        self.voice_learner_path = Some(path);
+        saved
+    }
+
+    /// Clear learned corrections from memory and delete the persisted file.
+    pub fn clear_voice_learner(&mut self) -> bool {
+        let learner = self.ensure_voice_learner();
+        learner.clear();
+        let mut removed = true;
+        if let Some(path) = self.voice_learner_path.clone() {
+            if let Err(error) = fs::remove_file(&path) {
+                removed = error.kind() == std::io::ErrorKind::NotFound;
+            }
+        }
+        removed
+    }
+
+    /// Apply learned tone-tolerant homophone corrections to finalized text.
+    pub fn apply_voice_correction(&self, text: &str) -> String {
+        match self.voice_learner.get() {
+            Some(learner) => learner.apply_correction(text),
+            None => text.to_string(),
+        }
+    }
+
+    /// Clean a finalized voice segment and then apply learned corrections,
+    /// matching the host finalization pipeline order.
+    pub fn clean_voice_segment_learned(
+        &self,
+        text: &str,
+        chinese: bool,
+        is_forced_cut: bool,
+    ) -> String {
+        let cleaned = clean_voice_segment(text, chinese, is_forced_cut);
+        self.apply_voice_correction(&cleaned)
+    }
+
+    pub fn clean_voice_text_learned(&self, text: &str, chinese: bool) -> String {
+        let cleaned = clean_voice_text(text, chinese);
+        self.apply_voice_correction(&cleaned)
+    }
+
     pub fn english(&self, prefix: &str, limit: i32) -> String {
         let mut out = String::new();
         if !self.valid || prefix.is_empty() || limit <= 0 {
@@ -950,5 +1061,36 @@ mod tests {
         assert!(chang.len() >= 2, "expected multiple readings for 长: {chang:?}");
         assert!(core.lookup_zhuyin_no_tone('音').iter().any(|value| value == "ㄧㄣ"));
         assert!(core.lookup_zhuyin_no_tone('😀').is_empty());
+    }
+
+    #[test]
+    fn core_voice_pipeline_learns_corrects_saves_and_clears() {
+        let (_data, mut core) = load_core();
+        let dir = std::env::temp_dir().join(format!(
+            "conime_core_voice_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("user_hotwords.bin");
+        assert!(!core.load_voice_learner(&path));
+        core.on_voice_committed("打开红梦输入法");
+        for _ in 0..5 {
+            core.on_backspace();
+        }
+        core.on_manual_commit("鸿蒙输入法");
+        core.flush_voice_learner();
+        assert!(core.save_voice_learner());
+        assert_eq!(core.clean_voice_segment_learned("打开红梦输入法", true, false), "打开鸿蒙输入法");
+
+        let (_data2, mut restored) = load_core();
+        assert!(restored.load_voice_learner(&path));
+        assert_eq!(restored.apply_voice_correction("打开红梦输入法"), "打开鸿蒙输入法");
+        assert!(restored.clear_voice_learner());
+        assert!(!path.exists());
+        assert_eq!(restored.apply_voice_correction("打开红梦输入法"), "打开红梦输入法");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

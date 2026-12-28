@@ -541,6 +541,16 @@ impl Engine {
             self.learned_path = Some(dir);
         }
         self.load_learned();
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            let mut path = PathBuf::from(app_data);
+            path.push("Conime");
+            path.push("config");
+            let _ = fs::create_dir_all(&path);
+            path.push("user_hotwords.bin");
+            if let Some(core) = self.mapped.as_mut().and_then(|m| m.core.as_mut()) {
+                core.load_voice_learner(&path);
+            }
+        }
         self.load_script_mode();
         self.load_symbol_width();
         self.initialized = true;
@@ -548,6 +558,7 @@ impl Engine {
     }
 
     pub fn shutdown(&mut self) {
+        let _ = self.save_voice_learner();
         self.invalidate_stream_query();
         self.stream_tx = None;
         self.stream_sink = None;
@@ -1992,5 +2003,58 @@ impl Engine {
 
     pub fn set_learning_enabled(&mut self, enabled: bool) {
         self.learning_enabled = enabled;
+    }
+
+    fn voice_core(&mut self) -> Option<&mut Core<'static>> {
+        self.mapped.as_mut().and_then(|mapped| mapped.core.as_mut())
+    }
+
+    pub fn on_voice_committed(&mut self, text: &str) {
+        if let Some(core) = self.voice_core() {
+            core.on_voice_committed(text);
+        }
+    }
+
+    pub fn on_backspace(&mut self) {
+        if let Some(core) = self.voice_core() {
+            core.on_backspace();
+        }
+    }
+
+    pub fn on_manual_commit(&mut self, text: &str) {
+        if let Some(core) = self.voice_core() {
+            core.on_manual_commit(text);
+        }
+    }
+
+    pub fn flush_voice_learner(&mut self) {
+        if let Some(core) = self.voice_core() {
+            core.flush_voice_learner();
+        }
+    }
+
+    pub fn save_voice_learner(&mut self) -> bool {
+        if self.mapped.is_none() {
+            return false;
+        }
+        self.voice_core()
+            .map(|core| core.save_voice_learner())
+            .unwrap_or(false)
+    }
+
+    pub fn clear_voice_learner(&mut self) -> bool {
+        if self.mapped.is_none() {
+            return false;
+        }
+        self.voice_core()
+            .map(|core| core.clear_voice_learner())
+            .unwrap_or(false)
+    }
+
+    pub fn apply_voice_correction(&self, text: &str) -> String {
+        match self.mapped.as_ref().and_then(|mapped| mapped.core.as_ref()) {
+            Some(core) => core.apply_voice_correction(text),
+            None => text.to_string(),
+        }
     }
 }

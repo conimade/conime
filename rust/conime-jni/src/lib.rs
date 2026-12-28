@@ -333,6 +333,180 @@ pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeCleanVoiceSegm
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeLoadVoiceLearner<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    path: JString<'local>,
+) -> jboolean {
+    catch_unwind(AssertUnwindSafe(|| {
+        let native = match handle_ref(handle) {
+            Some(value) => value,
+            None => return JNI_FALSE,
+        };
+        let units = jstring_to_utf16(&env, &path);
+        let path = String::from_utf16_lossy(&units);
+        if path.is_empty() {
+            return JNI_FALSE;
+        }
+        if native.core.load_voice_learner(&path) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }))
+    .unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeVoiceCommitted<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    text: JString<'local>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(native) = handle_ref(handle) else {
+            return;
+        };
+        let units = jstring_to_utf16(&env, &text);
+        let text = String::from_utf16_lossy(&units);
+        native.core.on_voice_committed(&text);
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeVoiceBackspace<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(native) = handle_ref(handle) {
+            native.core.on_backspace();
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeVoiceManualCommit<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    text: JString<'local>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(native) = handle_ref(handle) else {
+            return;
+        };
+        let units = jstring_to_utf16(&env, &text);
+        let text = String::from_utf16_lossy(&units);
+        native.core.on_manual_commit(&text);
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeVoiceFlush<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(native) = handle_ref(handle) {
+            native.core.flush_voice_learner();
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeVoiceSave<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jboolean {
+    catch_unwind(AssertUnwindSafe(|| match handle_ref(handle) {
+        Some(native) => {
+            if native.core.save_voice_learner() {
+                JNI_TRUE
+            } else {
+                JNI_FALSE
+            }
+        }
+        None => JNI_FALSE,
+    }))
+    .unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeVoiceClear<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jboolean {
+    catch_unwind(AssertUnwindSafe(|| match handle_ref(handle) {
+        Some(native) => {
+            if native.core.clear_voice_learner() {
+                JNI_TRUE
+            } else {
+                JNI_FALSE
+            }
+        }
+        None => JNI_FALSE,
+    }))
+    .unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeCorrectVoiceText<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    text: JString<'local>,
+) -> jstring {
+    let corrected = catch_unwind(AssertUnwindSafe(|| {
+        let units = jstring_to_utf16(&env, &text);
+        let input = String::from_utf16_lossy(&units);
+        match handle_ref(handle) {
+            Some(native) => native.core.apply_voice_correction(&input),
+            None => input,
+        }
+    }))
+    .unwrap_or_default();
+    let units: Vec<u16> = corrected.encode_utf16().collect();
+    new_jstring(&env, &units)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeCleanVoiceSegmentLearned<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    text: JString<'local>,
+    chinese: jboolean,
+    is_forced_cut: jboolean,
+) -> jstring {
+    let cleaned = catch_unwind(AssertUnwindSafe(|| {
+        let units = jstring_to_utf16(&env, &text);
+        let input = String::from_utf16_lossy(&units);
+        match handle_ref(handle) {
+            Some(native) => native.core.clean_voice_segment_learned(
+                &input,
+                chinese != JNI_FALSE,
+                is_forced_cut != JNI_FALSE,
+            ),
+            None => conime_core::clean_voice_segment(
+                &input,
+                chinese != JNI_FALSE,
+                is_forced_cut != JNI_FALSE,
+            ),
+        }
+    }))
+    .unwrap_or_default();
+    let units: Vec<u16> = cleaned.encode_utf16().collect();
+    new_jstring(&env, &units)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeMergeSegmentOverlap<'local>(
     env: JNIEnv<'local>,
     _this: JObject<'local>,

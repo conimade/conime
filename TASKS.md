@@ -61,7 +61,7 @@
   3. 实现原子写盘 `save_to_file(path)`（先写 `.tmp` 再 `rename`，仅当 `dirty == true` 时执行）与启动加载 `load_from_file(path)`。
 - **验收标准**：单元测试验证保存后重新加载，词条、权重与同音纠错能力完全恢复，且损坏文件不会导致 panic。
 
-### [ ] T05: 挂载到 `ConimeEngine` 主管线并暴露跨端 FFI / JNI 接口
+### [x] T05: 挂载到 `ConimeEngine` 主管线并暴露跨端 FFI / JNI 接口
 - **目标**：将 `VoiceCorrectionLearner` 整合进核心引擎统一调用链。
 - **修改范围**：`rust/conime-core/src/lib.rs`、`rust/conime-jni/src/lib.rs`
 - **具体要求**：
