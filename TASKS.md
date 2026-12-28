@@ -11,21 +11,6 @@
 ---
 
 
-### [ ] T-OPT-04: 集成 Windows 构建流水线 (`build.cmd`) 离线模型优化与降级保护
-- **前置依赖**: T-OPT-01, T-OPT-02, T-OPT-03
-- **目标文件**: `build.cmd`、`windows/build.ps1`、`windows/package_nsis.ps1`、`tools/optimize_models.ps1`（新建辅助脚本）
-- **实现要求**:
-  1. 在 `build.cmd` 的模型下载/校验步骤之后、Rust/安装包打包步骤之前，插入离线图优化阶段；将具体遍历与降级逻辑封装至 `tools/optimize_models.ps1`，由 `build.cmd` / `windows/build.ps1` 调用。
-  2. 自动检测本机 Python 环境及 `onnx` / `onnxruntime` 模块；若缺失则自动执行 `python -m pip install --quiet -r scripts\requirements-build.txt`；当系统 Python 版本无可用 wheel（如 Python 3.14）时，回退使用 uv 管理的兼容 Python（如 3.12）创建/复用独立虚拟环境。
-  3. 遍历 `models\raw\` 下的所有 ASR/VAD 模型文件（包括 SenseVoice `model.int8.onnx`、Zipformer encoder/decoder/joiner 及 `silero_vad.onnx`），调用 `python scripts\optimize_onnx.py --target windows` 输出至 `dist\models\`（保持 `sherpa/` 相对目录结构），并同步复制 `tokens.txt` 等非 `.onnx` 词表文件。
-  4. **安全降级兜底**：若某个模型的 `optimize_onnx.py` 返回非零退出码，打印 `[WARN]` 日志并自动将 `models\raw\` 下的原始 `.onnx` 复制到 `dist\models\`，确保构建流程不中断。
-  5. 将 `windows/build.ps1` 的模型来源从 `app/src/main/assets/sherpa/` 切换为 `dist/models/`；`windows/build/bin/sherpa/` 与 `windows/package_nsis.ps1` 的打包清单保持一致，确保最终安装包使用优化模型且无重复模型。
-- **验收标准 (DoD)**:
-  - 执行 `build.cmd` 后，`dist\models\` 下包含完整的优化后 `.onnx` 模型及 `tokens.txt`；`windows/build/bin/sherpa/` 中的模型来自 `dist\models\`。
-  - 模拟 `optimize_onnx.py` 报错时，原始模型能自动降级拷贝至目标目录且构建继续成功。
-
----
-
 ### [ ] T-OPT-05: 集成 Android Gradle 构建任务 (`optimizeOnnxModelsForAndroid`)
 - **前置依赖**: T-OPT-01, T-OPT-02, T-OPT-03
 - **目标文件**: `app/build.gradle`（Groovy DSL）

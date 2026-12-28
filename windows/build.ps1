@@ -28,6 +28,15 @@ if ($LASTEXITCODE -ne 0) {
     throw 'Failed to prepare sherpa model assets.'
 }
 
+$optimizeModelsScript = Join-Path $repoRoot 'tools\optimize_models.ps1'
+if (-not (Test-Path -LiteralPath $optimizeModelsScript)) {
+    throw ('Missing model optimization script: ' + $optimizeModelsScript)
+}
+& powershell -NoProfile -ExecutionPolicy Bypass -File $optimizeModelsScript -Root $repoRoot -Target windows
+if ($LASTEXITCODE -ne 0) {
+    Write-Host '[WARN] Offline model optimization failed; continuing with existing optimized/raw models.'
+}
+
 $cargo = $null
 $cargoCommand = Get-Command cargo -ErrorAction SilentlyContinue
 if ($cargoCommand) {
@@ -93,7 +102,7 @@ foreach ($artifact in $artifacts) {
 Copy-Item -LiteralPath (Join-Path $repoRoot 'app\src\main\assets\conime_core.bin') -Destination (Join-Path $binDir 'conime_core.bin') -Force
 Copy-Item -LiteralPath (Join-Path $here 'assets\symbols.txt') -Destination (Join-Path $binDir 'symbols.txt') -Force
 
-$sherpaSourceDir = Join-Path $repoRoot 'app\src\main\assets\sherpa'
+$sherpaSourceDir = Join-Path $repoRoot 'dist\models\sherpa'
 $modelRelativePaths = @(
     'encoder.int8.onnx',
     'decoder.int8.onnx',
