@@ -125,13 +125,110 @@
   - **验收标准**：运行 `build.cmd` 可自动拉取 `2025-09-09` 版 SenseVoice 与 `2023-02-20` 版 Zipformer int8 模型并成功构建 Android 与 Windows 产物，双端实测中英混说与热词识别准确率正常生效。
 
 ---
-## 阶段五：离线语音零延迟优化（2026-12-25）
 
-参考方案：`docs/Conime_Voice_Zero_Latency_Optimization.md`。
 
-- [ ] **T15: 后续项：Android mlock 与 ORT 优化图缓存**
-  - **目标文件**：待上游/设备验证后确定
-  - **具体要求**：
-    - Android `mlock` 锁定流式模型：sherpa-onnx 2.0.4 内部持有 mmap，公开 API 无法取得地址；需评估 JNI 另行映射锁定及 `RLIMIT_MEMLOCK` 配额，设备实测后再实施。
-    - ONNX Runtime `.opt.onnx` 图优化缓存：sherpa-onnx 2.0.4 的 C-API / Rust 绑定 / Kotlin Config 均未暴露 `optimized_model_filepath` 或 SessionOptions；需等待上游支持、本地补丁或构建期离线导出方案。
+## Phase: ONNX 模型构建期离线图优化（Windows & Android 零代码入侵方案）
+
+> **背景与目标**：由于 `sherpa-onnx` 2.0.4 的 C-API / Rust / Kotlin 封装均未暴露 `SessionOptions` 或 `optimized_model_filepath`，本阶段通过在构建期离线执行 ONNX Runtime 图融合与序列化，消除客户端首次加载时的图优化耗时与内存峰值，且不修改任何 Rust/Kotlin 运行时推理代码。
+
 ---
+
+### [ ] T-OPT-01: 创建跨平台 ONNX 离线图优化核心脚本 (`scripts/optimize_onnx.py`)
+- **前置依赖**: 无
+- **目标文件**: `scripts/optimize_onnx.py`
+- **实现要求**:
+  1. 实现 CLI 参数解析：`--input`（原始 `.onnx` 路径）、`--output`（输出 `.onnx` 路径）、`--target`（枚举值：`windows` | `android`）、`--force`（可选，忽略缓存强制重新优化）。
+  2. **架构分级图优化策略**：
+     - 当 `--target windows` 时，设置 `GraphOptimizationLevel.ORT_ENABLE_ALL`（开启含 NCHWc 内存布局转换及 x86 算子融合的全量优化）。
+     - 当 `--target android` 时，设置 `GraphOptimizationLevel.ORT_ENABLE_EXTENDED`（仅开启图级常量折叠与硬件无关算子融合，严禁生成特定芯片指令导致多厂商 ARM SoC 闪退）。
+  3. **元数据完整性校验 (`verify_metadata`)**：
+     - 使用 `onnx.load(..., load_external_data=False)` 对比输入与输出模型的 `metadata_props`。
+     - 断言 `sherpa-onnx` 依赖的所有键值对（如 `model_type`、`vocab_size`、`neg_mean`、`inv_stddev` 等）100% 保留；若缺失任何 key，立即抛出异常并删除临时文件。
+  4. **可加载性二次校验**：
+     - 使用 `GraphOptimizationLevel.ORT_DISABLE_ALL` 初始化临时 `InferenceSession`，验证序列化后的 `.onnx` 文件结构完整无损坏。
+  5. **幂等缓存与原子写入**：
+     - 计算 `SHA256(input_file) + target + ort.__version__` 并写入 `<output>.stamp`。若目标文件与 `.stamp` 匹配且未传 `--force`，输出 `[SKIP]` 并以退出码 `0` 结束。
+     - 先输出至 `<output>.tmp.onnx`，校验通过后调用 `os.replace()` 原子替换目标路径，避免中断产生半截损坏文件。
+- **验收标准 (DoD)**:
+  - 运行 `python scripts/optimize_onnx.py --help` 正常打印参数说明。
+  - 使用任意测试 `.onnx` 模型分别执行 `--target windows` 和 `--target android`，退出码为 `0`，生成 `.onnx` 与 `.stamp` 文件；二次执行输出 `[SKIP]`。
+
+---
+
+### [ ] T-OPT-02: 添加构建期 Python 依赖声明与版本对齐校验
+- **前置依赖**: T-OPT-01
+- **目标文件**: `scripts/requirements-build.txt`、`scripts/optimize_onnx.py`
+- **实现要求**:
+  1. 创建 `scripts/requirements-build.txt`，锁定与 `sherpa-onnx` 2.0.4 兼容的 `onnx` 与 `onnxruntime` 版本范围（如 `onnx>=1.15.0,<1.18.0`、`onnxruntime>=1.17.0,<1.20.0`），确保导出的 Opset 与 Contrib Ops（如 `com.microsoft` 融合算子）能被 `sherpa-onnx` 内置 runtime 识别。
+  2. 在 `scripts/optimize_onnx.py` 启动时打印当前 `onnxruntime.__version__` 与模型的 `opset_import` 版本，并在检测到不兼容警告时输出明确提示。
+- **验收标准 (DoD)**:
+  - `pip install -r scripts/requirements-build.txt` 可在纯净环境中顺利安装完成。
+
+---
+
+### [ ] T-OPT-03: 隔离原始模型与优化产物目录并更新 `.gitignore`
+- **前置依赖**: 无
+- **目标文件**: `.gitignore`
+- **实现要求**:
+  1. 确立统一的模型目录规范：
+     - Windows 原始下载模型目录：`models/raw/`
+     - Windows 优化后打包输出目录：`dist/models/`（或对应 TSF/桌面端打包资源目录）
+     - Android 原始模型存放目录：`app/models_raw/`
+     - Android 构建期生成资源目录：`app/build/generated/assets/optimized_models/`
+  2. 更新根目录 `.gitignore`，确保 `models/raw/`、`dist/models/`、`app/models_raw/` 以及所有 `*.onnx`、`*.onnx.stamp`、`*.tmp.onnx` 均被排除在 Git 版本控制之外，仅跟踪 `scripts/` 与构建配置文件。
+- **验收标准 (DoD)**:
+  - 执行 `git status` 时，在 `models/raw/` 和 `app/models_raw/` 放入测试 `.onnx` 与 `.stamp` 文件均不会显示为 Untracked files。
+
+---
+
+### [ ] T-OPT-04: 集成 Windows 构建流水线 (`build.cmd`) 离线模型优化与降级保护
+- **前置依赖**: T-OPT-01, T-OPT-02, T-OPT-03
+- **目标文件**: `build.cmd`
+- **实现要求**:
+  1. 在 `build.cmd` 的模型下载/校验步骤之后、Rust/安装包打包步骤之前，插入离线图优化阶段。
+  2. 自动检测本机 Python 环境及 `onnx` / `onnxruntime` 模块；若缺失则自动执行 `python -m pip install --quiet -r scripts\requirements-build.txt`。
+  3. 遍历 `models\raw\` 下的所有 ASR/VAD 模型文件（包括 SenseVoice `model.int8.onnx`、Zipformer encoder/decoder/joiner 及 `silero_vad.onnx`），调用 `python scripts\optimize_onnx.py --target windows` 输出至 `dist\models\`（保持相对目录结构，并同步复制 `tokens.txt` 等非 `.onnx` 词表文件）。
+  4. **安全降级兜底**：若某个模型的 `optimize_onnx.py` 返回非零退出码，打印 `[WARN]` 日志并自动将 `models\raw\` 下的原始 `.onnx` 复制到 `dist\models\`，确保构建流程不中断。
+- **验收标准 (DoD)**:
+  - 执行 `build.cmd` 后，`dist\models\` 下包含完整的优化后 `.onnx` 模型及 `tokens.txt`；模拟 `optimize_onnx.py` 报错时，原始模型能自动降级拷贝至目标目录且构建继续成功。
+
+---
+
+### [ ] T-OPT-05: 集成 Android Gradle 构建任务 (`optimizeOnnxModelsForAndroid`)
+- **前置依赖**: T-OPT-01, T-OPT-02, T-OPT-03
+- **目标文件**: `app/build.gradle.kts`（或对应模块 `build.gradle.kts`）
+- **实现要求**:
+  1. 注册 Gradle 自定义任务 `optimizeOnnxModelsForAndroid`，声明标准增量构建注解：
+     - `inputs.dir(layout.projectDirectory.dir("models_raw"))`
+     - `inputs.file(rootProject.file("scripts/optimize_onnx.py"))`
+     - `outputs.dir(layout.buildDirectory.dir("generated/assets/optimized_models"))`
+  2. 在任务执行体中遍历 `app/models_raw/`：
+     - 对所有 `.onnx` 文件调用 `scripts/optimize_onnx.py --target android` 输出到 `generated/assets/optimized_models/` 对应相对路径（若失败则降级复制原始 `.onnx`）。
+     - 对 `tokens.txt` 等非 `.onnx` 附属文件直接镜像拷贝至输出目录。
+  3. 通过 `android.sourceSets.getByName("main").assets.srcDir(...)` 将生成的目录挂载为 Android Assets 源目录（注意避免将未优化的 `app/models_raw/` 重复打入 APK）。
+  4. 配置 `tasks.named("preBuild") { dependsOn(optimizeOnnxModelsForAndroid) }`。
+- **验收标准 (DoD)**:
+  - 执行 `./gradlew assembleDebug` 后，解压生成的 APK 检查 `assets/` 目录：确认仅包含一份优化后的 `.onnx` 模型与 `tokens.txt`，无 `.stamp` 残留文件（打包时过滤或确认不影响 AssetManager）。
+  - 连续执行两次 `./gradlew assembleDebug`，第二次 `optimizeOnnxModelsForAndroid` 状态显示为 `UP-TO-DATE`。
+
+---
+
+### [ ] T-OPT-06: Android 打包过滤 `.stamp` 辅助文件配置
+- **前置依赖**: T-OPT-05
+- **目标文件**: `app/build.gradle.kts`
+- **实现要求**:
+  1. 在 `android.packaging`（或 `aaptOptions.ignoreAssetsPattern`）中配置排除 `*.stamp` 与 `*.tmp.onnx`，防止构建生成的哈希标记文件被打包进最终 APK/AAB 占用体积或干扰模型目录遍历逻辑。
+- **验收标准 (DoD)**:
+  - 检查构建产出的 APK `assets/` 目录，确认不存在任何 `.stamp` 或 `.tmp.onnx` 后缀文件。
+
+---
+
+### [ ] T-OPT-07: 双端端到端加载验证与冷启动性能基准测试
+- **前置依赖**: T-OPT-04, T-OPT-06
+- **目标文件**: 无需修改业务源码（可记录测试结果至 `docs/` 或验证日志）
+- **实现要求**:
+  1. **Windows 端验证**：启动加载 `dist\models\` 下优化后模型的 Rust 语音识别服务，验证 `sherpa-onnx` 2.0.4 能正常解析模型 Metadata、完成 SenseVoice / Silero VAD 初始化并输出正确中文识别文本。
+  2. **Android 端验证**：将包含优化后模型的 Debug APK 安装至真机/模拟器，验证 `SherpaOnnx` Kotlin 初始化无 `OrtException` 或算子不支持崩溃，且语音识别功能正常。
+  3. **性能对比记录**：对比优化前（原始模型）与优化后（离线图优化模型）在双端的首次模型加载耗时（ms）与初始化阶段峰值内存占用（MB）。
+- **验收标准 (DoD)**:
+  - Windows 与 Android 双端均在零 Rust/Kotlin 业务代码修改的前提下顺利加载模型并完成端到端离线语音转写，且首次加载耗时明显下降。
