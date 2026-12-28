@@ -3,6 +3,8 @@ use std::sync::OnceLock;
 
 pub mod voice_clean;
 pub use voice_clean::{clean_voice_segment, clean_voice_text, merge_segment_overlap};
+pub mod voice_learn;
+pub use voice_learn::{VoiceCorrectionLearner, MAX_LEARNED_WORDS};
 
 pub const FORMAT_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 16;
@@ -141,6 +143,7 @@ struct RankTables {
 pub struct Core<'a> {
     sections: [Section<'a>; SECTION_COUNT],
     ranks: OnceLock<RankTables>,
+    zhuyin_index: OnceLock<HashMap<char, Vec<String>>>,
     learned: HashMap<Vec<u16>, Vec<u32>>,
     learning_enabled: bool,
     valid: bool,
@@ -151,6 +154,7 @@ impl<'a> Core<'a> {
         let mut core = Core {
             sections: [Section::default(); SECTION_COUNT],
             ranks: OnceLock::new(),
+            zhuyin_index: OnceLock::new(),
             learned: HashMap::new(),
             learning_enabled: true,
             valid: false,
@@ -314,6 +318,75 @@ impl<'a> Core<'a> {
                 .sort_unstable_by_key(|&(code_point, _)| code_point);
             tables
         })
+    }
+
+    /// Reverse index from a Han character to every tone-stripped Zhuyin
+    /// syllable that can produce it in the loaded dictionary.
+    fn zhuyin_index(&self) -> &HashMap<char, Vec<String>> {
+        self.zhuyin_index.get_or_init(|| {
+            let mut index: HashMap<char, Vec<String>> = HashMap::new();
+            if !self.valid {
+                return index;
+            }
+            let syllables = self.sections[SYLLABLES];
+            let key_data = self.sections[KEY_DATA].data;
+            let candidate_data = self.sections[CANDIDATE_DATA].data;
+            for entry in 0..syllables.count as usize {
+                let base = entry * SYLLABLE_ENTRY_SIZE;
+                let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
+                let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
+                let cand_off = read_u32(syllables.data, base + 8).unwrap_or(0) as usize;
+                let cand_len = read_u32(syllables.data, base + 12).unwrap_or(0) as usize;
+                let mut units = Vec::with_capacity(key_len);
+                for i in 0..key_len {
+                    let Some(offset) = (key_off + i).checked_mul(2) else {
+                        break;
+                    };
+                    let bytes = match key_data.get(offset..offset + 2) {
+                        Some(bytes) => bytes,
+                        None => break,
+                    };
+                    let unit = u16::from_le_bytes([bytes[0], bytes[1]]);
+                    if !is_tone(unit) {
+                        units.push(unit);
+                    }
+                }
+                if units.is_empty() {
+                    continue;
+                }
+                let Ok(syllable) = String::from_utf16(&units) else {
+                    continue;
+                };
+                for i in 0..cand_len {
+                    let Some(offset) = (cand_off + i).checked_mul(4) else {
+                        break;
+                    };
+                    let bytes = match candidate_data.get(offset..offset + 4) {
+                        Some(bytes) => bytes,
+                        None => break,
+                    };
+                    let code_point = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let Some(ch) = char::from_u32(code_point) else {
+                        continue;
+                    };
+                    let readings = index.entry(ch).or_default();
+                    if !readings.iter().any(|existing| existing == &syllable) {
+                        readings.push(syllable.clone());
+                    }
+                }
+            }
+            index
+        })
+    }
+
+    /// Tone-stripped Zhuyin readings for one character (empty when unknown).
+    pub fn lookup_zhuyin_no_tone(&self, ch: char) -> Vec<String> {
+        self.zhuyin_index().get(&ch).cloned().unwrap_or_default()
+    }
+
+    /// Clone the reverse index for a `VoiceCorrectionLearner`.
+    pub fn build_zhuyin_index(&self) -> HashMap<char, Vec<String>> {
+        self.zhuyin_index().clone()
     }
 
     #[inline]
@@ -861,5 +934,21 @@ mod tests {
         assert!(!words.is_empty());
         assert!(words.len() <= 5);
         assert!(words.iter().all(|word| word.starts_with("hel")));
+    }
+
+    #[test]
+    fn reverse_zhuyin_index_handles_polyphones_without_tones() {
+        let (_data, core) = load_core();
+        let xing = core.lookup_zhuyin_no_tone('行');
+        assert!(xing.len() >= 2, "expected multiple readings for 行: {xing:?}");
+        assert!(xing.iter().any(|value| value == "ㄒㄧㄥ"));
+        assert!(xing.iter().any(|value| value == "ㄏㄤ"));
+        for reading in &xing {
+            assert!(!reading.chars().any(|c| matches!(c, 'ˊ' | 'ˇ' | 'ˋ' | '˙')));
+        }
+        let chang = core.lookup_zhuyin_no_tone('长');
+        assert!(chang.len() >= 2, "expected multiple readings for 长: {chang:?}");
+        assert!(core.lookup_zhuyin_no_tone('音').iter().any(|value| value == "ㄧㄣ"));
+        assert!(core.lookup_zhuyin_no_tone('😀').is_empty());
     }
 }
