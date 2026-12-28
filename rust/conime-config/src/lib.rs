@@ -88,6 +88,10 @@ pub const VOICE_HOTKEY_F2: u32 = 0x71;
 pub const VOICE_HOTKEY_F3: u32 = 0x72;
 pub const DEFAULT_VOICE_HOTKEY_VK: u32 = VOICE_HOTKEY_RMENU;
 
+/// Sentinel stored in settings until the user drags the floating status bar
+/// to a concrete screen position.
+pub const FLOATING_BAR_POSITION_UNSET: i32 = i32::MIN;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnimationSettings {
     pub enabled: bool,
@@ -132,6 +136,9 @@ pub struct AppSettings {
     pub candidate_font_family: String,
     pub candidate_badge_color: ColorRef,
     pub show_virtual_keyboard: bool,
+    pub show_floating_bar: bool,
+    pub floating_bar_x: i32,
+    pub floating_bar_y: i32,
     pub full_width_symbols: bool,
     pub voice_enabled: bool,
     pub voice_hotkey_vk: u32,
@@ -146,6 +153,9 @@ impl Default for AppSettings {
             candidate_font_family: DEFAULT_CANDIDATE_FONT_FAMILY.to_string(),
             candidate_badge_color: DEFAULT_CANDIDATE_BADGE_COLOR,
             show_virtual_keyboard: false,
+            show_floating_bar: false,
+            floating_bar_x: FLOATING_BAR_POSITION_UNSET,
+            floating_bar_y: FLOATING_BAR_POSITION_UNSET,
             full_width_symbols: true,
             voice_enabled: false,
             voice_hotkey_vk: DEFAULT_VOICE_HOTKEY_VK,
@@ -449,6 +459,21 @@ fn serialize_settings_snapshot(settings: &AppSettings) -> String {
     );
     push_line(
         &mut out,
+        "ShowFloatingBar",
+        if settings.show_floating_bar { "1" } else { "0" },
+    );
+    push_line(
+        &mut out,
+        "FloatingBarX",
+        &(settings.floating_bar_x as u32).to_string(),
+    );
+    push_line(
+        &mut out,
+        "FloatingBarY",
+        &(settings.floating_bar_y as u32).to_string(),
+    );
+    push_line(
+        &mut out,
         "FullWidthSymbols",
         if settings.full_width_symbols { "1" } else { "0" },
     );
@@ -687,6 +712,8 @@ struct WriteFlags {
     font_family: bool,
     badge_color: bool,
     virtual_keyboard: bool,
+    floating_bar: bool,
+    floating_bar_position: bool,
     animation: bool,
     full_width_symbols: bool,
     voice: bool,
@@ -708,6 +735,13 @@ fn overlay_written_settings(current: &mut AppSettings, updated: &AppSettings, fl
     }
     if flags.virtual_keyboard {
         current.show_virtual_keyboard = updated.show_virtual_keyboard;
+    }
+    if flags.floating_bar {
+        current.show_floating_bar = updated.show_floating_bar;
+    }
+    if flags.floating_bar_position {
+        current.floating_bar_x = updated.floating_bar_x;
+        current.floating_bar_y = updated.floating_bar_y;
     }
     if flags.full_width_symbols {
         current.full_width_symbols = updated.full_width_symbols;
@@ -802,6 +836,17 @@ fn write_values(settings: &AppSettings, flags: WriteFlags) -> bool {
                 if settings.show_virtual_keyboard { 1 } else { 0 },
             );
         }
+        if flags.floating_bar {
+            ok &= write_dword(
+                key,
+                "ShowFloatingBar",
+                if settings.show_floating_bar { 1 } else { 0 },
+            );
+        }
+        if flags.floating_bar_position {
+            ok &= write_dword(key, "FloatingBarX", settings.floating_bar_x as u32);
+            ok &= write_dword(key, "FloatingBarY", settings.floating_bar_y as u32);
+        }
         if flags.full_width_symbols {
             ok &= write_dword(
                 key,
@@ -873,6 +918,15 @@ pub fn load_settings() -> AppSettings {
     if let Some(show) = snapshot_dword(source, "ShowVirtualKeyboard") {
         settings.show_virtual_keyboard = show != 0;
     }
+    if let Some(show) = snapshot_dword(source, "ShowFloatingBar") {
+        settings.show_floating_bar = show != 0;
+    }
+    if let Some(x) = snapshot_dword(source, "FloatingBarX") {
+        settings.floating_bar_x = x as i32;
+    }
+    if let Some(y) = snapshot_dword(source, "FloatingBarY") {
+        settings.floating_bar_y = y as i32;
+    }
     if let Some(full) = snapshot_dword(source, "FullWidthSymbols") {
         settings.full_width_symbols = full != 0;
     }
@@ -910,6 +964,23 @@ pub fn load_candidate_badge_color() -> ColorRef {
 
 pub fn load_show_virtual_keyboard() -> bool {
     setting_dword("ShowVirtualKeyboard").unwrap_or(0) != 0
+}
+
+pub fn load_show_floating_bar() -> bool {
+    setting_dword("ShowFloatingBar").unwrap_or(0) != 0
+}
+
+pub fn load_floating_bar_position() -> Option<(i32, i32)> {
+    let x = setting_dword("FloatingBarX").map(|value| value as i32);
+    let y = setting_dword("FloatingBarY").map(|value| value as i32);
+    match (x, y) {
+        (Some(x), Some(y))
+            if x != FLOATING_BAR_POSITION_UNSET && y != FLOATING_BAR_POSITION_UNSET =>
+        {
+            Some((x, y))
+        }
+        _ => None,
+    }
 }
 
 pub fn load_full_width_symbols() -> bool {
@@ -983,6 +1054,8 @@ fn empty_flags() -> WriteFlags {
         font_family: false,
         badge_color: false,
         virtual_keyboard: false,
+        floating_bar: false,
+        floating_bar_position: false,
         animation: false,
         full_width_symbols: false,
         voice: false,
@@ -1029,6 +1102,23 @@ pub fn save_show_virtual_keyboard(show: bool) -> bool {
     write_values(&settings, flags)
 }
 
+pub fn save_show_floating_bar(show: bool) -> bool {
+    let mut settings = AppSettings::default();
+    settings.show_floating_bar = show;
+    let mut flags = empty_flags();
+    flags.floating_bar = true;
+    write_values(&settings, flags)
+}
+
+pub fn save_floating_bar_position(x: i32, y: i32) -> bool {
+    let mut settings = AppSettings::default();
+    settings.floating_bar_x = x;
+    settings.floating_bar_y = y;
+    let mut flags = empty_flags();
+    flags.floating_bar_position = true;
+    write_values(&settings, flags)
+}
+
 pub fn save_voice_settings(enabled: bool, hotkey_vk: u32) -> bool {
     let mut settings = AppSettings::default();
     settings.voice_enabled = enabled;
@@ -1045,6 +1135,8 @@ pub fn save_settings(settings: &AppSettings) -> bool {
         font_family: true,
         badge_color: true,
         virtual_keyboard: true,
+        floating_bar: true,
+        floating_bar_position: true,
         animation: true,
         full_width_symbols: true,
         voice: true,
@@ -1231,6 +1323,9 @@ mod tests {
         expected.candidate_font_family = "Microsoft YaHei UI".to_string();
         expected.candidate_badge_color = 0x0012_3456;
         expected.show_virtual_keyboard = true;
+        expected.show_floating_bar = true;
+        expected.floating_bar_x = 640;
+        expected.floating_bar_y = 120;
         expected.full_width_symbols = false;
         expected.voice_enabled = true;
         expected.voice_hotkey_vk = VOICE_HOTKEY_F2;
@@ -1245,6 +1340,8 @@ mod tests {
         assert_eq!(load_candidate_font_family(), "Microsoft YaHei UI");
         assert_eq!(load_candidate_badge_color(), 0x0012_3456);
         assert!(load_show_virtual_keyboard());
+        assert!(load_show_floating_bar());
+        assert_eq!(load_floating_bar_position(), Some((640, 120)));
         assert!(!load_full_width_symbols());
         assert!(load_voice_enabled());
         assert_eq!(load_voice_hotkey_vk(), VOICE_HOTKEY_F2);

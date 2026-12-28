@@ -96,6 +96,7 @@ const IDC_SPEED_INFLUENCE: i32 = 1034;
 const IDC_COMMIT_DELAY: i32 = 1035;
 const IDC_VOICE_ENABLED: i32 = 1036;
 const IDC_VOICE_HOTKEY: i32 = 1037;
+const IDC_FLOATING_BAR: i32 = 1038;
 
 const VOICE_HOTKEYS: &[(&str, u32)] = &[
     ("右 Alt（默认）", conime_config::VOICE_HOTKEY_RMENU),
@@ -116,6 +117,9 @@ struct AppState {
     font_combo: HWND,
     preview: HWND,
     virtual_keyboard_check: HWND,
+    floating_bar_check: HWND,
+    floating_bar_x: i32,
+    floating_bar_y: i32,
     voice_enabled_check: HWND,
     voice_hotkey_combo: HWND,
     full_symbol_radio: HWND,
@@ -167,6 +171,9 @@ fn new_app() -> AppState {
         font_combo: ptr::null_mut(),
         preview: ptr::null_mut(),
         virtual_keyboard_check: ptr::null_mut(),
+        floating_bar_check: ptr::null_mut(),
+        floating_bar_x: conime_config::FLOATING_BAR_POSITION_UNSET,
+        floating_bar_y: conime_config::FLOATING_BAR_POSITION_UNSET,
         voice_enabled_check: ptr::null_mut(),
         voice_hotkey_combo: ptr::null_mut(),
         full_symbol_radio: ptr::null_mut(),
@@ -574,6 +581,12 @@ unsafe fn save_current_settings() {
     settings.candidate_badge_color = normalize_candidate_badge_color((*app).badge_color);
     settings.show_virtual_keyboard = !(*app).virtual_keyboard_check.is_null()
         && SendMessageW((*app).virtual_keyboard_check, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
+    settings.show_floating_bar = !(*app).floating_bar_check.is_null()
+        && SendMessageW((*app).floating_bar_check, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
+    let floating_bar_position = conime_config::load_floating_bar_position()
+        .unwrap_or(((*app).floating_bar_x, (*app).floating_bar_y));
+    settings.floating_bar_x = floating_bar_position.0;
+    settings.floating_bar_y = floating_bar_position.1;
     settings.full_width_symbols = (*app).full_symbol_radio.is_null()
         || SendMessageW((*app).full_symbol_radio, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
     settings.voice_enabled = !(*app).voice_enabled_check.is_null()
@@ -839,7 +852,7 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
 
     add(
         "BUTTON",
-        "符号宽度（Shift 标点与长按符号输入）",
+        "符号宽度与桌面悬浮栏",
         BS_GROUPBOX as u32,
         0,
         16,
@@ -865,6 +878,16 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
         230,
         470,
         190,
+        22,
+    );
+    (*app).floating_bar_check = add(
+        "BUTTON",
+        "显示可拖动悬浮状态栏（中/英、简繁与语音状态）",
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        IDC_FLOATING_BAR,
+        30,
+        495,
+        420,
         22,
     );
 
@@ -1256,6 +1279,20 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
             0,
         );
     }
+    if !(*app).floating_bar_check.is_null() {
+        SendMessageW(
+            (*app).floating_bar_check,
+            BM_SETCHECK,
+            if initial.show_floating_bar {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            } as usize,
+            0,
+        );
+    }
+    (*app).floating_bar_x = initial.floating_bar_x;
+    (*app).floating_bar_y = initial.floating_bar_y;
     if !(*app).voice_enabled_check.is_null() {
         SendMessageW(
             (*app).voice_enabled_check,

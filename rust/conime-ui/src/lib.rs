@@ -2,6 +2,7 @@
 
 pub mod animation;
 mod candidate_window;
+mod floating_bar;
 mod layered;
 mod virtual_keyboard;
 mod voice_capsule;
@@ -10,6 +11,7 @@ mod window_band;
 pub use candidate_window::{
     prewarm_candidate_font, CandidateWindow, WindowJoinEdge, CANDIDATE_STREAM_MESSAGE,
 };
+pub use floating_bar::{FloatingBarState, FloatingBarWindow};
 pub use virtual_keyboard::{
     next_virtual_key_color, Attachment, VirtualKeyboard, VIRTUAL_KEY_COLOR_COUNT,
 };

@@ -21,7 +21,8 @@ use conime_engine::{
 };
 use conime_ui::{
     prewarm_candidate_font, resolve_voice_anchor, text_ext_anchor, Attachment, CandidateWindow,
-    VirtualKeyboard, VoiceCapsule, WindowJoinEdge, CANDIDATE_STREAM_MESSAGE,
+    FloatingBarState, FloatingBarWindow, VirtualKeyboard, VoiceCapsule, WindowJoinEdge,
+    CANDIDATE_STREAM_MESSAGE,
 };
 use conime_voice_protocol::{
     Command, ScriptMode, StartOptions, VoiceError, VoiceEvent, VoiceState,
@@ -400,6 +401,7 @@ struct Inner {
     voice_last_committed: String,
     voice_client: Option<VoiceClient>,
     capsule: VoiceCapsule,
+    floating_bar: FloatingBarWindow,
     host_hwnd: HWND,
 }
 
@@ -608,6 +610,7 @@ impl Inner {
             voice_last_committed: String::new(),
             voice_client: None,
             capsule: VoiceCapsule::new(),
+            floating_bar: FloatingBarWindow::new(),
             host_hwnd: ptr::null_mut(),
         }
     }
@@ -752,6 +755,10 @@ impl Inner {
         // The voice capsule is also lazily created, but keeps its visible
         // phase, anchor and notice/preview text across band changes.
         let _ = self.capsule.ensure_created_for_host(module, host);
+
+        if !self.floating_bar.hwnd().is_null() {
+            let _ = self.floating_bar.ensure_created_for_host(module, host);
+        }
     }
 
     fn sync_host_window(&mut self, context: RawCom) {
@@ -773,7 +780,10 @@ impl Inner {
         let capsule_mismatch = self.capsule.hwnd().is_null()
             || self.capsule.current_band() != target_band
             || unsafe { IsWindow(self.capsule.hwnd()) } == 0;
-        if candidate_mismatch || keyboard_mismatch || capsule_mismatch {
+        let floating_bar_mismatch = !self.floating_bar.hwnd().is_null()
+            && (self.floating_bar.current_band() != target_band
+                || unsafe { IsWindow(self.floating_bar.hwnd()) } == 0);
+        if candidate_mismatch || keyboard_mismatch || capsule_mismatch || floating_bar_mismatch {
             self.recreate_ui_windows_for_host();
         }
     }
@@ -973,6 +983,28 @@ impl Inner {
         self.update_candidate_window();
         self.sync_input_mode_compartment();
         self.notify_langbar();
+        self.update_floating_bar();
+    }
+
+    fn update_floating_bar(&mut self) {
+        let enabled = config::load_show_floating_bar();
+        if !enabled || !self.active || self.context.is_null() {
+            self.floating_bar.hide();
+            return;
+        }
+        let module = unsafe { module_handle() };
+        if !self
+            .floating_bar
+            .ensure_created_for_host(module as *mut c_void, self.host_hwnd)
+        {
+            return;
+        }
+        let settings = config::load_settings();
+        self.floating_bar.update(FloatingBarState {
+            english: self.engine.english_input(),
+            script_mode: settings.script_mode,
+            voice_enabled: self.voice_enabled,
+        });
     }
 
     unsafe fn set_compartment_value(&self, guid: &GUID, vt: u16, value: i32) -> HRESULT {
@@ -1096,6 +1128,8 @@ impl Inner {
         }
         self.capsule.reload_settings();
         self.sync_voice_focus();
+        self.floating_bar.reload_settings();
+        self.update_floating_bar();
     }
 
     fn voice_session_owner(&self) -> bool {
@@ -1697,6 +1731,7 @@ impl Inner {
             self.ensure_langbar_item();
         }
         self.notify_langbar();
+        self.update_floating_bar();
         S_OK
     }
 
@@ -1757,6 +1792,8 @@ impl Inner {
         }
         self.capsule.hide();
         self.capsule.destroy();
+        self.floating_bar.hide();
+        self.floating_bar.destroy();
         if let Ok(mut queue) = self.stream_queue.lock() {
             queue.clear();
         }
@@ -1810,6 +1847,7 @@ impl Inner {
             self.mode_tracker.reset();
             self.cancel_voice_session(true);
             self.capsule.hide();
+            self.floating_bar.hide();
             self.sync_voice_focus();
             self.commit_pending_edit();
             self.cancel_pending_long_press();
@@ -1829,6 +1867,7 @@ impl Inner {
             self.update_candidate_window();
             self.sync_input_mode_compartment();
             self.notify_langbar();
+            self.update_floating_bar();
         }
         S_OK
     }
@@ -1844,6 +1883,7 @@ impl Inner {
         }
         // Key events are only delivered to the focused TSF thread.
         self.voice_foreground = true;
+        self.update_floating_bar();
     }
 
     fn on_test_key_down(
@@ -2416,6 +2456,7 @@ impl Inner {
             self.voice_foreground = false;
             self.cancel_voice_session(true);
             self.capsule.hide();
+            self.floating_bar.hide();
         }
         let mut context: RawCom = ptr::null_mut();
         if !focus.is_null() {
@@ -2466,9 +2507,11 @@ impl Inner {
             }
             self.sync_voice_focus();
             self.update_candidate_window();
+            self.update_floating_bar();
         } else if !context.is_null() {
             unsafe { com_release(context) };
             self.sync_voice_focus();
+            self.update_floating_bar();
         }
         self.flush_pending_context();
         S_OK
