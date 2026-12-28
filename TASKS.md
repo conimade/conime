@@ -11,25 +11,6 @@
 ---
 
 
-### [ ] T-OPT-03: 隔离原始模型与优化产物目录并更新 `.gitignore`
-- **前置依赖**: 无
-- **目标文件**: `.gitignore`、`tools/ensure_sherpa_models.ps1`
-- **实现要求**:
-  1. 确立统一的模型目录规范：
-     - Windows 原始下载模型目录：`models/raw/`
-     - Windows 优化后打包输出目录：`dist/models/`
-     - Android 原始模型存放目录：`app/models_raw/`
-     - Android 构建期生成资源目录：`app/build/generated/assets/optimized_models/`
-  2. 将现有 `app/src/main/assets/sherpa/` 中的原始模型迁移/同步为上述原始模型目录结构，并同步修改 `tools/ensure_sherpa_models.ps1` 的下载与校验目标路径。
-  3. 原始模型目录不得直接作为 Android Assets 源目录或 Windows 打包源目录，避免未优化模型与优化产物重复打包。
-  4. 优化产物需保持 `sherpa/` 相对子路径（如 `sherpa/sensevoice/model.int8.onnx`），确保 `LocalSpeechRecognizer.kt` 等加载路径保持不变、零业务代码修改。
-  5. 更新根目录 `.gitignore`，确保 `models/raw/`、`dist/models/`、`app/models_raw/` 以及所有 `*.onnx`、`*.onnx.stamp`、`*.tmp.onnx` 均被排除在 Git 版本控制之外，仅跟踪 `scripts/` 与构建配置文件。
-- **验收标准 (DoD)**:
-  - 执行 `git status` 时，在 `models/raw/` 和 `app/models_raw/` 放入测试 `.onnx` 与 `.stamp` 文件均不会显示为 Untracked files。
-  - 原始模型下载/预检脚本仍可正常定位并恢复全部模型与词表文件。
-
----
-
 ### [ ] T-OPT-04: 集成 Windows 构建流水线 (`build.cmd`) 离线模型优化与降级保护
 - **前置依赖**: T-OPT-01, T-OPT-02, T-OPT-03
 - **目标文件**: `build.cmd`、`windows/build.ps1`、`windows/package_nsis.ps1`、`tools/optimize_models.ps1`（新建辅助脚本）

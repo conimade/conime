@@ -22,6 +22,12 @@ tools/data/
 /rust/target/
 
 # 模型、语音样本等大文件统一由构建脚本按需下载，禁止提交到仓库
+# 原始模型与优化产物目录（双端统一规范，仅跟踪 scripts/ 与构建配置）
+models/raw/
+dist/models/
+app/models_raw/
+*.onnx.stamp
+*.tmp.onnx
 *.onnx
 *.wav
 *.pcm

@@ -42,7 +42,7 @@ fn assets_root() -> PathBuf {
             .expect("run ensure_sherpa_models.ps1");
         assert!(status.success(), "ensure sherpa model assets failed");
     });
-    root.join("app").join("src").join("main").join("assets")
+    root.join("app").join("models_raw")
 }
 
 fn test_wav(name: &str) -> Vec<f32> {

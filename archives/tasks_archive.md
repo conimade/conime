@@ -688,3 +688,7 @@
 ## T-OPT-02: 添加构建期 Python 依赖声明与版本对齐校验
 - [x] 新增 `scripts/requirements-build.txt`，锁定 `onnx>=1.15.0,<1.18.0`、`onnxruntime>=1.17.0,<1.20.0`（与 `sherpa-onnx` 2.0.4 内置 ONNX Runtime 对齐）；`scripts/optimize_onnx.py` 启动时打印 `onnx` / `onnxruntime` 版本与输入、优化后模型的带域名 `opset_import`，对依赖版本超出锁定范围、`ai.onnx` opset > 21 或存在实际 `com.microsoft` 算子/过高 contrib opset 输出明确 `[WARN]` 提示。
 - **验证记录**：用 uv 创建干净的 Python 3.12.16 虚拟环境，`python -m pip install -r scripts/requirements-build.txt` 成功安装（onnx 1.17.0、onnxruntime 1.19.2，退出码 0）；合成 Opset 17 + metadata 的 Identity 模型实测 windows/android 优化退出码 0、无正常路径 `[WARN]`、metadata 完整保留、二次执行 `[SKIP]`；通过函数级测试覆盖 onnx/onnxruntime 高低版本越界、Opset 22、`com.microsoft` 算子与 contrib opset 2 的 `[WARN]` 输出。
+
+## T-OPT-03: 隔离原始模型与优化产物目录并更新 .gitignore
+- [x] 将 pp/src/main/assets/sherpa/ 原始模型迁移至 models/raw/sherpa/ 并同步到 pp/models_raw/sherpa/，移除 Android 资产目录中的模型与词表；	ools/ensure_sherpa_models.ps1 改为对双端原始模型目录执行下载、校验、预检与恢复，保留 sherpa/ 相对子路径；.gitignore 新增 models/raw/、dist/models/、pp/models_raw/、*.onnx.stamp、*.tmp.onnx 规则；oice_daemon 测试资产根同步指向 pp/models_raw。
+- **验证记录**：nsure_sherpa_models.ps1 -CheckOnly 在双端原始目录共 14 个模型/词表文件全部 [OK] 退出 0；在 models/raw/ 与 pp/models_raw/ 注入测试 .onnx、.onnx.stamp、.tmp.onnx 后 git status --short 无 Untracked 输出，移除后恢复正常。
