@@ -971,8 +971,12 @@ pub fn load_show_floating_bar() -> bool {
 }
 
 pub fn load_floating_bar_position() -> Option<(i32, i32)> {
-    let x = setting_dword("FloatingBarX").map(|value| value as i32);
-    let y = setting_dword("FloatingBarY").map(|value| value as i32);
+    let snapshot = read_settings_snapshot();
+    let read = |name: &str| {
+        snapshot_dword(snapshot.as_ref(), name).or_else(|| read_dword_registry(name))
+    };
+    let x = read("FloatingBarX").map(|value| value as i32);
+    let y = read("FloatingBarY").map(|value| value as i32);
     match (x, y) {
         (Some(x), Some(y))
             if x != FLOATING_BAR_POSITION_UNSET && y != FLOATING_BAR_POSITION_UNSET =>

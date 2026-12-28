@@ -199,7 +199,6 @@ pub struct FloatingBarWindow {
     visible: bool,
     x: i32,
     y: i32,
-    placed: bool,
     width: i32,
     height: i32,
     dragging: bool,
@@ -236,7 +235,6 @@ impl FloatingBarWindow {
             visible: false,
             x,
             y,
-            placed: false,
             width: 0,
             height: 0,
             dragging: false,
@@ -530,21 +528,25 @@ impl FloatingBarWindow {
                 work = area;
             }
         }
-        let margin = scale(24, self.dpi);
-        let x = work.right - width - margin;
-        let y = work.top + margin;
+        // Default to the bottom-right corner of the work area, just above the
+        // taskbar. The work area already excludes the taskbar.
+        let margin_x = scale(24, self.dpi);
+        let margin_y = scale(16, self.dpi);
+        let x = work.right - width - margin_x;
+        let y = work.bottom - height - margin_y;
         clamp_position(x, y, width, height)
     }
 
     fn placement(&mut self, width: i32, height: i32) -> (i32, i32) {
-        let (x, y) = if self.placed && self.x != config::FLOATING_BAR_POSITION_UNSET {
+        let (x, y) = if self.x != config::FLOATING_BAR_POSITION_UNSET
+            && self.y != config::FLOATING_BAR_POSITION_UNSET
+        {
             clamp_position(self.x, self.y, width, height)
         } else {
             self.default_position(width, height)
         };
         self.x = x;
         self.y = y;
-        self.placed = true;
         (x, y)
     }
 
@@ -764,7 +766,6 @@ impl FloatingBarWindow {
                         if x != self.x || y != self.y {
                             self.x = x;
                             self.y = y;
-                            self.placed = true;
                             self.drag_moved = true;
                             SetWindowPos(
                                 self.hwnd,
