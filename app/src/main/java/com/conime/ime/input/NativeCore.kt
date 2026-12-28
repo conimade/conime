@@ -16,6 +16,7 @@ import java.nio.channels.FileChannel
 internal object NativeCore {
 
     private const val ASSET = "conime_core.bin"
+    private const val USER_HOTWORDS_FILE = "user_hotwords.bin"
 
     @Volatile
     private var handle = 0L
@@ -49,6 +50,7 @@ internal object NativeCore {
         try {
             if (!loadLibrary()) return false
             val descriptor = context.assets.openFd(ASSET)
+            val hotwordsPath = java.io.File(context.filesDir, USER_HOTWORDS_FILE).absolutePath
             val buffer = try {
                 // Duplicate the descriptor so closing our stream cannot close
                 // the asset manager's copy.
@@ -63,67 +65,136 @@ internal object NativeCore {
             } finally {
                 descriptor.close()
             }
-            val created = nativeCreate(buffer)
+            val created = nativeCreate(buffer, hotwordsPath)
             if (created == 0L) return false
             mapping = buffer
             handle = created
             state = STATE_READY
+            nativeLoadVoiceLearner(created, hotwordsPath)
         } catch (_: Throwable) {
             // A missing or unreadable core must never crash the IME.
         }
         return state == STATE_READY
     }
 
+    @Synchronized
     fun candidates(prefix: String, traditional: Boolean): IntArray {
         val current = handle
         if (current == 0L) return EMPTY
         return nativeCandidates(current, prefix, traditional) ?: EMPTY
     }
 
+    @Synchronized
     fun allCandidates(): IntArray {
         val current = handle
         if (current == 0L) return EMPTY
         return nativeAllCandidates(current) ?: EMPTY
     }
 
+    @Synchronized
     fun isPrefix(prefix: String): Boolean {
         val current = handle
         return current != 0L && nativeIsPrefix(current, prefix)
     }
 
+    @Synchronized
     fun toOutput(text: String, direction: Int): String {
         val current = handle
         if (current == 0L) return text
         return nativeToOutput(current, text, direction)
     }
 
+    @Synchronized
     fun english(prefix: String, limit: Int): String {
         val current = handle
         if (current == 0L) return ""
         return nativeEnglish(current, prefix, limit)
     }
 
+    @Synchronized
     fun setLearned(key: String, chars: String) {
         val current = handle
         if (current != 0L) nativeSetLearned(current, key, chars)
     }
 
+    @Synchronized
     fun clearLearned() {
         val current = handle
         if (current != 0L) nativeClearLearned(current)
     }
 
+    @Synchronized
     fun learn(buffer: String, codePoint: Int) {
         val current = handle
         if (current != 0L) nativeLearn(current, buffer, codePoint)
     }
 
+    @Synchronized
     fun setLearningEnabled(enabled: Boolean) {
         val current = handle
         if (current != 0L) nativeSetLearningEnabled(current, enabled)
     }
 
+    @Synchronized
+    fun onVoiceCommitted(text: String) {
+        val current = handle
+        if (current != 0L && text.isNotEmpty()) nativeVoiceCommitted(current, text)
+    }
+
+    @Synchronized
+    fun onBackspace() {
+        val current = handle
+        if (current != 0L) nativeVoiceBackspace(current)
+    }
+
+    @Synchronized
+    fun onManualCommit(text: String) {
+        val current = handle
+        if (current != 0L && text.isNotEmpty()) nativeVoiceManualCommit(current, text)
+    }
+
+    @Synchronized
+    fun flushVoiceLearner() {
+        val current = handle
+        if (current != 0L) nativeVoiceFlush(current)
+    }
+
+    @Synchronized
+    fun saveVoiceLearner(): Boolean {
+        val current = handle
+        if (current == 0L) return false
+        return nativeVoiceSave(current)
+    }
+
+    /** Persist the learned word list off the UI thread (keyboard hide path). */
+    fun saveVoiceLearnerAsync() {
+        Thread({ saveVoiceLearner() }, "conime-voice-save").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    @Synchronized
+    fun clearVoiceLearner(): Boolean {
+        val current = handle
+        if (current == 0L) return false
+        return nativeVoiceClear(current)
+    }
+
+    /** Apply learned tone-tolerant homophone corrections before final output. */
+    @Synchronized
+    fun correctVoiceText(text: String): String {
+        val current = handle
+        if (current == 0L || text.isEmpty()) return text
+        return try {
+            nativeCorrectVoiceText(current, text) ?: text
+        } catch (_: Throwable) {
+            text
+        }
+    }
+
     /** Clean dictation text; works even when the dictionary failed to load. */
+    @Synchronized
     fun cleanVoiceText(text: String, chinese: Boolean): String {
         if (text.isEmpty() || !loadLibrary()) return text
         return try {
@@ -134,16 +205,36 @@ internal object NativeCore {
     }
 
     /** Clean one committed voice segment; forced cuts drop trailing sentence punctuation. */
+    @Synchronized
     fun cleanVoiceSegment(text: String, chinese: Boolean, isForcedCut: Boolean): String {
         if (text.isEmpty() || !loadLibrary()) return text
         return try {
-            nativeCleanVoiceSegment(text, chinese, isForcedCut) ?: text
+            val current = handle
+            if (current != 0L) {
+                nativeCleanVoiceSegmentLearned(current, text, chinese, isForcedCut) ?: text
+            } else {
+                nativeCleanVoiceSegment(text, chinese, isForcedCut) ?: text
+            }
         } catch (_: Throwable) {
             text
         }
     }
 
-    private external fun nativeCreate(buffer: ByteBuffer): Long
+    private external fun nativeCreate(buffer: ByteBuffer, hotwordsPath: String): Long
+    private external fun nativeLoadVoiceLearner(handle: Long, path: String): Boolean
+    private external fun nativeVoiceCommitted(handle: Long, text: String)
+    private external fun nativeVoiceBackspace(handle: Long)
+    private external fun nativeVoiceManualCommit(handle: Long, text: String)
+    private external fun nativeVoiceFlush(handle: Long)
+    private external fun nativeVoiceSave(handle: Long): Boolean
+    private external fun nativeVoiceClear(handle: Long): Boolean
+    private external fun nativeCorrectVoiceText(handle: Long, text: String): String?
+    private external fun nativeCleanVoiceSegmentLearned(
+        handle: Long,
+        text: String,
+        chinese: Boolean,
+        isForcedCut: Boolean
+    ): String?
     private external fun nativeDestroy(handle: Long)
     private external fun nativeCandidates(handle: Long, prefix: String, traditional: Boolean): IntArray?
     private external fun nativeAllCandidates(handle: Long): IntArray?

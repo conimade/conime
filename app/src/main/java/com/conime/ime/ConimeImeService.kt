@@ -19,6 +19,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodSubtype
 import com.conime.ime.input.EnglishEngine
+import com.conime.ime.input.NativeCore
 import com.conime.ime.input.ZhuyinEngine
 import com.conime.ime.keyboard.Key
 import com.conime.ime.keyboard.KeyAction
@@ -152,6 +153,8 @@ class ConimeImeService : InputMethodService(),
         Log.i(VOICE_LOG, "onFinishInputView finishing=$finishingInput")
         cancelVoiceSession("onFinishInputView")
         voice?.stopPreRoll()
+        NativeCore.flushVoiceLearner()
+        NativeCore.saveVoiceLearnerAsync()
         resetComposingState()
         super.onFinishInputView(finishingInput)
     }
@@ -327,8 +330,10 @@ class ConimeImeService : InputMethodService(),
         val text = candidates.getOrNull(index) ?: return
         when (mode) {
             Mode.ZHUYIN -> {
-                ic?.commitText(zhuyinEngine.toOutput(text), 1)
+                val output = zhuyinEngine.toOutput(text)
+                ic?.commitText(output, 1)
                 if (!privateField) zhuyinEngine.learn(zhuyinBuffer, text)
+                recordManualCommit(output)
                 zhuyinBuffer = ""
                 refreshCandidateBar()
             }
@@ -336,7 +341,9 @@ class ConimeImeService : InputMethodService(),
                 val cased = english.matchCase(text, englishWord)
                 ic?.commitText(cased, 1)
                 if (!privateField) english.learn(cased)
+                recordManualCommit(cased)
                 ic?.commitText(" ", 1)
+                recordManualCommit(" ")
                 englishWord = ""
                 shift = false
                 scheduleLayoutUpdate()
@@ -434,8 +441,10 @@ class ConimeImeService : InputMethodService(),
         if (zhuyinBuffer.isEmpty()) return
         val top = candidates.firstOrNull()
         if (top != null) {
-            ic?.commitText(zhuyinEngine.toOutput(top), 1)
+            val output = zhuyinEngine.toOutput(top)
+            ic?.commitText(output, 1)
             if (!privateField) zhuyinEngine.learn(zhuyinBuffer, top)
+            recordManualCommit(output)
         } else {
             ic?.finishComposingText()
         }
@@ -462,12 +471,16 @@ class ConimeImeService : InputMethodService(),
             if (commitTyped) {
                 ic?.commitText(word, 1)
                 if (!privateField) english.learn(word)
+                recordManualCommit(word)
             } else {
                 ic?.finishComposingText()
             }
             englishWord = ""
         }
-        if (appendSpace) ic?.commitText(" ", 1)
+        if (appendSpace) {
+            ic?.commitText(" ", 1)
+            recordManualCommit(" ")
+        }
         refreshCandidateBar()
     }
 
@@ -475,6 +488,15 @@ class ConimeImeService : InputMethodService(),
         val connection = ic ?: return
         val deleted = connection.deleteSurroundingTextInCodePoints(1, 0)
         if (!deleted) connection.deleteSurroundingText(1, 0)
+    }
+
+    private fun deleteCommittedOne() {
+        deleteOne()
+        if (!privateField) NativeCore.onBackspace()
+    }
+
+    private fun recordManualCommit(text: String) {
+        if (!privateField && text.isNotEmpty()) NativeCore.onManualCommit(text)
     }
 
     private fun handleBackspace() {
@@ -491,7 +513,7 @@ class ConimeImeService : InputMethodService(),
                     }
                     refreshCandidateBar()
                 } else {
-                    deleteOne()
+                    deleteCommittedOne()
                 }
             }
 
@@ -502,11 +524,11 @@ class ConimeImeService : InputMethodService(),
                     if (next.isEmpty()) ic?.finishComposingText() else ic?.setComposingText(next, 1)
                     refreshCandidateBar()
                 } else {
-                    deleteOne()
+                    deleteCommittedOne()
                 }
             }
 
-            else -> deleteOne()
+            else -> deleteCommittedOne()
         }
     }
 
@@ -517,20 +539,28 @@ class ConimeImeService : InputMethodService(),
                     finalizeZhuyinSyllable()
                 } else {
                     ic?.commitText(" ", 1)
+                    recordManualCommit(" ")
                 }
             }
 
             Mode.ENGLISH -> {
                 if (englishWord.isNotEmpty()) commitEnglishWord(appendSpace = true)
-                else ic?.commitText(" ", 1)
+                else {
+                    ic?.commitText(" ", 1)
+                    recordManualCommit(" ")
+                }
             }
 
-            else -> ic?.commitText(" ", 1)
+            else -> {
+                ic?.commitText(" ", 1)
+                recordManualCommit(" ")
+            }
         }
     }
 
     private fun handleEnter() {
         finalizePendingInput()
+        recordManualCommit("\n")
         if (!sendDefaultEditorAction(true)) {
             ic?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
             ic?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
@@ -543,6 +573,7 @@ class ConimeImeService : InputMethodService(),
     private fun commitDirect(text: String) {
         if (text.isEmpty()) return
         ic?.commitText(text, 1)
+        recordManualCommit(text)
         refreshCandidateBar()
     }
 
@@ -937,11 +968,20 @@ class ConimeImeService : InputMethodService(),
             showVoiceListening()
             return
         }
+        // Apply learned tone-tolerant corrections after cleanup/dedup and
+        // before final output, then remember the committed text so a
+        // backspace + manual retype can teach the next correction.
+        val finalText = if (privateField) {
+            trimmed
+        } else {
+            NativeCore.correctVoiceText(trimmed).trim().ifEmpty { trimmed }
+        }
         // commitText replaces the current composing range with the finalized
         // text and leaves the cursor at its end; the local composing flag is
         // cleared so the next segment's partial starts a fresh range.
-        commitVoiceText(trimmed)
-        voiceCommittedChars += trimmed.codePointCount(0, trimmed.length)
+        commitVoiceText(finalText)
+        if (!privateField) NativeCore.onVoiceCommitted(finalText)
+        voiceCommittedChars += finalText.codePointCount(0, finalText.length)
         if (keepNewerPreview) restoreVoicePreview(previewId, previewText)
         showVoiceListening()
     }

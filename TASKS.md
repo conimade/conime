@@ -74,7 +74,7 @@
 
 ## Phase 2: 双端宿主事件埋点与设置项
 
-### [ ] T06: Android 端接入事件埋点与持久化路径 (`ConimeImeService.kt`)
+### [x] T06: Android 端接入事件埋点与持久化路径 (`ConimeImeService.kt`)
 - **目标**：在 Android 输入法生命周期中准确转发语音上屏、退格、手动上屏与存盘信号。
 - **修改范围**：`app/src/main/java/com/conime/ime/input/NativeCore.kt`、`ConimeImeService.kt`
 - **具体要求**：
