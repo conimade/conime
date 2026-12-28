@@ -704,3 +704,9 @@
 - [x] 在 pp/build.gradle 的 ndroid.androidResources 中配置 ignoreAssetsPattern，追加 *.stamp 与 *.tmp.onnx 过滤规则，同时保留 
 oCompress += ['bin', 'onnx']。
 - **验证记录**：在生成资产目录中放置临时 	est.stamp 与 	est.tmp.onnx 后执行 gradlew.bat assembleDebug，编译成功；检查 pp-debug.apk 确认不存在 .stamp/.tmp.onnx 文件，且 5 个 .onnx 模型条目均为 stored（compress_type=0）；验证后已删除临时测试文件。
+## T-OPT-07: 双端端到端加载验证与冷启动性能基准测试
+- [x] 在零 Rust/Kotlin 业务源码修改前提下完成双端真实模型加载、识别与降级兜底验证，结果记录至 `docs/onnx-offline-optimization-verification.md`：
+  - **Windows**：`conime-voice` 真实守护进程链路加载 `dist\models\sherpa` 优化模型（ORT_ENABLE_ALL）并完成 0.5s 静音预热与 `zh_filler.wav` 中文定稿识别（`啊，我觉得明天可以去公园`），无算子/元数据错误；3 次独立进程中位数加载+预热 2685.4 ms → 1457.2 ms（-45.7%），`PeakWorkingSetSize` 402.6 MB → 380.4 MB（-22.2 MB）。原始模型 `app/models_raw/sherpa` 同链路加载与识别正常。
+  - **Android**：OnePlus GM1910 / Android 12 Debug APK 内置 `--target android`（ORT_ENABLE_EXTENDED）优化模型经 `OnlineRecognizer` / `OfflineRecognizer` / `Vad` 初始化与预热无 `OrtException`，识别输出 `啊，我觉得明天可以去公园。` 且 VAD 命中 1 段；外部同条件 2 次运行均值加载 12505 ms → 5529 ms（-55.8%），`VmHWM` 448.9 MB → 441.3 MB，PSS 389.6 MB → 383.3 MB；APK 内置 assets 模式加载 5854–5998 ms 同样正常。
+  - **兼容性与兜底**：发现 Windows 目标优化产物含 `com.microsoft.nchwc:Conv`，不可跨目标用于 Android 运行时（报 `not a registered function/op`），双端构建已按 target 隔离；Android 灌入非法 `__fallback_test.onnx` 实测 `optimizeOnnxModelsForAndroid` 自动回退复制原始模型（`optimized=5, fallback=1, copied=2`）并清理恢复；原始模型双端均可正常加载识别。
+  - **清理**：临时 Windows/Android 验证入口与设备端临时模型均已删除，无业务源码修改。

@@ -4,27 +4,6 @@
 > 执行规范：严格按阶段顺序逐个认领并执行单个任务，完成当前任务的构建与验收后再进入下一个。
 
 
-## Phase: ONNX 模型构建期离线图优化（Windows & Android 零代码入侵方案）
-
-> **背景与目标**：由于 `sherpa-onnx` 2.0.4 的 C-API / Rust / Kotlin 封装均未暴露 `SessionOptions` 或 `optimized_model_filepath`，本阶段通过在构建期离线执行 ONNX Runtime 图融合与序列化，消除客户端首次加载时的图优化耗时与内存峰值，且不修改任何 Rust/Kotlin 运行时推理代码。
-
----
-
-
-### [ ] T-OPT-07: 双端端到端加载验证与冷启动性能基准测试
-- **前置依赖**: T-OPT-04, T-OPT-06
-- **目标文件**: 无需修改业务源码（可记录测试结果至 `docs/` 或验证日志）
-- **实现要求**:
-  1. **Windows 端验证**：启动加载 `dist\models\` 下优化后模型的 Rust 语音识别服务，验证 `sherpa-onnx` 2.0.4 能正常解析模型 Metadata、完成 SenseVoice / Silero VAD 初始化并输出正确中文识别文本。
-  2. **Android 端验证**：将包含优化后模型的 Debug APK 安装至真机/模拟器，验证 `SherpaOnnx` Kotlin 初始化无 `OrtException` 或算子不支持崩溃，且语音识别功能正常。
-  3. **性能对比记录**：对比优化前（原始模型）与优化后（离线图优化模型）在双端的首次模型加载耗时（ms）与初始化阶段峰值内存占用（MB）。
-  4. **真实模型兼容性验证**：使用当前真实模型（SenseVoice 约 240MB、Zipformer 三件套、Silero VAD）完成优化与加载验证；若 `sherpa-onnx` 2.0.4 对优化后模型存在算子或元数据兼容问题，记录问题并确认自动降级原始模型的构建路径可用。
-- **验收标准 (DoD)**:
-  - Windows 与 Android 双端均在零 Rust/Kotlin 业务代码修改的前提下顺利加载模型并完成端到端离线语音转写，且首次加载耗时明显下降。
-  - 记录双端优化前后加载耗时与峰值内存数据至 `docs/`，并说明降级兜底验证结果。
-
-
-
 ## 性能优化专项（v1.2.5 之后）
 
 > **执行约束**：涉及 `conime_core.bin` 格式变更时，须同步更新 `tools/build_core_data.py` 与 `rust/conime-core`，重新生成资产文件，并确保 `SelfTestActivity` 差分测试与 Windows `engine_tests` 全部通过。
