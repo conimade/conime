@@ -1,6 +1,7 @@
 param(
     [string]$Root = '',
-    [switch]$SileroVadOnly
+    [switch]$SileroVadOnly,
+    [switch]$CheckOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,7 +19,16 @@ function Get-Sha256 {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         return $null
     }
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        $hashBytes = $sha.ComputeHash($stream)
+        return ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        $sha.Dispose()
+    }
 }
 
 function Test-Asset {
@@ -139,16 +149,6 @@ $silero = @{
     Relative = 'app\src\main\assets\sherpa\silero_vad.onnx'
     Sha256 = '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6'
 }
-if (-not (Test-Asset $silero)) {
-    $destination = Join-Path $Root $silero.Relative
-    Save-VerifiedDownload -Url ($releaseBase + '/silero_vad.onnx') -Destination $destination -ExpectedSha256 $silero.Sha256
-    Write-Host ('[models] installed ' + $silero.Relative)
-}
-
-if ($SileroVadOnly) {
-    Write-Host '[models] Silero VAD is ready.'
-    exit 0
-}
 
 $streamSpecs = @(
     @{
@@ -168,7 +168,6 @@ $streamSpecs = @(
         Sha256 = 'a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3'
     }
 )
-Ensure-FromArchive -Specs $streamSpecs -ArchiveUrl ($releaseBase + '/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2') -ArchiveName 'streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2'
 
 $senseSpecs = @(
     @{
@@ -180,6 +179,52 @@ $senseSpecs = @(
         Sha256 = 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc'
     }
 )
+
+$allSpecs = @($silero) + @($streamSpecs) + @($senseSpecs)
+
+if ($CheckOnly) {
+    $missingCount = 0
+    foreach ($spec in $allSpecs) {
+        $path = Join-Path $Root $spec.Relative
+        $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+        if ($null -eq $item -or $item.PSIsContainer) {
+            Write-Host ('[MISSING] model ' + $spec.Relative + ' - file not found')
+            $missingCount++
+            continue
+        }
+        if ($item.Length -eq 0) {
+            Write-Host ('[MISSING] model ' + $spec.Relative + ' - file is empty')
+            $missingCount++
+            continue
+        }
+        $sha = Get-Sha256 $path
+        if ($sha -ne $spec.Sha256) {
+            Write-Host ('[MISSING] model ' + $spec.Relative + ' - sha256 mismatch (got ' + $sha + ')')
+            $missingCount++
+            continue
+        }
+        Write-Host ('[OK]      model ' + $spec.Relative + ' - ' + $item.Length + ' bytes, sha256 verified')
+    }
+    if ($missingCount -gt 0) {
+        Write-Host ('[models] ' + $missingCount + ' of ' + $allSpecs.Count + ' model assets are missing; run build.cmd to download them automatically.')
+        exit 1
+    }
+    Write-Host ('[models] all ' + $allSpecs.Count + ' model assets are ready.')
+    exit 0
+}
+
+if (-not (Test-Asset $silero)) {
+    $destination = Join-Path $Root $silero.Relative
+    Save-VerifiedDownload -Url ($releaseBase + '/silero_vad.onnx') -Destination $destination -ExpectedSha256 $silero.Sha256
+    Write-Host ('[models] installed ' + $silero.Relative)
+}
+
+if ($SileroVadOnly) {
+    Write-Host '[models] Silero VAD is ready.'
+    exit 0
+}
+
+Ensure-FromArchive -Specs $streamSpecs -ArchiveUrl ($releaseBase + '/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2') -ArchiveName 'streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2'
 Ensure-FromArchive -Specs $senseSpecs -ArchiveUrl ($releaseBase + '/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2') -ArchiveName 'sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2'
 
 Write-Host '[models] all sherpa model assets are ready.'

@@ -7,7 +7,8 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `build.cmd` | 极薄的批处理启动器：切换 UTF-8 代码页、定位脚本、以固定 Windows PowerShell 5.1 调用 `tools\build_gui.ps1` 并透传参数与退出码 |
+| `build.cmd` | 批处理启动器：切换 UTF-8 代码页、模型资源预检、以固定 Windows PowerShell 5.1 调用 `tools\build_gui.ps1` 并透传参数与退出码 |
+| `tools\ensure_sherpa_models.ps1` | `.onnx` / `tokens.txt` 模型资源预检与自动下载解压（校验 SHA256，支持 `-CheckOnly` 仅报告缺失状态） |
 | `tools\build_gui.ps1` | 全部逻辑：WinForms UI、环境检测、自动安装、构建任务编排、日志与失败处理（约 1380 行，UTF-8 with BOM） |
 | `windows\package_nsis.ps1` | Windows 构建任务实际调用的脚本（`-Test` 执行 Release 构建、测试与 NSIS 打包） |
 | `gradlew.bat` | Android 构建任务实际调用的 Gradle Wrapper（`assembleDebug`） |
@@ -50,13 +51,16 @@ build_gui.ps1
 setlocal
 chcp 65001 >nul
 set "ROOT=%~dp0"
-set "PS1=%ROOT%tools\build_gui.ps1"
-if not exist "%PS1%" (
-    echo Missing build helper: %PS1%
-    exit /b 1
-)
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %*
+set "PS1=%ROOT%\tools\build_gui.ps1"
+set "ENSURE=%ROOT%\tools\ensure_sherpa_models.ps1"
+set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+rem 校验脚本存在；检测参数中是否含 -CheckOnly
+rem -CheckOnly：仅调用 ensure_sherpa_models.ps1 -CheckOnly 并汇总退出码，不自动下载
+rem 普通模式：先调用 ensure_sherpa_models.ps1 自动检测并下载缺失模型，失败则退出 1
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%ENSURE%" -Root "%ROOT%"
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %*
 set "EXIT_CODE=%ERRORLEVEL%"
+if not "%MODEL_EXIT%"=="0" set "EXIT_CODE=1"
 exit /b %EXIT_CODE%
 ```
 
@@ -64,9 +68,12 @@ exit /b %EXIT_CODE%
 
 - 使用绝对路径调用系统自带的 PowerShell 5.1，避免依赖 `PATH` 或 PowerShell 7。
 - `-NoProfile` 防止用户配置文件污染；`-ExecutionPolicy Bypass` 仅对本次进程放宽策略，不改系统配置。
+- 普通构建前自动校验 `app\src\main\assets\sherpa\` 下必需的 `.onnx` 与 `tokens.txt`（存在、非空且 SHA256 匹配），缺失时打印 `[models] missing ...` 并从 `k2-fsa/sherpa-onnx` 官方 Release 下载解压到目标位置。
+- `-CheckOnly` 模式下模型预检只输出 `[OK]` / `[MISSING]` 报告，不下载、不覆盖；模型或环境任一缺失时整体退出码为 1。
 - `%*` 原样透传参数（`1`、`3 -CheckOnly` 等），参数合法性由 PowerShell 的 `param([ValidateSet('1','2','3')][string]$Choice, [switch]$CheckOnly)` 校验；非法值由 PowerShell 报错并返回非 0。
 - 用 `%~dp0` 定位脚本，支持从任意工作目录、含空格/中文的路径启动。
-- `build.cmd` 本身保持纯 ASCII 编码即可；`build_gui.ps1` 必须保存为 **UTF-8 with BOM**，否则 Windows PowerShell 5.1 会把中文按 ANSI 读取导致乱码或解析错误。
+- `build.cmd` 本身保持纯 ASCII 编码即可；`build_gui.ps1` 必须保存为 **UTF-8 with BOM**，否则 Windows PowerShell 5.1 会把中文按 ANSI 读取导致乱码或解析错误；`ensure_sherpa_models.ps1` 使用纯 ASCII 输出以兼容 5.1。
+- 模型文件（`*.onnx`、`*.wav`）由 `.gitignore` 排除，不纳入 Git 版本控制，由本脚本按需恢复。
 
 ## 4. 脚本分区与关键函数
 

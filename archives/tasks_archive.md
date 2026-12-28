@@ -570,3 +570,12 @@
     - **对齐 SenseVoice 最佳采样窗口（15~20s 自动分段）**：当单次按住说话超过 `15~20` 秒时，在 Silero VAD 检测到 `0.8~1.2` 秒静音停顿点处自动切片，将前半段音频提前送入 SenseVoice 定稿上屏并清空该段缓冲，避免超长音频注意力衰减导致吞字或漏字。
   - **验收标准**：用户高频英文词与专有名词流式识别准确率明显提升；短促单字不再误判为日韩语被丢弃；连续长按说话超过 25 秒可自动分段上屏且不漏字。
   - **归档验证**：Rust `conime-core` 新增 `build_hotwords_text`/`read_entries_from_file`/`write_hotwords_file`（内置 `TSF/Rust/Bopomofo/Conime` + 学习纠错词，原子写入）；Android 新增 `VoiceHotwords` 从 `SharedPreferences` 与 `user_hotwords.bin` 生成 `filesDir/voice_hotwords.txt`；双端流式 Zipformer 改用 `modified_beam_search` 并注入 `hotwords_file` 与 `hotwords_score = 2.0`。双端 SenseVoice 默认 `auto`，对空/乱码/日韩拒识/低置信单音节按键盘主语言（`zh`/`en`）兜底重解码一次（Windows 懒加载缓存兜底识别器）。长语音分段沿用已上线的 3s/700ms 零延迟分段管线（优先自然停顿），单元测试覆盖 25 秒连续流自动切片：`cargo test -p conime-core`、`cargo test -p conime-voice --lib`（25 项）、`:app:testDebugUnitTest`（含新增 `VoiceHotwordsTest` 4 项与 `AudioSegmenterTest` 12 项）、`cargo check --all`、`assembleDebug` 均通过。
+
+- [x] **T12: 大文件 Git 忽略配置与 `build.cmd` 自动检测下载 `.onnx` 模型资源**
+  - **目标文件**：`.gitignore`、`build.cmd`（及底层调用的构建检查脚本）
+  - **具体要求**：
+    - **禁止大文件纳入 Git 版本控制**：在根目录 `.gitignore` 中添加 `*.onnx` 和 `*.wav` 忽略规则，避免庞大的模型权重文件与测试音频录音污染 Git 仓库历史。
+    - **构建前自动检测与下载 `.onnx` 资源**：在 `build.cmd` 的构建环境与资源预检阶段，自动校验 `app/src/main/assets/sherpa/` 下全部必需的 `.onnx` 模型文件（流式 Zipformer 模型、SenseVoice int8 模型及 `silero_vad.onnx`）是否存在且非空。
+    - **缺失提示与自动拉取**：若检测到缺失任意 `.onnx` 模型文件，在 `build.cmd` 界面/日志中提示缺失项并自动从官方 GitHub Release（`k2-fsa/sherpa-onnx`）下载解压至对应目录（支持 `-CheckOnly` 模式下报告缺失状态）。
+  - **验收标准**：`git status` 不会追踪任何 `.onnx` 或 `.wav` 文件；删除本地某个 `.onnx` 后运行 `build.cmd` 可自动检测到缺失并重新下载恢复，随后正常完成构建。
+  - **归档验证**：`.gitignore` 已含 `*.onnx`/`*.wav` 规则，并以 `git rm --cached` 取消追踪 4 个 `.onnx` 模型文件（保留本地文件，`git ls-files` 无 `.onnx`/`.wav`）。`tools/ensure_sherpa_models.ps1` 新增 `-CheckOnly` 预检模式与纯 .NET SHA256 校验（不依赖 `Get-FileHash` 模块），逐项输出 `[OK]`/`[MISSING]` 并在缺失时返回 1；`build.cmd` 识别 `-CheckOnly` 时只预检不下载并汇总模型/环境退出码，普通构建按需校验非空与 SHA256 后自动下载解压。实测 `build.cmd 3 -CheckOnly` 全绿退出 0；移除 `silero_vad.onnx` 后 `-CheckOnly` 正确报告缺失并退出 1，恢复后重新通过（本机无外网，实际下载链路未联网复测）。

@@ -51,7 +51,8 @@ Rust 工具链与多个 target、MSVC Build Tools、NSIS（amd64-unicode）、JD
 - `build.cmd` 必须可从任意当前目录调用（使用脚本自身目录定位仓库根）。
 - 无参数：打开图形界面。
 - `build.cmd 1`：Windows + Android；`build.cmd 2`：Windows；`build.cmd 3`：Android。
-- 可选参数 `-CheckOnly`：只做环境检查并输出结果，不安装、不构建。
+- 可选参数 `-CheckOnly`：只做环境与模型资源检查并输出结果，不安装、不下载、不构建。
+- 构建前自动校验 `app\src\main\assets\sherpa\` 下必需的 `.onnx` 模型与 `tokens.txt`；缺失时提示缺失项并自动从官方 Release 下载解压恢复。
 - 非法参数（如 `build.cmd 9`）应报错并以非 0 退出码结束。
 - 将 PowerShell 的退出码原样作为 `build.cmd` 的退出码。
 - `tools\build_gui.ps1` 缺失时给出提示并退出 1。
