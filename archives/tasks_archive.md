@@ -747,3 +747,9 @@ oCompress += ['bin', 'onnx']。
 - [x] `KeyboardLayout` 新增稳定 `cacheKey`，由 `KeyLayouts` 为注音、英文（含 Shift）、符号页（含分类/页码/逗号）与 Emoji 页分别生成；`KeyboardView` 以 `(cacheKey, 视图宽度, 行高, 主题背景/文字色)` 为键缓存已计算按键矩形的 `Slot` 列表及末行锚点，命中时跳过权重遍历与资源加载。
 - [x] 新增图标 `Drawable` 缓存（按资源 ID、着色、透明度共享退格/回车/Shift/Emoji 图标），主题变化时清空布局与图标缓存并重新着色；两个 `LinkedHashMap` 均有容量上限（各 24 项，LRU 淘汰），几何变化时重建独立 `Slot` 而非修改缓存矩形。
 - **验证记录**：`.\gradlew.bat assembleDebug` 构建成功（仅存量编译警告）。
+
+## T-PERF-08: 双端自动化测试与真机基准对比
+- [x] Windows 执行 `windows\build.ps1 -Test` 全绿：`conime-core` 37、`conime-ui` 16、`conime-voice` 25+`voice_daemon` 6、`conime-voice-protocol` 6 项单测全部通过，`engine_tests` 与 `com_smoke` 全部检查通过。期间修复测试基础设施三处问题：`tools\ensure_sherpa_models.ps1` 兼容 Rust `canonicalize()` 传入的 `\\?\` 路径（Windows PowerShell 5.1 会解析为带 provider 前缀的路径）；`voice_daemon` 测试在 `app/models_raw` 暂存最新 `conime_core.bin` 以恢复简繁输出转换链路；`SelfTestActivity` 在字形预热完成前对完整候选应用 `filterGlyphs` 后再差分比对。
+- [x] Android 执行 `.\gradlew.bat testDebugUnitTest` 与 `.\gradlew.bat assembleDebug` 通过，`adb install -r` 安装到 OnePlus GM1910 / Android 12，`SelfTestActivity` 74,394 项检查 0 差异（注音前缀 11,647、转换 61,924、英文前缀 801、语音切分/强制切分与简繁模式）。
+- [x] 同机 `BenchmarkActivity`（停用 IME 避免语音模型干扰）两次实测：冷启动约 69–70 ms；四模式候选平均 0.89–1.00 / 0.80–0.89 / 0.77–0.74 / 0.67–0.59 ms（最坏 2.1–4.3 ms）；`toOutput` 20,000 次 53–55 ms；关闭语音 PSS 约 51 MB；候选栏更新 200 次 1.2 ms；键盘重排 + 绘制 200 次约 160 ms；展开候选面板 100 次约 420–426 ms（与 T-PERF-06 记录的 412 ms 同量级，总耗时仍由 `KeyboardHost` 展开态测量与动画主导）。基准与说明同步更新至 `README.md`。
+- **验证记录**：双端自动化测试全部通过；Android 基准数据已记录，`TASKS.md` 已清空性能优化专项待办并归档。

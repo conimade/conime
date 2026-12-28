@@ -134,6 +134,8 @@
 
 v1.2.1 将 Android native 核心与 Windows TSF 壳/实现 DLL、设置和托盘全部从 C++17 迁移到 Rust；v1.2.2 调整 Windows 长按输入模式的候选顺序，将注音/声调放到最后（例如长按 `,` 键依次为 `，`、`＜`、`ㄝ`）；v1.2.4 优化 Windows 冷启动（延迟虚拟键盘与字体预热、按真实 DPI 建字体、后台拉起托盘）并把候选查词改为后台流式分批填充，候选窗先显示首帧。Android 侧行为保持不变：Android 差分测试 74,372 项全部通过（0 差异）；OnePlus 7 Pro 实测冷启动约 51 ms，四种模式候选平均约 1.5 / 1.0 / 0.85 / 0.59 ms，`toOutput` 20,000 次约 56 ms，关闭语音时进程 PSS 约 48 MB，与 v1.2.0 持平或略优；Windows 侧 `windows\build.ps1 -Test` 的 `engine_tests` 与 `com_smoke` 全部通过，并生成 `Conime-1.2.2-x64.msi`。
 
+v1.2.5 性能优化专项（T-PERF-01–08）完成二进制字典英文有序索引与前缀表、注音前缀二分/热路径零 HashMap 去重、首次无字形缓存按需过滤、学习记录防抖写盘、展开候选面板页级绘制缓存以及键盘布局 Slot/Drawable 缓存。OnePlus 7 Pro（GM1910，Android 12）上 `BenchmarkActivity` 实测：引擎冷启动约 69–70 ms；简体 / 繁体 / 繁简 / 简繁四模式候选平均 0.89–1.00 / 0.80–0.89 / 0.77–0.74 / 0.67–0.59 ms（最坏 2.1–4.3 ms）；`toOutput` 20,000 次 53–55 ms；关闭语音时 PSS 约 51 MB；候选栏更新 200 次 1.2 ms；键盘重排 + 绘制 200 次约 160 ms；展开候选面板 100 次约 420–426 ms。Android 差分测试 74,394 项全部通过（0 差异）；Windows `windows\build.ps1 -Test` 全部单元测试、`engine_tests` 与 `com_smoke` 通过。
+
 调试构建内置差分测试与基准（不进入 release）：
 
 ```powershell

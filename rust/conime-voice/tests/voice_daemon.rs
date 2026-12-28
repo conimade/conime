@@ -41,6 +41,25 @@ fn assets_root() -> PathBuf {
             .status()
             .expect("run ensure_sherpa_models.ps1");
         assert!(status.success(), "ensure sherpa model assets failed");
+        // The daemon loads both models and `conime_core.bin` from one asset
+        // root. Raw models live under app/models_raw while the generated core
+        // dictionary stays in app/src/main/assets, so stage the latest copy.
+        let assets = root.join("app").join("models_raw");
+        let source = root
+            .join("app")
+            .join("src")
+            .join("main")
+            .join("assets")
+            .join("conime_core.bin");
+        let destination = assets.join("conime_core.bin");
+        let same = match (std::fs::read(&source), std::fs::read(&destination)) {
+            (Ok(left), Ok(right)) => left == right,
+            (Ok(_), Err(_)) => false,
+            _ => true,
+        };
+        if !same {
+            std::fs::copy(&source, &destination).expect("stage conime_core.bin for voice tests");
+        }
     });
     root.join("app").join("models_raw")
 }

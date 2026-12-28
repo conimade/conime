@@ -12,6 +12,14 @@ if (-not $Root) {
     $Root = Split-Path -Parent $PSScriptRoot
 }
 $Root = (Resolve-Path -LiteralPath $Root).Path
+$Root = $Root -replace '^Microsoft\.PowerShell\.Core\\FileSystem::', ''
+# Rust std::fs::canonicalize returns \\?\ verbatim paths on Windows; PowerShell
+# 5.1 / .NET Framework APIs such as File.OpenRead reject them, so normalize here.
+if ($Root.StartsWith('\\?\UNC\')) {
+    $Root = '\\' + $Root.Substring(8)
+} elseif ($Root.StartsWith('\\?\')) {
+    $Root = $Root.Substring(4)
+}
 $releaseBase = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models'
 
 function Get-Sha256 {

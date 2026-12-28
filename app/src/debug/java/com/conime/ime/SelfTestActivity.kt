@@ -84,7 +84,10 @@ class SelfTestActivity : Activity() {
             for (prefix in samples) {
                 checks++
                 val expected = legacy.candidates(prefix)
-                val actual = native.candidates(prefix)
+                val rawActual = native.candidates(prefix)
+                // 冷启动字形预热完成前，candidates() 只同步过滤候选条前 10 项，
+                // 其余候选由展开面板/翻页按需过滤；差分测试按完整过滤结果比对。
+                val actual = native.filterGlyphs(rawActual, 0, rawActual.size) ?: rawActual
                 if (expected != actual) {
                     fail("prefix mode=" + mode.name + " prefix=" + prefix +
                         " expected=" + expected.size + ":" + expected.take(8) +
