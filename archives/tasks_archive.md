@@ -700,3 +700,7 @@
 - [x] 在 `app/build.gradle` 注册带增量注解的 `optimizeOnnxModelsForAndroid` 任务（`inputs.dir(app/models_raw)`、`inputs.file(scripts/optimize_onnx.py)`、`outputs.dir(build/generated/assets/optimized_models)`），遍历原始模型：`.onnx` 调用 `scripts/optimize_onnx.py --target android` 并保留 `sherpa/` 相对子路径，失败或无可用 Python 环境时降级复制原始 `.onnx`；`tokens.txt` 等附属文件镜像拷贝；自动探测系统 Python + onnx/onnxruntime（缺失时尝试 pip 安装），不可用时回退到 uv 管理的 Python 3.12 venv。脚本产生的 `.stamp` 移出资产目录并缓存到 `build/model-cache/onnx-stamps`，保持资产目录干净并支持脚本级增量跳过。
 - [x] 将 `generated/assets/optimized_models` 挂载到 `sourceSets.main.assets`，并配置 `preBuild.dependsOn(optimizeOnnxModelsForAndroid)`；`app/src/main/assets/sherpa` 已由 T-OPT-03 移除，`app/models_raw` 不在 assets 源目录内，APK 中仅保留一份优化后的模型与 `tokens.txt`。
 - **验证记录**：首次执行 `gradlew.bat optimizeOnnxModelsForAndroid` 优化 5 个 `.onnx`、拷贝 2 个 `tokens.txt`（系统 Python 3.14 无兼容 wheel，自动回退到 uv Python 3.12 venv，onnx 1.17.0 / onnxruntime 1.19.2）；`gradlew.bat assembleDebug` 成功生成 APK，解压检查 `assets/sherpa/` 下仅含优化后的 encoder/decoder/joiner/silero_vad/sensevoice 模型与 tokens.txt，`.onnx` 与 `.bin` 均为 stored（compress_type=0），无残留 `.stamp`/`.tmp.onnx`/`models_raw`；随后再次执行 `gradlew.bat assembleDebug`，`optimizeOnnxModelsForAndroid` 显示 `UP-TO-DATE`。
+## T-OPT-06: Android 打包过滤 .stamp 辅助文件配置
+- [x] 在 pp/build.gradle 的 ndroid.androidResources 中配置 ignoreAssetsPattern，追加 *.stamp 与 *.tmp.onnx 过滤规则，同时保留 
+oCompress += ['bin', 'onnx']。
+- **验证记录**：在生成资产目录中放置临时 	est.stamp 与 	est.tmp.onnx 后执行 gradlew.bat assembleDebug，编译成功；检查 pp-debug.apk 确认不存在 .stamp/.tmp.onnx 文件，且 5 个 .onnx 模型条目均为 stored（compress_type=0）；验证后已删除临时测试文件。

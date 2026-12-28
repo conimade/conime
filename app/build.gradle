@@ -33,6 +33,8 @@ android {
         // are stored uncompressed and copied once to filesDir for file-backed
         // mmap loading instead of AssetManager heap reads.
         noCompress += ['bin', 'onnx']
+        // Never ship ONNX optimizer stamp markers or partial temp files inside the APK.
+        ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:*.stamp:*.tmp.onnx'
     }
 
     buildTypes {

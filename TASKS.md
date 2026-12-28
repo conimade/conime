@@ -11,17 +11,6 @@
 ---
 
 
-### [ ] T-OPT-06: Android 打包过滤 `.stamp` 辅助文件配置
-- **前置依赖**: T-OPT-05
-- **目标文件**: `app/build.gradle`
-- **实现要求**:
-  1. 在 `android.packaging` / `androidResources`（或 `aaptOptions.ignoreAssetsPattern`）中配置排除 `*.stamp` 与 `*.tmp.onnx`，防止构建生成的哈希标记文件被打包进最终 APK/AAB 占用体积或干扰模型目录遍历逻辑。
-  2. 保留 `noCompress += ['bin', 'onnx']`，确认优化后的 `.onnx` 仍以 stored（未压缩）方式打包。
-- **验收标准 (DoD)**:
-  - 检查构建产出的 APK `assets/` 目录，确认不存在任何 `.stamp` 或 `.tmp.onnx` 后缀文件，且 `.onnx` 仍为未压缩存储。
-
----
-
 ### [ ] T-OPT-07: 双端端到端加载验证与冷启动性能基准测试
 - **前置依赖**: T-OPT-04, T-OPT-06
 - **目标文件**: 无需修改业务源码（可记录测试结果至 `docs/` 或验证日志）
