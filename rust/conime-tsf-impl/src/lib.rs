@@ -235,6 +235,20 @@ impl EditSession {
     }
 }
 
+/// Cheap fingerprint of the shared learned-word file so the TSF process can
+/// pick up single-entry deletions made by the settings process.
+fn voice_hotwords_stamp() -> Option<(u64, u64)> {
+    let path = config::voice_hotwords_file()?;
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((metadata.len(), modified))
+}
+
 #[repr(C)]
 struct ServiceObject {
     impl_vtbl: *const IConimeImplVtbl,
@@ -380,6 +394,7 @@ struct Inner {
     tested_key_seen: [bool; 256],
     pending_context_flush: bool,
     voice_hotwords_present: bool,
+    voice_hotwords_stamp: Option<(u64, u64)>,
     engine: Engine,
     window: CandidateWindow,
     keyboard: VirtualKeyboard,
@@ -591,6 +606,7 @@ impl Inner {
             tested_key_seen: [false; 256],
             pending_context_flush: false,
             voice_hotwords_present: false,
+            voice_hotwords_stamp: None,
             engine: Engine::new(),
             window: CandidateWindow::new(),
             keyboard: VirtualKeyboard::new(),
@@ -1178,14 +1194,23 @@ impl Inner {
     }
 
     fn reload_voice_settings(&mut self) {
-        let hotwords_present = config::voice_hotwords_file()
-            .map(|path| path.exists())
-            .unwrap_or(false);
-        if self.voice_hotwords_present && !hotwords_present {
-            // Settings reset deleted the persisted file; clear the in-memory
-            // learner too so old corrections stop applying immediately.
-            let _ = self.engine.clear_voice_learner();
-            self.voice_hotwords_present = false;
+        let stamp = voice_hotwords_stamp();
+        let hotwords_present = stamp.is_some();
+        if stamp != self.voice_hotwords_stamp {
+            if !hotwords_present {
+                if self.voice_hotwords_present {
+                    // Settings reset deleted the persisted file; clear the
+                    // in-memory learner so old corrections stop immediately.
+                    let _ = self.engine.clear_voice_learner();
+                }
+                self.voice_hotwords_present = false;
+            } else if let Some(path) = config::voice_hotwords_file() {
+                // Settings edited/deleted single entries: reload so the
+                // in-memory learner matches the shared file again.
+                let _ = self.engine.reload_voice_learner_from(&path);
+                self.voice_hotwords_present = true;
+            }
+            self.voice_hotwords_stamp = stamp;
         } else if hotwords_present {
             self.voice_hotwords_present = true;
         }
@@ -1799,9 +1824,8 @@ impl Inner {
 
         self.active = true;
         self.voice_foreground = false;
-        self.voice_hotwords_present = config::voice_hotwords_file()
-            .map(|path| path.exists())
-            .unwrap_or(false);
+        self.voice_hotwords_stamp = voice_hotwords_stamp();
+        self.voice_hotwords_present = self.voice_hotwords_stamp.is_some();
         self.refresh_context_from_focus();
         self.sync_host_window(self.context);
         self.voice_foreground = !self.context.is_null() && self.foreground_owns_host();
@@ -1926,12 +1950,8 @@ impl Inner {
     fn flush_and_save_voice_learner(&mut self) {
         self.engine.flush_voice_learner();
         let _ = self.engine.save_voice_learner();
-        if config::voice_hotwords_file()
-            .map(|path| path.exists())
-            .unwrap_or(false)
-        {
-            self.voice_hotwords_present = true;
-        }
+        self.voice_hotwords_stamp = voice_hotwords_stamp();
+        self.voice_hotwords_present = self.voice_hotwords_stamp.is_some();
     }
 
     fn on_set_focus(&mut self, foreground: BOOL) -> HRESULT {

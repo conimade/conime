@@ -260,6 +260,7 @@ name = "conime-settings"
 version = "1.2.5"
 dependencies = [
  "conime-config",
+ "conime-core",
  "windows-sys 0.59.0",
 ]
 

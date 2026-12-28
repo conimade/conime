@@ -2,10 +2,12 @@
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr;
 
+use conime_core::{VoiceCorrectionLearner, VoiceLearnerEntry};
 use conime_config::{
     clamp_candidate_font_size, clamp_commit_delay_ms, clamp_fill_duration_ms,
     clamp_flight_duration_ms, clamp_parabola_height, clamp_scale_duration_ms,
@@ -40,9 +42,14 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
 };
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, BST_CHECKED, BST_UNCHECKED, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX,
-    TBM_SETLINESIZE, TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGE, TBM_SETTICFREQ, TBS_AUTOTICKS,
-    TBS_HORZ,
+    InitCommonControlsEx, BST_CHECKED, BST_UNCHECKED, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES,
+    INITCOMMONCONTROLSEX, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT,
+    LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM,
+    LVM_GETCOUNTPERPAGE, LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVN_ENDSCROLL,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS,
+    LVS_SINGLESEL, NMHDR, TBM_SETLINESIZE, TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGE,
+    TBM_SETTICFREQ, TBS_AUTOTICKS, TBS_HORZ,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -56,13 +63,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDCANCEL, IDI_APPLICATION, IDOK, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MSG,
     NONCLIENTMETRICSW, SW_RESTORE,
     SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL,
-    WM_KEYDOWN, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP,
+    WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP,
     WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
     SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA,
 };
 
 const WINDOW_CLASS: &str = "ConimeSettingsWindowClass";
+const LEARNER_WINDOW_CLASS: &str = "ConimeVoiceLearnerWindowClass";
 const WINDOW_TITLE: &str = "Conime 注音输入法设置";
+const LEARNER_WINDOW_TITLE: &str = "语音纠错学习词库";
+const LEARNER_PAGE_SIZE: usize = 30;
 const TBM_GETPOS: u32 = 1024;
 
 const IDC_SCRIPT_SC: i32 = 1001;
@@ -99,6 +109,12 @@ const IDC_VOICE_ENABLED: i32 = 1036;
 const IDC_VOICE_HOTKEY: i32 = 1037;
 const IDC_FLOATING_BAR: i32 = 1038;
 const IDC_VOICE_RESET: i32 = 1039;
+const IDC_VOICE_VIEW: i32 = 1040;
+const IDC_LEARNER_LIST: i32 = 1041;
+const IDC_LEARNER_DELETE: i32 = 1042;
+const IDC_LEARNER_REFRESH: i32 = 1043;
+const IDC_LEARNER_CLOSE: i32 = 1044;
+const IDC_LEARNER_STATUS: i32 = 1045;
 
 const VOICE_HOTKEYS: &[(&str, u32)] = &[
     ("右 Alt（默认）", conime_config::VOICE_HOTKEY_RMENU),
@@ -158,6 +174,12 @@ struct AppState {
     custom_colors: [u32; 16],
     dpi: i32,
     font_families: Vec<Vec<u16>>,
+    learner_window: HWND,
+    learner_list: HWND,
+    learner_status: HWND,
+    learner: Option<VoiceCorrectionLearner>,
+    learner_entries: Vec<VoiceLearnerEntry>,
+    learner_end_reached: bool,
 }
 
 fn new_app() -> AppState {
@@ -212,6 +234,12 @@ fn new_app() -> AppState {
         custom_colors: [0; 16],
         dpi: 96,
         font_families: Vec::new(),
+        learner_window: ptr::null_mut(),
+        learner_list: ptr::null_mut(),
+        learner_status: ptr::null_mut(),
+        learner: None,
+        learner_entries: Vec::new(),
+        learner_end_reached: false,
     }
 }
 
@@ -669,6 +697,9 @@ unsafe fn reset_voice_learner(hwnd: HWND) {
         conime_config::notify_settings_changed();
         let app = APP;
         set_window_text((*app).status, "已清空语音纠错学习词库。");
+        if !(*app).learner_window.is_null() {
+            learner_reload_from_disk();
+        }
     } else {
         let text = to_wide_nul("无法清空语音纠错学习词库，请检查当前用户权限。");
         MessageBoxW(
@@ -677,6 +708,425 @@ unsafe fn reset_voice_learner(hwnd: HWND) {
             title.as_ptr(),
             MB_OK | MB_ICONERROR,
         );
+    }
+}
+
+unsafe fn learner_insert_row(list: HWND, index: usize, entry: &VoiceLearnerEntry, dpi: i32) {
+    let label = format!("{}  →  {}", entry.wrong, entry.correct);
+    let mut label_w = to_wide_nul(&label);
+    let mut item: LVITEMW = zeroed();
+    item.mask = LVIF_TEXT;
+    item.iItem = index as i32;
+    item.iSubItem = 0;
+    item.pszText = label_w.as_mut_ptr();
+    SendMessageW(
+        list,
+        LVM_INSERTITEMW,
+        0,
+        &item as *const _ as isize,
+    );
+    let extras = [
+        (1, entry.weight.to_string()),
+        (2, format!("#{}", entry.last_seq)),
+    ];
+    let _ = dpi;
+    for (sub_item, text) in extras {
+        let mut text_w = to_wide_nul(&text);
+        let mut sub: LVITEMW = zeroed();
+        sub.iSubItem = sub_item;
+        sub.pszText = text_w.as_mut_ptr();
+        SendMessageW(
+            list,
+            LVM_SETITEMTEXTW,
+            index,
+            &sub as *const _ as isize,
+        );
+    }
+}
+
+unsafe fn update_learner_status() {
+    let app = APP;
+    let status = (*app).learner_status;
+    if status.is_null() {
+        return;
+    }
+    let total = (*app)
+        .learner
+        .as_ref()
+        .map(|learner| learner.entry_count())
+        .unwrap_or(0);
+    let loaded = (*app).learner_entries.len();
+    let text = if total == 0 {
+        "暂无已学习的纠错词条".to_string()
+    } else if (*app).learner_end_reached && loaded >= total {
+        format!("共 {} 条纠错记录（已全部加载）", total)
+    } else {
+        format!("共 {} 条，已加载 {} 条；继续下滑可加载更多，选中一条后点击“删除选中”", total, loaded)
+    };
+    set_window_text(status, &text);
+}
+
+unsafe fn load_more_learner_entries() {
+    let app = APP;
+    if (*app).learner_end_reached {
+        update_learner_status();
+        return;
+    }
+    let offset = (*app).learner_entries.len();
+    let (page, total) = match (*app).learner.as_ref() {
+        Some(learner) => (
+            learner.entries_page(offset, LEARNER_PAGE_SIZE),
+            learner.entry_count(),
+        ),
+        None => return,
+    };
+    if page.is_empty() {
+        (*app).learner_end_reached = true;
+        update_learner_status();
+        return;
+    }
+    let list = (*app).learner_list;
+    let dpi = (*app).dpi;
+    let mut added = 0usize;
+    for entry in page {
+        let index = (*app).learner_entries.len();
+        if !list.is_null() {
+            learner_insert_row(list, index, &entry, dpi);
+        }
+        (*app).learner_entries.push(entry);
+        added += 1;
+    }
+    if added == 0 || (*app).learner_entries.len() >= total {
+        (*app).learner_end_reached = true;
+    }
+    update_learner_status();
+}
+
+unsafe fn maybe_load_more_learner_entries() {
+    let app = APP;
+    if (*app).learner_end_reached {
+        return;
+    }
+    let list = (*app).learner_list;
+    if list.is_null() {
+        return;
+    }
+    let loaded = (*app).learner_entries.len() as i32;
+    if loaded == 0 {
+        load_more_learner_entries();
+        return;
+    }
+    let top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0) as i32;
+    let visible = SendMessageW(list, LVM_GETCOUNTPERPAGE, 0, 0) as i32;
+    if top + visible.max(1) >= loaded - 2 {
+        load_more_learner_entries();
+    }
+}
+
+unsafe fn learner_reload_from_disk() {
+    let app = APP;
+    let mut learner = VoiceCorrectionLearner::from_lookup(HashMap::new());
+    if let Some(path) = conime_config::voice_hotwords_file() {
+        let _ = learner.load_from_file(&path);
+    }
+    (*app).learner = Some(learner);
+    (*app).learner_entries.clear();
+    (*app).learner_end_reached = false;
+    if !(*app).learner_list.is_null() {
+        SendMessageW((*app).learner_list, LVM_DELETEALLITEMS, 0, 0);
+    }
+    load_more_learner_entries();
+}
+
+unsafe fn delete_selected_learner_entry(owner: HWND) {
+    let app = APP;
+    let list = (*app).learner_list;
+    if list.is_null() {
+        return;
+    }
+    let index = SendMessageW(
+        list,
+        LVM_GETNEXTITEM,
+        (-1isize) as usize,
+        LVNI_SELECTED as isize,
+    ) as i32;
+    if index < 0 || index as usize >= (*app).learner_entries.len() {
+        let text = to_wide_nul("请先在列表中选中一条纠错记录。");
+        let title = to_wide_nul(LEARNER_WINDOW_TITLE);
+        MessageBoxW(owner, text.as_ptr(), title.as_ptr(), MB_OK);
+        return;
+    }
+    let entry = (&(*app).learner_entries)[index as usize].clone();
+    let title = to_wide_nul(LEARNER_WINDOW_TITLE);
+    let question = to_wide_nul(&format!(
+        "确定要删除这条语音纠错记录吗？\n\n“{} → {}”\n\n删除后不再自动应用这条纠错。",
+        entry.wrong, entry.correct
+    ));
+    if MessageBoxW(
+        owner,
+        question.as_ptr(),
+        title.as_ptr(),
+        MB_YESNO | MB_ICONQUESTION,
+    ) != IDYES
+    {
+        return;
+    }
+    let Some(mut learner) = (*app).learner.take() else {
+        return;
+    };
+    if !learner.remove_entry(&entry.wrong) {
+        (*app).learner = Some(learner);
+        learner_reload_from_disk();
+        return;
+    }
+    let saved = if learner.is_empty() {
+        conime_config::clear_voice_hotwords_file()
+    } else {
+        conime_config::voice_hotwords_file()
+            .map(|path| learner.save_to_file(&path))
+            .unwrap_or(false)
+    };
+    if !saved {
+        (*app).learner = Some(learner);
+        learner_reload_from_disk();
+        let text = to_wide_nul("无法保存词库文件，请检查当前用户权限。");
+        MessageBoxW(owner, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        return;
+    }
+    (*app).learner = Some(learner);
+    conime_config::notify_settings_changed();
+    (*app).learner_entries.remove(index as usize);
+    SendMessageW(list, LVM_DELETEITEM, index as usize, 0);
+    if (*app).learner_end_reached {
+        update_learner_status();
+    } else {
+        load_more_learner_entries();
+    }
+}
+
+unsafe fn create_learner_controls(hwnd: HWND) {
+    let app = APP;
+    let dpi = (*app).dpi;
+    let ui_font = (*app).ui_font;
+    let instance = (*app).instance;
+    let add = |class_name: &str,
+               text: &str,
+               style: u32,
+               id: i32,
+               x: i32,
+               y: i32,
+               width: i32,
+               height: i32|
+     -> HWND {
+        let class_w = to_wide_nul(class_name);
+        let text_w = to_wide_nul(text);
+        let control = CreateWindowExW(
+            0,
+            class_w.as_ptr(),
+            text_w.as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            scale(x, dpi),
+            scale(y, dpi),
+            scale(width, dpi),
+            scale(height, dpi),
+            hwnd,
+            (id as isize) as *mut c_void,
+            instance,
+            ptr::null(),
+        );
+        if !control.is_null() {
+            set_control_font(control, ui_font);
+        }
+        control
+    };
+
+    let list = add(
+        "SysListView32",
+        "",
+        WS_BORDER | WS_TABSTOP | WS_VSCROLL | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        IDC_LEARNER_LIST,
+        16,
+        16,
+        548,
+        340,
+    );
+    (*app).learner_list = list;
+    if !list.is_null() {
+        SendMessageW(
+            list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            0,
+            (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize,
+        );
+        let columns = [("误识别 → 纠正", 330), ("权重", 70), ("最近学习", 120)];
+        for (index, (text, width)) in columns.iter().enumerate() {
+            let mut label_w = to_wide_nul(text);
+            let mut column: LVCOLUMNW = zeroed();
+            column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+            column.cx = scale(*width, dpi);
+            column.pszText = label_w.as_mut_ptr();
+            column.iSubItem = index as i32;
+            SendMessageW(
+                list,
+                LVM_INSERTCOLUMNW,
+                index,
+                &column as *const _ as isize,
+            );
+        }
+    }
+    (*app).learner_status = add(
+        "STATIC",
+        "正在加载词库…",
+        SS_LEFT as u32,
+        IDC_LEARNER_STATUS,
+        16,
+        362,
+        548,
+        22,
+    );
+    add(
+        "BUTTON",
+        "删除选中",
+        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        IDC_LEARNER_DELETE,
+        16,
+        392,
+        104,
+        30,
+    );
+    add(
+        "BUTTON",
+        "刷新",
+        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        IDC_LEARNER_REFRESH,
+        128,
+        392,
+        80,
+        30,
+    );
+    add(
+        "BUTTON",
+        "关闭",
+        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        IDC_LEARNER_CLOSE,
+        464,
+        392,
+        100,
+        30,
+    );
+}
+
+unsafe fn open_learner_window(owner: HWND) {
+    let app = APP;
+    if !(*app).learner_window.is_null() {
+        learner_reload_from_disk();
+        ShowWindow((*app).learner_window, SW_SHOWNORMAL);
+        SetForegroundWindow((*app).learner_window);
+        return;
+    }
+    let dpi = (*app).dpi;
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: scale(580, dpi),
+        bottom: scale(438, dpi),
+    };
+    AdjustWindowRectEx(&mut rect, style, 0, 0);
+    let mut work: RECT = zeroed();
+    SystemParametersInfoW(
+        SPI_GETWORKAREA,
+        0,
+        &mut work as *mut _ as *mut c_void,
+        0,
+    );
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    let x = work.left + ((work.right - work.left) - width) / 2;
+    let y = work.top + ((work.bottom - work.top) - height) / 2;
+    let class_name = to_wide_nul(LEARNER_WINDOW_CLASS);
+    let title = to_wide_nul(LEARNER_WINDOW_TITLE);
+    let hwnd = CreateWindowExW(
+        0,
+        class_name.as_ptr(),
+        title.as_ptr(),
+        style,
+        x,
+        y,
+        width,
+        height,
+        owner,
+        ptr::null_mut(),
+        (*app).instance,
+        ptr::null(),
+    );
+    if hwnd.is_null() {
+        return;
+    }
+    (*app).learner_window = hwnd;
+    create_learner_controls(hwnd);
+    learner_reload_from_disk();
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    UpdateWindow(hwnd);
+}
+
+unsafe extern "system" fn learner_wnd_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let app = APP;
+    match message {
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            (*app).learner_window = ptr::null_mut();
+            (*app).learner_list = ptr::null_mut();
+            (*app).learner_status = ptr::null_mut();
+            (*app).learner = None;
+            (*app).learner_entries.clear();
+            0
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as i32;
+            let code = ((wparam >> 16) & 0xFFFF) as u32;
+            if code == BN_CLICKED {
+                if id == IDC_LEARNER_DELETE {
+                    delete_selected_learner_entry(hwnd);
+                    return 0;
+                }
+                if id == IDC_LEARNER_REFRESH {
+                    learner_reload_from_disk();
+                    return 0;
+                }
+                if id == IDC_LEARNER_CLOSE || id == IDCANCEL {
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        WM_NOTIFY => {
+            if lparam != 0 {
+                let header = &*(lparam as *const NMHDR);
+                if header.hwndFrom == (*app).learner_list && header.code == LVN_ENDSCROLL {
+                    maybe_load_more_learner_entries();
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        WM_KEYDOWN => {
+            if wparam as u32 == VK_ESCAPE as u32 {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
 }
 
@@ -955,10 +1405,20 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
     );
     add(
         "BUTTON",
+        "查看语音纠错学习词库",
+        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        IDC_VOICE_VIEW,
+        30,
+        604,
+        170,
+        24,
+    );
+    add(
+        "BUTTON",
         "清空语音纠错学习词库",
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
         IDC_VOICE_RESET,
-        30,
+        212,
         604,
         170,
         24,
@@ -1496,6 +1956,10 @@ unsafe extern "system" fn wnd_proc(
                 choose_selection_color(hwnd);
                 return 0;
             }
+            if id == IDC_VOICE_VIEW && code == BN_CLICKED {
+                open_learner_window(hwnd);
+                return 0;
+            }
             if id == IDC_VOICE_RESET && code == BN_CLICKED {
                 reset_voice_learner(hwnd);
                 return 0;
@@ -1600,7 +2064,7 @@ fn main() {
         SetProcessDPIAware();
         let mut icc: INITCOMMONCONTROLSEX = zeroed();
         icc.dwSize = std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32;
-        icc.dwICC = ICC_BAR_CLASSES;
+        icc.dwICC = ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES;
         InitCommonControlsEx(&icc);
 
         APP = Box::into_raw(Box::new(new_app()));
@@ -1663,6 +2127,21 @@ fn main() {
         wc.hbrBackground = (COLOR_BTNFACE + 1) as usize as *mut c_void;
         wc.lpszClassName = class_name.as_ptr();
         if RegisterClassExW(&wc) == 0 {
+            if !settings_mutex.is_null() {
+                CloseHandle(settings_mutex);
+            }
+            return;
+        }
+        let learner_class_name = to_wide_nul(LEARNER_WINDOW_CLASS);
+        let mut learner_wc: WNDCLASSEXW = zeroed();
+        learner_wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        learner_wc.lpfnWndProc = Some(learner_wnd_proc);
+        learner_wc.hInstance = instance;
+        learner_wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
+        learner_wc.hIcon = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
+        learner_wc.hbrBackground = (COLOR_BTNFACE + 1) as usize as *mut c_void;
+        learner_wc.lpszClassName = learner_class_name.as_ptr();
+        if RegisterClassExW(&learner_wc) == 0 {
             if !settings_mutex.is_null() {
                 CloseHandle(settings_mutex);
             }

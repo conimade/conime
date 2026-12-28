@@ -2042,6 +2042,17 @@ impl Engine {
             .unwrap_or(false)
     }
 
+    /// Reload the persisted correction word list from disk, replacing the
+    /// in-memory learner (used when another process edited the shared file).
+    pub fn reload_voice_learner_from<P: AsRef<Path>>(&mut self, path: P) -> bool {
+        if self.mapped.is_none() {
+            return false;
+        }
+        self.voice_core()
+            .map(|core| core.load_voice_learner(path))
+            .unwrap_or(false)
+    }
+
     pub fn clear_voice_learner(&mut self) -> bool {
         if self.mapped.is_none() {
             return false;
