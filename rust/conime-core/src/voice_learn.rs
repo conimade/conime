@@ -257,7 +257,7 @@ impl VoiceCorrectionLearner {
             if entry.replacement != correct {
                 entry.replacement = correct.to_string();
             }
-            entry.weight = entry.weight.saturating_add(delta).min(1000);
+            entry.weight = crate::learning_rank::bump_weight(entry.weight, delta);
             entry.last_seq = seq;
         } else {
             self.entries.insert(
@@ -278,7 +278,9 @@ impl VoiceCorrectionLearner {
             let victim = self
                 .entries
                 .iter()
-                .min_by_key(|(_, entry)| (entry.weight, entry.last_seq))
+                .min_by_key(|(_, entry)| {
+                    crate::learning_rank::priority_key(entry.weight, entry.last_seq)
+                })
                 .map(|(key, _)| key.clone());
             match victim {
                 Some(key) => {

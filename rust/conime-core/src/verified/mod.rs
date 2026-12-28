@@ -18,5 +18,6 @@ pub proof fn verified_skeleton_placeholder()
 
 pub mod bin_bounds;
 pub mod bopomofo_search;
+pub mod learning_rank;
 pub mod overlap_merge;
 pub mod script_filter;

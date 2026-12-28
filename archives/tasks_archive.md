@@ -785,3 +785,8 @@ oCompress += ['bin', 'onnx']。
 - [x] 新增生产模块 `rust/conime-core/src/overlap_merge.rs`：实现泛型 `longest_overlap(prev, next)`（最长后缀-前缀重叠，返回 `0..=min(prev.len(), next.len())`）与 `merge_slices(prev, next)`（拼接 `prev` 与 `next` 非重叠后缀），并在 `lib.rs` 注册；`voice_clean::merge_segment_overlap` 改为复用 `longest_overlap`，保持忽略标点/空白、英文大小写与 1–4 字上限的既有行为不变，补充重叠查找与长度边界单测（`conime-core` 50 项全通过）。
 - [x] 新增 `rust/conime-core/src/verified/overlap_merge.rs` 并注册到 `verified/mod.rs`：Verus 证明 `search_overlap` 返回匹配且最大的重叠长度，`longest_overlap` 可执行循环与规格一致，`merge` 输出等于 `merge_spec` 且长度始终满足 `max(prev.len(), next.len()) <= out.len() <= prev.len() + next.len()`，所有索引均有界（`17 verified, 0 errors`）。
 - **验证记录**：`cargo test -p conime-core` 50 项全通过、`cargo check -p conime-core --tests` 无警告；`scripts\verify_formal.ps1 -Only verus` 通过（7 个 verified 文件，`overlap_merge` 17 verified）；`windows\build.ps1 -Test` 与 `.\gradlew.bat assembleDebug` 通过。
+
+## T-FV-08: 证明学习词频排序权重更新的单调性与防溢出不变式
+- [x] 新增生产模块 `rust/conime-core/src/learning_rank.rs`：定义 `MAX_WEIGHT = 1000`、`bump_weight`（未达上限时饱和递增并钳制到上限，`weight >= MAX_WEIGHT` 时原样返回）与 `priority_key`（按权重优先、`last_seq` 破平），并让 `voice_learn::record_pair` 与 `enforce_capacity` 复用；补充单调性、饱和与优先级排序单测（`conime-core` 52 项全通过）。
+- [x] 新增 `rust/conime-core/src/verified/learning_rank.rs` 并注册到 `verified/mod.rs`：Verus 证明权重更新单调不减（`bump_weight_spec >= weight`）、封顶（`weight >= MAX_WEIGHT` 不变）、有界不回绕（`weight <= MAX_WEIGHT` 时结果 `<= MAX_WEIGHT`，且非零输入结果 `>= 1`）、未到上限时正增量严格递增，以及 `priority_key` 的字典序排序与更新后优先级不降低（`10 verified, 0 errors`）。
+- **验证记录**：`cargo test -p conime-core` 52 项全通过、`cargo check -p conime-core --tests` 无警告；`scripts\verify_formal.ps1 -Only verus` 通过（8 个 verified 文件）。
