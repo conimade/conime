@@ -683,4 +683,4 @@
 - **验证记录**：PowerShell 语法与 `-CheckOnly` 校验通过（旧模型被正确识别为需升级）；受当前环境访问 GitHub Release CDN 受限影响，未在本机完成 676 MB 归档下载与真机识别实测。
 
 ## T-OPT-01: ONNX 离线图优化核心脚本
-- [x] 创建 `scripts/optimize_onnx.py`：支持 `--input/--output/--target/--force`，windows=ORT_ENABLE_ALL、android=ORT_ENABLE_EXTENDED；metadata 完整性校验、临时 session 可加载性校验、SHA256+target+ort 版本 stamp 幂等跳过、`.tmp.onnx` 原子替换；`--help` 与模拟 ONNX/ORT 流程验证通过（本机 Python 3.14 无 onnxruntime wheel，真实模型端到端待 T-OPT-04/05 环境验证）。
+- [x] 创建 `scripts/optimize_onnx.py`：支持 `--input/--output/--target/--force`，windows=ORT_ENABLE_ALL、android=ORT_ENABLE_EXTENDED；metadata 完整性校验、临时 session 可加载性校验、SHA256+target+ort 版本 stamp 幂等跳过、`.tmp.onnx` 原子替换；`--help` 验证通过；通过 uv 安装 Python 3.12 + onnx 1.17.0 + onnxruntime 1.19.2，使用公开测试 ONNX 模型实测 windows/android 优化均以退出码 0 生成 `.onnx` 与 `.stamp`，二次执行输出 `[SKIP]`，`--force` 可重新优化，输出 metadata 完整保留。
