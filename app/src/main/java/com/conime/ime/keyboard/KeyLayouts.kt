@@ -136,7 +136,7 @@ object KeyLayouts {
                 enterKey(enterIcon)
             ), heightFactor = 1.06f)
         )
-        return KeyboardLayout(rows)
+        return KeyboardLayout(rows, "zhuyin:$enterIcon")
     }
 
     fun english(shift: Boolean, enterIcon: Int): KeyboardLayout {
@@ -186,7 +186,7 @@ object KeyLayouts {
                 enterKey(enterIcon)
             ), heightFactor = 1.06f)
         )
-        return KeyboardLayout(rows)
+        return KeyboardLayout(rows, "english:$shift:$enterIcon")
     }
 
     private val SYMBOL_CATEGORY_LABELS = listOf("常用", "中文", "英文", "数学", "希腊", "其他")
@@ -382,7 +382,8 @@ object KeyLayouts {
         ), heightFactor = 1.06f)
 
         return KeyboardLayout(
-            listOf(KeyRow(tabs, heightFactor = 0.75f)) + content + bottom
+            listOf(KeyRow(tabs, heightFactor = 0.75f)) + content + bottom,
+            "symbols:$enterIcon:$comma:$cat:$current"
         )
     }
 
@@ -474,6 +475,6 @@ object KeyLayouts {
             backspaceKey(),
             enterKey(enterIcon)
         ), heightFactor = 1.06f)
-        return KeyboardLayout(emojiRows + bottom)
+        return KeyboardLayout(emojiRows + bottom, "emoji:$current:$enterIcon")
     }
 }

@@ -742,3 +742,8 @@ oCompress += ['bin', 'onnx']。
 ## T-PERF-06: 展开候选面板分页测量缓存
 - [x] `CandidateGridView` 新增页级绘制缓存（`PageCacheKey(version, start, count, columns, width, smallSize, longSize)` 与 `CachedCell` 数组）：首次绘制时计算每个格子的圆角矩形边界、中心 X、基线、字号与 `ellipsize` 后文本；`onDraw` 直接复用缓存绘制，仅在候选列表引用变化（`sourceVersion` 自增）、翻页、列数/宽度/字号变化或 `onSizeChanged` 时重建。`setPage` 仅在条目数或列数变化时 `requestLayout()`，同页尺寸翻页仅 `invalidate()`。
 - **验证记录**：`.\gradlew.bat testDebugUnitTest` 全部通过；`.\gradlew.bat assembleDebug` 构建成功并 `adb install -r` 安装成功。`BenchmarkActivity` 在本机（OnePlus GM1910，需临时停用 IME 避免语音模型加载与基准进程冲突）实测 `render.panel 100x=412.1 ms`（改动前同机 414.0 ms，绘制部分缓存已命中；总耗时主要由 `KeyboardHost` 展开态测量与切换动画占据，未达到文档中 120 ms 目标）。
+
+## T-PERF-07: 常用键盘布局 Slot 与 Drawable 缓存
+- [x] `KeyboardLayout` 新增稳定 `cacheKey`，由 `KeyLayouts` 为注音、英文（含 Shift）、符号页（含分类/页码/逗号）与 Emoji 页分别生成；`KeyboardView` 以 `(cacheKey, 视图宽度, 行高, 主题背景/文字色)` 为键缓存已计算按键矩形的 `Slot` 列表及末行锚点，命中时跳过权重遍历与资源加载。
+- [x] 新增图标 `Drawable` 缓存（按资源 ID、着色、透明度共享退格/回车/Shift/Emoji 图标），主题变化时清空布局与图标缓存并重新着色；两个 `LinkedHashMap` 均有容量上限（各 24 项，LRU 淘汰），几何变化时重建独立 `Slot` 而非修改缓存矩形。
+- **验证记录**：`.\gradlew.bat assembleDebug` 构建成功（仅存量编译警告）。

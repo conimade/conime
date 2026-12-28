@@ -71,7 +71,9 @@ data class KeyRow(
 )
 
 data class KeyboardLayout(
-    val rows: List<KeyRow>
+    val rows: List<KeyRow>,
+    /** Stable identity of this layout mode/page, used as a render cache key. */
+    val cacheKey: String = ""
 ) {
     val heightUnits: Float
         get() = rows.sumOf { it.heightFactor.toDouble() }.toFloat()

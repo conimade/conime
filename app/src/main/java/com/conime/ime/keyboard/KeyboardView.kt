@@ -43,8 +43,16 @@ class KeyboardView(context: Context) : View(context) {
 
     var palette: KeyboardPalette = KeyboardPalette(context.resources)
         set(value) {
+            val previous = field
             field = value
-            retintIcons()
+            val themeChanged = previous.background != value.background ||
+                previous.text != value.text
+            if (themeChanged) {
+                layoutCache.clear()
+                iconCache.clear()
+                currentGeometryKey = null
+                retintIcons()
+            }
             invalidate()
         }
 
@@ -55,10 +63,35 @@ class KeyboardView(context: Context) : View(context) {
         val rect = RectF()
     }
 
+    private class CachedLayout(
+        val slots: List<Slot>,
+        val rowSlots: List<List<Slot>>,
+        val lastRowAnchorTop: Float
+    )
+
+    private data class IconKey(val resId: Int, val tint: Int, val alpha: Int)
+
     private var currentLayout: KeyboardLayout? = null
+    private var currentLayoutKey: String? = null
+    private var currentGeometryKey: String? = null
     private val slots = ArrayList<Slot>()
     private val rowSlots = ArrayList<List<Slot>>()
     private val handler = Handler(Looper.getMainLooper())
+
+    // Keyed by (layout key, view width, row height, theme). Bounded so switching
+    // modes repeatedly never grows memory without limit.
+    private val layoutCache = object : LinkedHashMap<String, CachedLayout>(16, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, CachedLayout>?
+        ): Boolean = size > MAX_CACHED_LAYOUTS
+    }
+
+    // Backspace, enter, shift and other icons are shared across layouts.
+    private val iconCache = object : LinkedHashMap<IconKey, Drawable>(16, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<IconKey, Drawable>?
+        ): Boolean = size > MAX_CACHED_ICONS
+    }
 
     private val density = context.resources.displayMetrics.density
     private val scaledDensity = context.resources.displayMetrics.scaledDensity
@@ -156,24 +189,10 @@ class KeyboardView(context: Context) : View(context) {
 
     fun setLayout(layout: KeyboardLayout) {
         currentLayout = layout
+        currentLayoutKey = layout.cacheKey.ifEmpty { "hash:${layout.hashCode()}" }
+        currentGeometryKey = null
         cancelPress()
-        slots.clear()
-        rowSlots.clear()
-        for (row in layout.rows) {
-            val rowList = ArrayList<Slot>(row.keys.size)
-            for (key in row.keys) {
-                val icon = key.iconRes.takeIf { it != 0 }?.let { resource ->
-                    context.getDrawable(resource)?.mutate()?.apply {
-                        setTint(if (key.style == KeyStyle.ACCENT) 0xFFFFFFFF.toInt() else palette.text)
-                        alpha = if (key.enabled) 255 else 96
-                    }
-                }
-                val slot = Slot(key, icon)
-                slots.add(slot)
-                rowList.add(slot)
-            }
-            rowSlots.add(rowList)
-        }
+        applyLayout()
         requestLayout()
         invalidate()
     }
@@ -190,21 +209,75 @@ class KeyboardView(context: Context) : View(context) {
         }
     }
 
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val width = MeasureSpec.getSize(widthMeasureSpec)
-        val layout = currentLayout
-        var height = verticalPadding * 2
-        if (layout != null) {
-            layout.rows.forEachIndexed { index, row ->
-                height += rowHeight * row.heightFactor
-                if (index > 0) height += rowGap
-            }
-        }
-        setMeasuredDimension(width, height.roundToInt())
+    private fun geometryKey(layoutKey: String): String {
+        val theme = (palette.background.toLong() shl 32) or
+            (palette.text.toLong() and 0xFFFFFFFFL)
+        return "$layoutKey:${width}:${rowHeight.roundToInt()}:$theme"
     }
 
-    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+    /**
+     * Populates [slots]/[rowSlots] for the current layout and geometry, from the
+     * cache when possible. Cached [Slot] instances are immutable after creation:
+     * geometry changes always build fresh slots instead of mutating cached rects.
+     */
+    private fun applyLayout() {
         val layout = currentLayout ?: return
+        val layoutKey = currentLayoutKey ?: return
+        val key = geometryKey(layoutKey)
+        val cached = layoutCache[key]
+        if (cached != null) {
+            slots.clear()
+            slots.addAll(cached.slots)
+            rowSlots.clear()
+            rowSlots.addAll(cached.rowSlots)
+            lastRowAnchorTop = cached.lastRowAnchorTop
+            currentGeometryKey = key
+            return
+        }
+
+        val newSlots = ArrayList<Slot>()
+        val newRows = ArrayList<List<Slot>>(layout.rows.size)
+        for (row in layout.rows) {
+            val rowList = ArrayList<Slot>(row.keys.size)
+            for (keyItem in row.keys) {
+                val slot = Slot(keyItem, iconFor(keyItem))
+                newSlots.add(slot)
+                rowList.add(slot)
+            }
+            newRows.add(rowList)
+        }
+        slots.clear()
+        slots.addAll(newSlots)
+        rowSlots.clear()
+        rowSlots.addAll(newRows)
+        currentGeometryKey = key
+        if (width > 0) {
+            positionSlots(layout)
+            layoutCache[key] = CachedLayout(
+                newSlots.toList(),
+                newRows.map { it.toList() },
+                lastRowAnchorTop
+            )
+        } else {
+            lastRowAnchorTop = 0f
+        }
+    }
+
+    private fun iconFor(key: Key): Drawable? {
+        if (key.iconRes == 0) return null
+        val tint = if (key.style == KeyStyle.ACCENT) 0xFFFFFFFF.toInt() else palette.text
+        val alpha = if (key.enabled) 255 else 96
+        val cacheKey = IconKey(key.iconRes, tint, alpha)
+        iconCache[cacheKey]?.let { return it }
+        val drawable = context.getDrawable(key.iconRes)?.mutate()?.apply {
+            setTint(tint)
+            this.alpha = alpha
+        }
+        if (drawable != null) iconCache[cacheKey] = drawable
+        return drawable
+    }
+
+    private fun positionSlots(layout: KeyboardLayout) {
         val available = width - horizontalPadding * 2
         var y = verticalPadding
         lastRowAnchorTop = 0f
@@ -231,6 +304,27 @@ class KeyboardView(context: Context) : View(context) {
                 x += keyWidth + keyGap
             }
             y += rowHeightPx + rowGap
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        val layout = currentLayout
+        var height = verticalPadding * 2
+        if (layout != null) {
+            layout.rows.forEachIndexed { index, row ->
+                height += rowHeight * row.heightFactor
+                if (index > 0) height += rowGap
+            }
+        }
+        setMeasuredDimension(width, height.roundToInt())
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        val layoutKey = currentLayoutKey ?: return
+        val key = geometryKey(layoutKey)
+        if (key != currentGeometryKey) {
+            applyLayout()
         }
     }
 
@@ -768,6 +862,11 @@ class KeyboardView(context: Context) : View(context) {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         setWillNotDraw(false)
+    }
+
+    private companion object {
+        const val MAX_CACHED_LAYOUTS = 24
+        const val MAX_CACHED_ICONS = 24
     }
 
 }
