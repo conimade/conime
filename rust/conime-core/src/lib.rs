@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -155,6 +156,7 @@ struct RankTables {
 
 pub struct Core<'a> {
     sections: [Section<'a>; SECTION_COUNT],
+    format_version: u32,
     ranks: OnceLock<RankTables>,
     zhuyin_index: OnceLock<HashMap<char, Vec<String>>>,
     voice_learner: OnceLock<VoiceCorrectionLearner>,
@@ -168,6 +170,7 @@ impl<'a> Core<'a> {
     pub fn new(data: &'a [u8]) -> Option<Self> {
         let mut core = Core {
             sections: [Section::default(); SECTION_COUNT],
+            format_version: 0,
             ranks: OnceLock::new(),
             zhuyin_index: OnceLock::new(),
             voice_learner: OnceLock::new(),
@@ -364,6 +367,7 @@ impl<'a> Core<'a> {
         }
 
         let _ = char_order;
+        self.format_version = version;
         self.valid = true;
         true
     }
@@ -779,12 +783,46 @@ impl<'a> Core<'a> {
         false
     }
 
+    fn compare_prefix_key(
+        key_data: &[u8],
+        key_off: usize,
+        key_len: usize,
+        prefix: &[u16],
+    ) -> Ordering {
+        let common = key_len.min(prefix.len());
+        for index in 0..common {
+            let unit = read_u16_unchecked(key_data, key_off + index);
+            match unit.cmp(&prefix[index]) {
+                Ordering::Equal => {}
+                other => return other,
+            }
+        }
+        key_len.cmp(&prefix.len())
+    }
+
     pub fn is_prefix(&self, prefix: &[u16]) -> bool {
         if !self.valid || prefix.is_empty() {
             return false;
         }
-        let syllables = self.sections[SYLLABLES];
         let key_data = self.key_data();
+        if self.format_version >= FORMAT_VERSION {
+            let table = self.sections[ZHUYIN_PREFIXES];
+            let mut low = 0usize;
+            let mut high = table.count as usize;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let base = mid * ZHUYIN_PREFIX_ENTRY_SIZE;
+                let key_off = read_u32(table.data, base).unwrap_or(0) as usize;
+                let key_len = read_u16(table.data, base + 4).unwrap_or(0) as usize;
+                match Self::compare_prefix_key(key_data, key_off, key_len, prefix) {
+                    Ordering::Less => low = mid + 1,
+                    Ordering::Greater => high = mid,
+                    Ordering::Equal => return true,
+                }
+            }
+            return false;
+        }
+        let syllables = self.sections[SYLLABLES];
         for index in 0..syllables.count as usize {
             let base = index * SYLLABLE_ENTRY_SIZE;
             let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
@@ -1013,17 +1051,32 @@ impl<'a> Core<'a> {
         self.apply_voice_correction(&cleaned)
     }
 
-    pub fn english(&self, prefix: &str, limit: i32) -> String {
-        let mut out = String::new();
-        if !self.valid || prefix.is_empty() || limit <= 0 {
-            return out;
+    fn english_prefix_slot(bytes: &[u8]) -> Option<usize> {
+        if bytes.is_empty() || bytes.len() > 3 {
+            return None;
         }
-        let prefix_bytes = prefix.as_bytes();
+        let mut value = 0usize;
+        for &byte in bytes {
+            if !(b'a'..=b'z').contains(&byte) {
+                return None;
+            }
+            value = value * 26 + usize::from(byte - b'a');
+        }
+        let offset = match bytes.len() {
+            1 => 0,
+            2 => 26,
+            3 => 26 + 26 * 26,
+            _ => return None,
+        };
+        Some(offset + value)
+    }
+
+    fn english_legacy(&self, prefix_bytes: &[u8], limit: usize) -> Vec<String> {
         let meta = self.sections[ENGLISH_META];
         let data = self.sections[ENGLISH_DATA].data;
-        let mut remaining = limit;
+        let mut out = Vec::with_capacity(limit.min(meta.count as usize));
         for index in 0..meta.count as usize {
-            if remaining <= 0 {
+            if out.len() >= limit {
                 break;
             }
             let base = index * ENGLISH_ENTRY_SIZE;
@@ -1040,12 +1093,68 @@ impl<'a> Core<'a> {
                 None => continue,
             };
             if ascii_prefix_match(word, prefix_bytes) {
-                out.push_str(&String::from_utf8_lossy(word));
-                out.push('\n');
-                remaining -= 1;
+                out.push(String::from_utf8_lossy(word).into_owned());
             }
         }
         out
+    }
+
+    /// Prefix suggestions ordered by dictionary frequency rank (best first).
+    pub fn english(&self, prefix: &str, limit: i32) -> Vec<String> {
+        if !self.valid || prefix.is_empty() || limit <= 0 {
+            return Vec::new();
+        }
+        let prefix_bytes = prefix.as_bytes();
+        let limit = limit as usize;
+        if self.format_version < FORMAT_VERSION {
+            return self.english_legacy(prefix_bytes, limit);
+        }
+        if prefix_bytes.iter().any(|byte| !(b'a'..=b'z').contains(byte)) {
+            return Vec::new();
+        }
+        let table_prefix_len = prefix_bytes.len().min(3);
+        let Some(slot) = Self::english_prefix_slot(&prefix_bytes[..table_prefix_len]) else {
+            return Vec::new();
+        };
+        let table = self.sections[ENGLISH_PREFIX];
+        let base = slot * ENGLISH_PREFIX_ENTRY_SIZE;
+        let (Some(start), Some(end)) = (
+            read_u32(table.data, base),
+            read_u32(table.data, base + 4),
+        ) else {
+            return Vec::new();
+        };
+        let sorted = self.sections[ENGLISH_SORTED];
+        let sorted_count = sorted.count as usize;
+        let start = (start as usize).min(sorted_count);
+        let end = (end as usize).min(sorted_count);
+        let data = self.sections[ENGLISH_DATA].data;
+        let mut hits: Vec<(u16, usize, usize)> = Vec::new();
+        for index in start..end {
+            let entry = index * ENGLISH_SORTED_ENTRY_SIZE;
+            let (Some(offset), Some(length), Some(rank)) = (
+                read_u32(sorted.data, entry),
+                read_u16(sorted.data, entry + 4),
+                read_u16(sorted.data, entry + 6),
+            ) else {
+                continue;
+            };
+            let offset = offset as usize;
+            let length = length as usize;
+            let Some(word) = data.get(offset..offset + length) else {
+                continue;
+            };
+            if word.starts_with(prefix_bytes) {
+                hits.push((rank, offset, length));
+            }
+        }
+        hits.sort_unstable_by_key(|&(rank, _, _)| rank);
+        hits.truncate(limit);
+        hits.into_iter()
+            .map(|(_, offset, length)| {
+                String::from_utf8_lossy(&data[offset..offset + length]).into_owned()
+            })
+            .collect()
     }
 }
 
@@ -1120,14 +1229,105 @@ mod tests {
         assert!(core.to_output(&text, 9).is_none());
     }
 
+    fn legacy_english(core: &Core<'_>, prefix: &str, limit: usize) -> Vec<String> {
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let prefix_bytes = prefix.as_bytes();
+        let meta = core.sections[ENGLISH_META];
+        let data = core.sections[ENGLISH_DATA].data;
+        let mut out = Vec::new();
+        for index in 0..meta.count as usize {
+            if out.len() >= limit {
+                break;
+            }
+            let base = index * ENGLISH_ENTRY_SIZE;
+            let Some(offset) = read_u32(meta.data, base) else {
+                continue;
+            };
+            let Some(length) = read_u16(meta.data, base + 4) else {
+                continue;
+            };
+            let Some(word) = data.get(offset as usize..(offset + u32::from(length)) as usize)
+            else {
+                continue;
+            };
+            if ascii_prefix_match(word, prefix_bytes) {
+                out.push(String::from_utf8_lossy(word).into_owned());
+            }
+        }
+        out
+    }
+
+    fn legacy_is_prefix(core: &Core<'_>, prefix: &[u16]) -> bool {
+        let syllables = core.sections[SYLLABLES];
+        let key_data = core.key_data();
+        for index in 0..syllables.count as usize {
+            let base = index * SYLLABLE_ENTRY_SIZE;
+            let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
+            let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
+            if key_len < prefix.len() {
+                continue;
+            }
+            if prefix_match(key_data, key_off, prefix, prefix.len()) {
+                return true;
+            }
+        }
+        false
+    }
+
     #[test]
-    fn english_prefix_returns_newline_separated_words() {
+    fn english_prefix_matches_legacy_scan() {
         let (_data, core) = load_core();
-        let result = core.english("hel", 5);
-        let words: Vec<&str> = result.lines().collect();
-        assert!(!words.is_empty());
-        assert!(words.len() <= 5);
-        assert!(words.iter().all(|word| word.starts_with("hel")));
+        for (prefix, limit) in [
+            ("a", 20),
+            ("hel", 5),
+            ("home", 20),
+            ("apple", 3),
+            ("z", 20),
+            ("zzz", 20),
+            ("qwerty", 20),
+            ("A", 20),
+            ("a1", 20),
+            ("", 20),
+        ] {
+            let expected = legacy_english(&core, prefix, limit);
+            let actual = core.english(prefix, limit as i32);
+            assert_eq!(actual, expected, "prefix={prefix:?} limit={limit}");
+            assert!(actual.len() <= limit);
+            assert!(actual.iter().all(|word| word.starts_with(prefix)));
+        }
+        assert!(core.english("hel", 0).is_empty());
+        assert!(core.english("hel", -1).is_empty());
+    }
+
+    #[test]
+    fn is_prefix_binary_search_matches_legacy_scan() {
+        let (_data, core) = load_core();
+        let syllables = core.sections[SYLLABLES];
+        let key_data = core.key_data();
+        for index in 0..syllables.count as usize {
+            let base = index * SYLLABLE_ENTRY_SIZE;
+            let key_off = read_u32(syllables.data, base).unwrap_or(0) as usize;
+            let key_len = read_u16(syllables.data, base + 4).unwrap_or(0) as usize;
+            if key_len == 0 || key_len > 8 {
+                continue;
+            }
+            let full: Vec<u16> = (0..key_len)
+                .map(|offset| read_u16_unchecked(key_data, key_off + offset))
+                .collect();
+            for len in 1..=full.len() {
+                let prefix = &full[..len];
+                assert_eq!(
+                    core.is_prefix(prefix),
+                    legacy_is_prefix(&core, prefix),
+                    "prefix={prefix:?}"
+                );
+            }
+        }
+        let missing: Vec<u16> = "ㄅㄅ".encode_utf16().collect();
+        assert_eq!(core.is_prefix(&missing), legacy_is_prefix(&core, &missing));
+        assert!(!core.is_prefix(&[]));
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use conime_core::Core;
 use jni::objects::{GlobalRef, JByteBuffer, JObject, JString};
-use jni::sys::{jboolean, jint, jintArray, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jint, jintArray, jlong, jobjectArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
 struct NativeHandle {
@@ -59,6 +59,32 @@ fn new_jstring(env: &JNIEnv, units: &[u16]) -> jstring {
             None => std::ptr::null_mut(),
         }
     }
+}
+
+fn new_string_array(env: &mut JNIEnv, values: &[String]) -> jobjectArray {
+    let string_class = match env.find_class("java/lang/String") {
+        Ok(value) => value,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let array = match env.new_object_array(values.len() as i32, string_class, JObject::null()) {
+        Ok(value) => value,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    for (index, value) in values.iter().enumerate() {
+        let units: Vec<u16> = value.encode_utf16().collect();
+        let raw = new_jstring(env, &units);
+        if raw.is_null() {
+            return std::ptr::null_mut();
+        }
+        let element = unsafe { JObject::from_raw(raw) };
+        if env
+            .set_object_array_element(&array, index as i32, &element)
+            .is_err()
+        {
+            return std::ptr::null_mut();
+        }
+    }
+    array.into_raw()
 }
 
 fn new_int_array(env: &mut JNIEnv, values: &[u32]) -> jintArray {
@@ -273,22 +299,21 @@ pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeSetLearningEna
 
 #[no_mangle]
 pub extern "system" fn Java_com_conime_ime_input_NativeCore_nativeEnglish<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _this: JObject<'local>,
     handle: jlong,
     prefix: JString<'local>,
     limit: jint,
-) -> jstring {
+) -> jobjectArray {
     catch_unwind(AssertUnwindSafe(|| {
         let native = match handle_ref(handle) {
             Some(value) => value,
-            None => return new_jstring(&env, &[]),
+            None => return new_string_array(&mut env, &[]),
         };
         let prefix_units = jstring_to_utf16(&env, &prefix);
         let prefix_text = String::from_utf16_lossy(&prefix_units);
         let result = native.core.english(&prefix_text, limit);
-        let units: Vec<u16> = result.encode_utf16().collect();
-        new_jstring(&env, &units)
+        new_string_array(&mut env, &result)
     }))
     .unwrap_or(std::ptr::null_mut())
 }

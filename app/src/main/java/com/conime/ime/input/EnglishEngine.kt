@@ -35,14 +35,11 @@ class EnglishEngine(private val context: Context) {
             if (word.startsWith(lower) && seen.add(word)) result.add(word)
         }
         if (nativeReady && result.size < limit) {
-            val extra = NativeCore.english(lower, limit + seen.size)
-            if (extra.isNotEmpty()) {
-                for (word in extra.split('\n')) {
-                    if (word.isEmpty()) continue
-                    if (seen.add(word)) {
-                        result.add(word)
-                        if (result.size >= limit) break
-                    }
+            for (word in NativeCore.english(lower, limit + seen.size)) {
+                if (word.isEmpty()) continue
+                if (seen.add(word)) {
+                    result.add(word)
+                    if (result.size >= limit) break
                 }
             }
         }

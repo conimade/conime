@@ -105,10 +105,10 @@ internal object NativeCore {
     }
 
     @Synchronized
-    fun english(prefix: String, limit: Int): String {
+    fun english(prefix: String, limit: Int): Array<String> {
         val current = handle
-        if (current == 0L) return ""
-        return nativeEnglish(current, prefix, limit)
+        if (current == 0L) return emptyArray()
+        return nativeEnglish(current, prefix, limit) ?: emptyArray()
     }
 
     @Synchronized
@@ -283,7 +283,7 @@ internal object NativeCore {
     private external fun nativeAllCandidates(handle: Long): IntArray?
     private external fun nativeIsPrefix(handle: Long, prefix: String): Boolean
     private external fun nativeToOutput(handle: Long, text: String, direction: Int): String
-    private external fun nativeEnglish(handle: Long, prefix: String, limit: Int): String
+    private external fun nativeEnglish(handle: Long, prefix: String, limit: Int): Array<String>?
     private external fun nativeSetLearned(handle: Long, key: String, chars: String)
     private external fun nativeClearLearned(handle: Long)
     private external fun nativeLearn(handle: Long, buffer: String, codePoint: Int)

@@ -715,3 +715,9 @@ oCompress += ['bin', 'onnx']。
 - [x] `tools/build_core_data.py` 升级到 v2（15 个 section）：新增 `zhuyin_prefixes`（全部注音前缀去重排序，1746 条）、`english_sorted`（按 ASCII 字典序排列，含原始词频排名与偏移，9000 条）、`english_prefix`（1–3 字母前缀首末区间表，18278 条）；新增 `validate_layout` 校验段数量、偏移 8 字节对齐与载荷。
 - [x] `rust/conime-core` 同步支持 v1/v2 格式解析（v2 校验新增段边界/条目数），保持旧版兼容；重新生成 `app/src/main/assets/conime_core.bin`（1,016,720 字节）。
 - **验证记录**：`uv run python tools/build_core_data.py` 成功并完成对齐校验；`cargo test -p conime-core` 34 项通过；`cargo check --workspace` 通过。
+
+## T-PERF-02: 优化 `conime-core` 前缀判断与英文前缀查询
+- [x] `is_prefix` 在 v2 字典上直接对有序 `zhuyin_prefixes` 段做字典序二分查找，保留 v1 字典全量扫描降级路径；新增单元测试遍历全部音节前缀并与旧版扫描结果逐一比对。
+- [x] 英文联想查询在 v2 字典上通过 `english_prefix` 区间表定位 1–3 字母前缀切片（更长前缀先定位前 3 字母区间再按完整前缀过滤），仅遍历命中区间并按原始词频 `rank` 排序取前 `limit` 条，避免全量扫描；新增测试与旧版全量扫描顺序逐项一致（含空/非法/大写/超长前缀）。
+- [x] JNI `nativeEnglish` 改为直接返回 `jobjectArray`（`String[]`），移除换行拼接与 Kotlin 侧 `split('\n')`；同步适配 `NativeCore.kt` 与 `EnglishEngine.kt`。
+- **验证记录**：`cargo test -p conime-core` 35 项通过；`cargo check --all` 通过（仅既有 `conime-win-tests` 无用 `mut` 警告）；`gradlew.bat compileDebugKotlin` 构建成功。
