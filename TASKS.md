@@ -16,10 +16,6 @@
 
 ## 第二阶段：Rust 共享核心算法 Verus 证明（`rust/conime-core`）
 
-- [ ] **T-FV-04：抽离并证明 `conime_core.bin` 头部与 Section 偏移边界计算**
-  - **目标**：将二进制字典的 header 魔数校验、15 个 section 的 `(offset, len)` 边界计算抽离为 `verified::bin_bounds` 纯算术函数。
-  - **Verus 证明性质**：在任意 `u64`/`usize` 切片长度和任意损坏字节输入下，计算出的切片区间 `[start..end]` 严格满足 `start <= end <= buf.len()`，且加法无整数溢出（`checked_add` 数学等价证明）。
-
 - [ ] **T-FV-05：抽离并证明注音前缀二分查找索引算法**
   - **目标**：将注音前缀表的二分查找（Binary Search）索引定位逻辑抽离至 `verified::bopomofo_search`。
   - **Verus 证明性质**：在已排序前缀数组前置条件（`requires`）下，证明循环必然终止（`decreases`），且返回的区间 `[low, high)` 满足：区间内所有元素均匹配目标前缀，区间外均不匹配。

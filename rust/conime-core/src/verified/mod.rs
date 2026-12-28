@@ -8,11 +8,12 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Placeholder proof item used to keep the verification skeleton valid before
-/// concrete verified modules are added.
+/// Placeholder proof item kept so the skeleton remains a valid Verus crate root.
 pub proof fn verified_skeleton_placeholder()
     ensures true,
 {
 }
 
 } // verus!
+
+pub mod bin_bounds;

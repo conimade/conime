@@ -8,6 +8,14 @@ use std::sync::OnceLock;
 #[cfg(verus_keep_ghost)]
 pub mod verified;
 
+pub mod bin_bounds;
+
+pub const FORMAT_VERSION: u32 = bin_bounds::FORMAT_VERSION;
+pub const HEADER_SIZE: usize = bin_bounds::HEADER_SIZE as usize;
+pub const SECTION_ENTRY_SIZE: usize = bin_bounds::SECTION_ENTRY_SIZE as usize;
+pub const LEGACY_SECTION_COUNT: usize = bin_bounds::LEGACY_SECTION_COUNT as usize;
+pub const SECTION_COUNT: usize = bin_bounds::SECTION_COUNT as usize;
+
 pub mod voice_clean;
 pub use voice_clean::{clean_voice_segment, clean_voice_text, merge_segment_overlap};
 pub mod voice_learn;
@@ -16,13 +24,6 @@ pub use voice_learn::{
     VoiceLearnerEntry, BUILTIN_VOICE_HOTWORDS, MAX_LEARNED_WORDS,
 };
 
-pub const FORMAT_VERSION: u32 = 2;
-pub const HEADER_SIZE: usize = 16;
-pub const SECTION_ENTRY_SIZE: usize = 16;
-pub const LEGACY_SECTION_COUNT: usize = 12;
-pub const SECTION_COUNT: usize = 15;
-
-const MAGIC: u32 = 0x4D49_4E43; // "CNIM" little endian
 const UNKNOWN_RANK: i32 = 100_000;
 const NO_RANK: u16 = 0xFFFF;
 const SCRIPT_BITSET_BYTES: usize = 8192;
@@ -241,46 +242,37 @@ impl<'a> Core<'a> {
             Some(value) => value,
             None => return false,
         };
-        let section_count = match version {
-            1 if count as usize == LEGACY_SECTION_COUNT => LEGACY_SECTION_COUNT,
-            FORMAT_VERSION if count as usize == SECTION_COUNT => SECTION_COUNT,
-            _ => return false,
-        };
-        if magic != MAGIC {
-            return false;
-        }
-        let table_end = match HEADER_SIZE.checked_add(section_count * SECTION_ENTRY_SIZE) {
-            Some(value) => value,
+        let section_count = match bin_bounds::parse_header(data.len() as u64, magic, version, count)
+        {
+            Some(value) => value as usize,
             None => return false,
         };
-        if table_end > data.len() {
-            return false;
-        }
 
         for index in 0..section_count {
-            let base = HEADER_SIZE + index * SECTION_ENTRY_SIZE;
-            let offset = match read_u32(data, base) {
+            let base = match bin_bounds::section_entry_base(index as u64) {
                 Some(value) => value as usize,
+                None => return false,
+            };
+            let offset = match read_u32(data, base) {
+                Some(value) => u64::from(value),
                 None => return false,
             };
             let size = match read_u32(data, base + 4) {
-                Some(value) => value as usize,
+                Some(value) => u64::from(value),
                 None => return false,
             };
-            let section_count = match read_u32(data, base + 8) {
+            let entry_count = match read_u32(data, base + 8) {
                 Some(value) => value,
                 None => return false,
             };
-            let end = match offset.checked_add(size) {
-                Some(value) => value,
-                None => return false,
-            };
-            if offset > data.len() || end > data.len() {
-                return false;
-            }
+            let (start, end) =
+                match bin_bounds::section_bounds(data.len() as u64, offset, size) {
+                    Some(value) => value,
+                    None => return false,
+                };
             self.sections[index] = Section {
-                data: &data[offset..end],
-                count: section_count,
+                data: &data[start as usize..end as usize],
+                count: entry_count,
             };
         }
 

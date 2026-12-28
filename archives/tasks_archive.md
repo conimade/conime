@@ -767,3 +767,8 @@ oCompress += ['bin', 'onnx']。
 - [x] 为 `rust/conime-voice-protocol` 与 `rust/conime-config` 的 `Cargo.toml` 增加 `verus_keep_ghost` feature、`vstd` 可选依赖（`dep:vstd`）、`[package.metadata.verus] verify = true` 与 `verus_keep_ghost`/`verus_only` check-cfg 声明；两个 crate 的 `src/lib.rs` 通过 `#[cfg(verus_keep_ghost)] pub mod verified;` 隔离模块，生产编译不引入 Verus 依赖。
 - [x] 分别新建 `rust/conime-voice-protocol/src/verified/mod.rs` 与 `rust/conime-config/src/verified/mod.rs` 占位模块（`use vstd::prelude::*;` + `verus!` 验证占位证明项），可独立接受 `verus --crate-type=lib` 校验。
 - **验证记录**：`cargo test -p conime-voice-protocol -p conime-config` 全绿（6 + 1 项）；`pwsh -File .\scripts\verify_formal.ps1 -Only verus` 通过（3 个 verified 文件均 `1 verified, 0 errors`）。
+
+## T-FV-04: 抽离并证明 `conime_core.bin` 头部与 Section 偏移边界计算
+- [x] 新增生产辅助模块 `rust/conime-core/src/bin_bounds.rs`（`parse_header` 魔数/版本/段数/表长校验、`section_entry_base` 15 项表偏移与 `section_bounds` 的 `checked_add` 区间计算），`Core::load` 改为统一调用该模块，移除内联算术；新增 3 项边界单测覆盖坏魔数、截断表、`u64` 溢出与越界 section。
+- [x] 新增 `rust/conime-core/src/verified/bin_bounds.rs` 并在 `verified/mod.rs` 声明；以 Verus `ensures` 证明任意输入下接受的头文件表区间满足 `table_end <= data_len`、section 区间满足 `start == offset && start <= end <= data_len` 且无整数溢出，非法输入返回 `None`。
+- **验证记录**：`cargo test -p conime-core` 40 项全绿；`cargo check -p conime-core` 零警告；`verus --crate-type=lib rust\conime-core\src\verified\mod.rs` 输出 `10 verified, 0 errors`；`scripts\verify_formal.ps1 -Only verus` 通过（4 个 verified 文件）；`windows\build.ps1 -Test` 全绿；`.\gradlew.bat assembleDebug` 成功。
