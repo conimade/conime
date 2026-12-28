@@ -1,0 +1,13 @@
+# Root-level Cargo config so commands invoked from the repository root
+# (for example `cargo test --manifest-path rust/Cargo.toml`) use the same
+# target settings and DLL runner as commands invoked from `rust/`.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+runner = [
+    "powershell",
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-Command",
+    "& { $dir = (Get-Location).Path; $runner = $null; while ($dir) { foreach ($rel in @('scripts\\cargo-runner.ps1', 'rust\\scripts\\cargo-runner.ps1')) { $candidate = Join-Path $dir $rel; if (Test-Path -LiteralPath $candidate) { $runner = $candidate; break } }; if ($runner) { break }; $parent = Split-Path -Parent $dir; if (-not $parent -or $parent -eq $dir) { break }; $dir = $parent }; if (-not $runner) { Write-Error 'cargo-runner.ps1 not found'; exit 1 }; & $runner @args; exit $LASTEXITCODE }",
+]

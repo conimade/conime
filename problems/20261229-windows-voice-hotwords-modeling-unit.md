@@ -23,7 +23,15 @@ online_config.model_config.modeling_unit = Some("cjkchar".into());
   同时拆出 `build_online_recognizer_config()` 并新增单元测试 `online_config_sets_valid_modeling_unit_with_hotwords`，校验热词配置下的 `modeling_unit`、`hotwords_file` 与 `hotwords_score`。
 - **边界处理**：当前双语模型无 `bpe.vocab`，英文热词可能被 sherpa-onnx 告警跳过，但不再影响启动和语音识别主流程；无热词文件时同样保持合法单位。
 
-## 本机验证
-- `cargo test -p conime-voice --lib`：26 项全部通过（含新增配置测试）。
+## 关联修复：仓库根目录调用 `cargo test` 时集成测试加载到系统旧版 ONNX Runtime
+
+### 根因
+- 仓库仅配置了 `rust/.cargo/config.toml`，当从仓库根目录执行 `cargo test --manifest-path rust/Cargo.toml` 时 Cargo 不会读取该配置，导致 `cargo-runner.ps1` 未把 sherpa-onnx 自带的 `onnxruntime.dll`（1.28.2，API 28）复制到测试可执行文件目录。
+- Windows 随后从 `C:\Windows\System32\onnxruntime.dll` 加载了系统自带的旧版 ONNX Runtime 1.17.1（API 17），sherpa-onnx 请求 API 28 失败并在 VAD/识别初始化时以 `STATUS_ACCESS_VIOLATION` 退出。
+
+### 修复
+- 新增根目录 `.cargo/config.toml`，与 `rust/.cargo/config.toml` 保持一致（`+crt-static` 与 Cargo runner），runner 命令同时兼容仓库根目录和 `rust/` 目录调用，向上查找 `scripts/cargo-runner.ps1` 或 `rust/scripts/cargo-runner.ps1`。
+
+### 验证
+- 从仓库根目录执行 `cargo test -p conime-voice --manifest-path rust/Cargo.toml`：单元测试 26 项、集成测试 6 项（含真实模型 VAD、预加载、热词、管道会话）全部通过。
 - `cargo check --all`：全部通过（仅 `conime-win-tests` 原有 `unused_mut` 警告）。
-- 注：`conime-voice` 集成测试 `tests/voice_daemon.rs` 在本机因既有 ONNX Runtime 版本/环境问题以 `STATUS_ACCESS_VIOLATION` 退出，stash 本次改动后同样复现，与本次修改无关。
