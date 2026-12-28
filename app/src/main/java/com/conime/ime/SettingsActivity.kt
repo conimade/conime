@@ -29,7 +29,9 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.conime.ime.input.NativeCore
 import com.conime.ime.keyboard.KeyboardHost
+import java.io.File
 import kotlin.math.roundToInt
 
 /** Launcher / setup screen: enable the IME, pick it, grant the mic, choose script. */
@@ -275,6 +277,16 @@ class SettingsActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setLineSpacing(0f, 1.15f)
         }, marginParams(top = 6))
+        voiceCard.addView(TextView(this).apply {
+            text = getString(R.string.settings_voice_reset_desc)
+            setTextColor(color(R.color.settings_subtext))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setLineSpacing(0f, 1.15f)
+        }, marginParams(top = 10))
+        voiceCard.addView(
+            actionButton(getString(R.string.settings_voice_reset)) { confirmVoiceReset() },
+            marginParams(top = 12)
+        )
         root.addView(voiceCard, marginParams(top = 14))
 
         // 8. Try the keyboard.
@@ -476,6 +488,32 @@ class SettingsActivity : Activity() {
             isFocusable = true
             setOnClickListener { action() }
         }
+
+    private fun confirmVoiceReset() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.settings_voice_reset_confirm_title)
+            .setMessage(R.string.settings_voice_reset_confirm_message)
+            .setPositiveButton(R.string.settings_voice_reset_confirm_ok) { _, _ -> resetVoiceLearner() }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun resetVoiceLearner() {
+        NativeCore.clearVoiceLearner()
+        val file = File(filesDir, "user_hotwords.bin")
+        val removed = runCatching {
+            when {
+                file.exists() -> file.delete()
+                else -> true
+            }
+        }.getOrDefault(false)
+        val ok = removed && !file.exists()
+        Toast.makeText(
+            this,
+            getString(if (ok) R.string.settings_voice_reset_done else R.string.settings_voice_reset_failed),
+            Toast.LENGTH_SHORT
+        ).show()
+    }
 
     private fun openImeSettings() {
         try {

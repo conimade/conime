@@ -417,7 +417,9 @@ impl VoiceCorrectionLearner {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.global_seq = 0;
-        self.dirty = true;
+        // Nothing remains to persist after an explicit reset; keep the file
+        // deleted instead of recreating an empty word list on the next save.
+        self.dirty = false;
         self.reset_state();
     }
 

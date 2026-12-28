@@ -341,6 +341,42 @@ fn read_dword_registry(name: &str) -> Option<u32> {
     Some(result)
 }
 
+/// Shared learned voice-correction word list path:
+/// `%APPDATA%\Conime\config\user_hotwords.bin`.
+pub fn voice_hotwords_file() -> Option<PathBuf> {
+    let app_data = std::env::var_os("APPDATA")?;
+    if app_data.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(app_data)
+            .join("Conime")
+            .join(SETTINGS_SHARED_DIR)
+            .join("user_hotwords.bin"),
+    )
+}
+
+/// Delete the persisted learned word list (and any leftover atomic temp file).
+/// Missing files count as success; permission errors are reported as failure.
+pub fn clear_voice_hotwords_file() -> bool {
+    let Some(path) = voice_hotwords_file() else {
+        return false;
+    };
+    let mut ok = true;
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => ok = false,
+    }
+    let temp = path.with_file_name("user_hotwords.bin.tmp");
+    match fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => ok = false,
+    }
+    ok
+}
+
 fn settings_shared_directory() -> Option<PathBuf> {
     let app_data = std::env::var_os("APPDATA")?;
     if app_data.is_empty() {

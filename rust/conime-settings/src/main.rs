@@ -53,7 +53,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
     BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
     CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_NUMBER, IDC_ARROW,
-    IDCANCEL, IDI_APPLICATION, IDOK, MB_ICONERROR, MB_OK, MSG, NONCLIENTMETRICSW, SW_RESTORE,
+    IDCANCEL, IDI_APPLICATION, IDOK, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MSG,
+    NONCLIENTMETRICSW, SW_RESTORE,
     SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL,
     WM_KEYDOWN, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP,
     WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -97,6 +98,7 @@ const IDC_COMMIT_DELAY: i32 = 1035;
 const IDC_VOICE_ENABLED: i32 = 1036;
 const IDC_VOICE_HOTKEY: i32 = 1037;
 const IDC_FLOATING_BAR: i32 = 1038;
+const IDC_VOICE_RESET: i32 = 1039;
 
 const VOICE_HOTKEYS: &[(&str, u32)] = &[
     ("右 Alt（默认）", conime_config::VOICE_HOTKEY_RMENU),
@@ -649,6 +651,35 @@ unsafe fn save_current_settings() {
     }
 }
 
+unsafe fn reset_voice_learner(hwnd: HWND) {
+    let title = to_wide_nul(WINDOW_TITLE);
+    let question = to_wide_nul(
+        "确定要清空已学习的语音纠错词库吗？\n\n此操作会删除本机保存的纠错词对且无法恢复，之后可重新学习。",
+    );
+    let answer = MessageBoxW(
+        hwnd,
+        question.as_ptr(),
+        title.as_ptr(),
+        MB_YESNO | MB_ICONQUESTION,
+    );
+    if answer != IDYES {
+        return;
+    }
+    if conime_config::clear_voice_hotwords_file() {
+        conime_config::notify_settings_changed();
+        let app = APP;
+        set_window_text((*app).status, "已清空语音纠错学习词库。");
+    } else {
+        let text = to_wide_nul("无法清空语音纠错学习词库，请检查当前用户权限。");
+        MessageBoxW(
+            hwnd,
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
     let app = APP;
     let dpi = (*app).dpi;
@@ -921,6 +952,16 @@ unsafe fn create_controls(hwnd: HWND, initial: &AppSettings) {
         578,
         180,
         160,
+    );
+    add(
+        "BUTTON",
+        "清空语音纠错学习词库",
+        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        IDC_VOICE_RESET,
+        30,
+        604,
+        170,
+        24,
     );
 
     add(
@@ -1453,6 +1494,10 @@ unsafe extern "system" fn wnd_proc(
             }
             if id == IDC_SELECTION_COLOR && code == BN_CLICKED {
                 choose_selection_color(hwnd);
+                return 0;
+            }
+            if id == IDC_VOICE_RESET && code == BN_CLICKED {
+                reset_voice_learner(hwnd);
                 return 0;
             }
             if id == IDOK {

@@ -379,6 +379,7 @@ struct Inner {
     tested_key_eaten: [bool; 256],
     tested_key_seen: [bool; 256],
     pending_context_flush: bool,
+    voice_hotwords_present: bool,
     engine: Engine,
     window: CandidateWindow,
     keyboard: VirtualKeyboard,
@@ -589,6 +590,7 @@ impl Inner {
             tested_key_eaten: [false; 256],
             tested_key_seen: [false; 256],
             pending_context_flush: false,
+            voice_hotwords_present: false,
             engine: Engine::new(),
             window: CandidateWindow::new(),
             keyboard: VirtualKeyboard::new(),
@@ -1176,6 +1178,17 @@ impl Inner {
     }
 
     fn reload_voice_settings(&mut self) {
+        let hotwords_present = config::voice_hotwords_file()
+            .map(|path| path.exists())
+            .unwrap_or(false);
+        if self.voice_hotwords_present && !hotwords_present {
+            // Settings reset deleted the persisted file; clear the in-memory
+            // learner too so old corrections stop applying immediately.
+            let _ = self.engine.clear_voice_learner();
+            self.voice_hotwords_present = false;
+        } else if hotwords_present {
+            self.voice_hotwords_present = true;
+        }
         let enabled = config::load_voice_enabled();
         let hotkey = config::load_voice_hotkey_vk();
         let hotkey_changed = hotkey != self.voice_hotkey_vk;
@@ -1786,6 +1799,9 @@ impl Inner {
 
         self.active = true;
         self.voice_foreground = false;
+        self.voice_hotwords_present = config::voice_hotwords_file()
+            .map(|path| path.exists())
+            .unwrap_or(false);
         self.refresh_context_from_focus();
         self.sync_host_window(self.context);
         self.voice_foreground = !self.context.is_null() && self.foreground_owns_host();
@@ -1910,6 +1926,12 @@ impl Inner {
     fn flush_and_save_voice_learner(&mut self) {
         self.engine.flush_voice_learner();
         let _ = self.engine.save_voice_learner();
+        if config::voice_hotwords_file()
+            .map(|path| path.exists())
+            .unwrap_or(false)
+        {
+            self.voice_hotwords_present = true;
+        }
     }
 
     fn on_set_focus(&mut self, foreground: BOOL) -> HRESULT {
