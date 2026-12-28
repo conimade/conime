@@ -11,27 +11,6 @@
 ---
 
 
-### [ ] T-OPT-05: 集成 Android Gradle 构建任务 (`optimizeOnnxModelsForAndroid`)
-- **前置依赖**: T-OPT-01, T-OPT-02, T-OPT-03
-- **目标文件**: `app/build.gradle`（Groovy DSL）
-- **实现要求**:
-  1. 注册 Gradle 自定义任务 `optimizeOnnxModelsForAndroid`，声明标准增量构建注解：
-     - `inputs.dir(layout.projectDirectory.dir("models_raw"))`
-     - `inputs.file(rootProject.file("scripts/optimize_onnx.py"))`
-     - `outputs.dir(layout.buildDirectory.dir("generated/assets/optimized_models"))`
-  2. 在任务执行体中遍历 `app/models_raw/`：
-     - 对所有 `.onnx` 文件调用 `scripts/optimize_onnx.py --target android` 输出到 `generated/assets/optimized_models/` 对应相对路径（若失败则降级复制原始 `.onnx`）。
-     - 保持 `sherpa/` 相对子路径，确保 APK 内 `assets/sherpa/...` 路径与现有 `LocalSpeechRecognizer.kt` 加载路径一致。
-     - 对 `tokens.txt` 等非 `.onnx` 附属文件直接镜像拷贝至输出目录。
-     - 自动探测可用的 Python + onnx/onnxruntime 环境（参考 T-OPT-04 的 uv Python 3.12 回退），失败时走降级复制。
-  3. 通过 `android.sourceSets.getByName("main").assets.srcDir(...)` 将生成的目录挂载为 Android Assets 源目录；确保 `app/src/main/assets/sherpa/` 中的原始模型与 `app/models_raw/` 不会被重复打入 APK（`app/src/main/assets/conime_core.bin` 等其它资产保留）。
-  4. 配置 `tasks.named("preBuild") { dependsOn(optimizeOnnxModelsForAndroid) }`。
-- **验收标准 (DoD)**:
-  - 执行 `./gradlew assembleDebug` 后，解压生成的 APK 检查 `assets/` 目录：确认仅包含一份优化后的 `.onnx` 模型与 `tokens.txt`，无 `.stamp` 残留文件（打包时过滤或确认不影响 AssetManager）。
-  - 连续执行两次 `./gradlew assembleDebug`，第二次 `optimizeOnnxModelsForAndroid` 状态显示为 `UP-TO-DATE`。
-
----
-
 ### [ ] T-OPT-06: Android 打包过滤 `.stamp` 辅助文件配置
 - **前置依赖**: T-OPT-05
 - **目标文件**: `app/build.gradle`

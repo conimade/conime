@@ -24,6 +24,7 @@ android {
     sourceSets {
         main {
             jniLibs.srcDirs += ["$buildDir/rustJniLibs"]
+            assets.srcDirs += ["$buildDir/generated/assets/optimized_models"]
         }
     }
 
@@ -106,7 +107,262 @@ tasks.register('cargoBuild') {
     }
 }
 
+def optimizeOnnxModelsForAndroid = tasks.register('optimizeOnnxModelsForAndroid') {
+    group = 'build'
+    description = 'Optimizes ONNX speech models for Android into generated assets.'
+    inputs.dir(layout.projectDirectory.dir('models_raw'))
+    inputs.file(rootProject.file('scripts/optimize_onnx.py'))
+    outputs.dir(layout.buildDirectory.dir('generated/assets/optimized_models'))
+
+    doLast {
+        def isWindows = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('windows')
+        def rawRoot = layout.projectDirectory.dir('models_raw').asFile
+        def outputRoot = layout.buildDirectory.dir('generated/assets/optimized_models').get().asFile
+        def optimizer = rootProject.file('scripts/optimize_onnx.py')
+        def requirements = rootProject.file('scripts/requirements-build.txt')
+        def venvDir = rootProject.file('rust/target/model-cache/onnx-optimize-venv')
+        def stampCacheRoot = new File(project.buildDir, 'model-cache/onnx-stamps')
+
+        def execCapture = { List<String> command ->
+            def output = new ByteArrayOutputStream()
+            int exitCode = -1
+            try {
+                def result = project.exec {
+                    commandLine(command)
+                    standardOutput = output
+                    errorOutput = output
+                    ignoreExitValue = true
+                    environment 'PYTHONUTF8', '1'
+                    environment 'PYTHONIOENCODING', 'utf-8'
+                }
+                exitCode = result.exitValue
+            } catch (Exception e) {
+                output.write(('failed to run ' + command.join(' ') + ': ' + e.message).getBytes('UTF-8'))
+                exitCode = -1
+            }
+            return [exitCode, output.toString('UTF-8').trim()]
+        }
+
+        def runLogged = { List<String> command, boolean quiet ->
+            def result = execCapture(command)
+            if (result[1]) {
+                if (quiet) {
+                    logger.info(result[1])
+                } else {
+                    result[1].eachLine { line -> logger.lifecycle(line) }
+                }
+            }
+            return result[0]
+        }
+
+        def findOnPath = { String name ->
+            def pathEnv = System.getenv('PATH') ?: ''
+            def extensions = isWindows ? ['.exe', '.cmd', '.bat', ''] : ['']
+            for (String dir : pathEnv.split(File.pathSeparator)) {
+                if (!dir) {
+                    continue
+                }
+                for (String ext : extensions) {
+                    def candidate = new File(dir, name + ext)
+                    if (candidate.isFile()) {
+                        return candidate.absolutePath
+                    }
+                }
+            }
+            return null
+        }
+
+        def findSystemPython = {
+            for (String name : ['python', 'python3']) {
+                def exe = findOnPath(name)
+                if (exe) {
+                    return [exe]
+                }
+            }
+            def py = findOnPath('py')
+            if (py) {
+                def resolved = execCapture([py, '-3', '-c', 'import sys;print(sys.executable)'])
+                if (resolved[0] == 0 && resolved[1]) {
+                    def line = resolved[1].readLines().find { it.trim() }
+                    if (line) {
+                        return [line.trim()]
+                    }
+                }
+            }
+            return null
+        }
+
+        def hasOnnxModules = { List<String> pyCmd ->
+            return execCapture(pyCmd + ['-c', 'import onnx, onnxruntime'])[0] == 0
+        }
+
+        def pyCmd = null
+        def systemPython = findSystemPython()
+        if (systemPython) {
+            if (hasOnnxModules(systemPython)) {
+                pyCmd = systemPython
+            } else {
+                def versionResult = execCapture(systemPython + ['-c', 'import sys;print(str(sys.version_info[0])+chr(46)+str(sys.version_info[1]))'])
+                def versionText = versionResult[0] == 0 ? versionResult[1].readLines().find { it.trim() } : null
+                int major = -1
+                int minor = -1
+                if (versionText) {
+                    def parts = versionText.trim().split('\\.')
+                    if (parts.length == 2) {
+                        major = parts[0] as int
+                        minor = parts[1] as int
+                    }
+                }
+                boolean tooNew = major > 3 || (major == 3 && minor >= 14)
+                if (tooNew) {
+                    logger.lifecycle('[optimize-models] system Python ' + versionText.trim() + ' has no compatible onnx/onnxruntime wheels; falling back to uv-managed Python 3.12.')
+                } else {
+                    logger.lifecycle('[optimize-models] onnx/onnxruntime missing for ' + systemPython[0] + '; installing requirements...')
+                    int installCode = runLogged(systemPython + ['-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '-r', requirements.absolutePath], true)
+                    if (installCode == 0 && hasOnnxModules(systemPython)) {
+                        pyCmd = systemPython
+                    } else {
+                        logger.lifecycle('[optimize-models] system Python cannot install compatible onnx/onnxruntime wheels; falling back to uv-managed Python 3.12.')
+                    }
+                }
+            }
+        }
+
+        if (pyCmd == null) {
+            def uv = findOnPath('uv')
+            if (!uv) {
+                def candidates = [
+                    new File(System.getProperty('user.home'), '.local/bin/uv.exe'),
+                    new File(System.getProperty('user.home'), '.cargo/bin/uv.exe'),
+                    new File(System.getProperty('user.home'), '.local/bin/uv'),
+                    new File(System.getProperty('user.home'), '.cargo/bin/uv')
+                ]
+                for (File candidate : candidates) {
+                    if (candidate.isFile()) {
+                        uv = candidate.absolutePath
+                        break
+                    }
+                }
+            }
+            if (uv) {
+                def venvPython = new File(venvDir, isWindows ? 'Scripts/python.exe' : 'bin/python')
+                if (!venvPython.isFile()) {
+                    logger.lifecycle('[optimize-models] creating uv Python 3.12 venv: ' + venvDir.absolutePath)
+                    runLogged([uv, 'venv', '--python', '3.12', venvDir.absolutePath], false)
+                }
+                if (venvPython.isFile()) {
+                    if (!hasOnnxModules([venvPython.absolutePath])) {
+                        logger.lifecycle('[optimize-models] installing requirements into uv venv...')
+                        runLogged([uv, 'pip', 'install', '--python', venvPython.absolutePath, '--quiet', '-r', requirements.absolutePath], false)
+                    }
+                    if (hasOnnxModules([venvPython.absolutePath])) {
+                        pyCmd = [venvPython.absolutePath]
+                    }
+                }
+            } else {
+                logger.lifecycle('[optimize-models] uv was not found; cannot create the fallback Python environment.')
+            }
+        }
+
+        if (pyCmd != null) {
+            logger.lifecycle('[optimize-models] using Python: ' + pyCmd[0])
+        } else {
+            logger.lifecycle('[optimize-models] no Python environment with onnx/onnxruntime is available; copying raw models as fallback.')
+        }
+
+        def copyReplacing = { File source, File destination ->
+            destination.parentFile.mkdirs()
+            java.nio.file.Files.copy(
+                source.toPath(),
+                destination.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
+        }
+
+        def copyRawFallback = { File source, File destination, String relative ->
+            copyReplacing(source, destination)
+            def stampFile = new File(destination.absolutePath + '.stamp')
+            if (stampFile.exists()) {
+                stampFile.delete()
+            }
+            def cachedStamp = new File(stampCacheRoot, relative + '.stamp')
+            if (cachedStamp.exists()) {
+                cachedStamp.delete()
+            }
+            logger.lifecycle('[optimize-models] using raw fallback model: ' + relative)
+        }
+
+        outputRoot.mkdirs()
+        int optimized = 0
+        int fallback = 0
+        int copied = 0
+        boolean scriptAvailable = optimizer.isFile() && requirements.isFile()
+        if (!scriptAvailable) {
+            logger.lifecycle('[optimize-models] optimizer script or requirements file missing; copying raw models as fallback.')
+        }
+
+        if (!rawRoot.isDirectory()) {
+            logger.lifecycle('[optimize-models] raw model directory not found: ' + rawRoot.absolutePath)
+            return
+        }
+
+        rawRoot.eachFileRecurse { File file ->
+            if (!file.isFile()) {
+                return
+            }
+            def lowerName = file.name.toLowerCase(Locale.ROOT)
+            if (lowerName.endsWith('.stamp') || lowerName.endsWith('.tmp.onnx') || lowerName.endsWith('.download')) {
+                return
+            }
+            def relative = rawRoot.toPath().relativize(file.toPath()).toString()
+            def destination = new File(outputRoot, relative)
+            destination.parentFile.mkdirs()
+
+            if (lowerName.endsWith('.onnx')) {
+                if (pyCmd == null || !scriptAvailable) {
+                    copyRawFallback(file, destination, relative)
+                    fallback++
+                    return
+                }
+                def stampFile = new File(destination.absolutePath + '.stamp')
+                def cachedStamp = new File(stampCacheRoot, relative + '.stamp')
+                if (cachedStamp.isFile()) {
+                    copyReplacing(cachedStamp, stampFile)
+                }
+                logger.lifecycle('[optimize-models] optimizing ' + relative)
+                int exitCode = runLogged(
+                    pyCmd + [
+                        optimizer.absolutePath,
+                        '--input', file.absolutePath,
+                        '--output', destination.absolutePath,
+                        '--target', 'android'
+                    ],
+                    false
+                )
+                if (exitCode != 0 || !destination.isFile()) {
+                    logger.lifecycle('[optimize-models] optimize_onnx.py failed (exit ' + exitCode + ') for ' + relative + '; falling back to raw model.')
+                    copyRawFallback(file, destination, relative)
+                    fallback++
+                } else {
+                    if (stampFile.isFile()) {
+                        cachedStamp.parentFile.mkdirs()
+                        copyReplacing(stampFile, cachedStamp)
+                        stampFile.delete()
+                    }
+                    optimized++
+                }
+            } else {
+                copyReplacing(file, destination)
+                copied++
+            }
+        }
+
+        logger.lifecycle('[optimize-models] done: optimized=' + optimized + ', fallback=' + fallback + ', copied=' + copied + ', output=' + outputRoot.absolutePath)
+    }
+}
+
 preBuild.dependsOn(cargoBuild)
+preBuild.dependsOn(optimizeOnnxModelsForAndroid)
 tasks.configureEach {
     if (name.startsWith('merge') && name.contains('JniLibFolders')) {
         dependsOn(cargoBuild)
