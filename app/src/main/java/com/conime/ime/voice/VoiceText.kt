@@ -56,6 +56,22 @@ internal object VoiceText {
             value == "en" || value.startsWith("en-")
     }
 
+    /**
+     * Detect an unreliable `auto` SenseVoice result that deserves one retry
+     * with the keyboard's primary language forced (zh/en): rejected language,
+     * empty/garbled text, or a lone syllable with no confident language tag.
+     */
+    fun needsLanguageFallback(text: String, lang: String): Boolean {
+        if (!languageAccepted(lang)) return true
+        if (text.contains('\uFFFD')) return true
+        val gated = supportedOnly(text)
+        if (gated.isEmpty()) return true
+        val token = LANGUAGE_TAG.find(lang)?.groupValues?.get(1)
+        val value = (token ?: lang).trim().lowercase()
+        val autoLike = value.isEmpty() || value == "auto" || value == "unknown"
+        return gated.length <= 1 && autoLike
+    }
+
     /** Keep Han/Latin letters, digits and punctuation; drop kana/hangul. */
     private fun supportedOnly(text: String): String {
         val out = StringBuilder(text.length)

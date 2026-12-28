@@ -621,6 +621,121 @@ impl VoiceCorrectionLearner {
     }
 }
 
+/// Built-in technical/proper-noun hotwords injected into the streaming
+/// Zipformer contextual-biasing word list on every platform.
+pub const BUILTIN_VOICE_HOTWORDS: &[&str] = &["TSF", "Rust", "Bopomofo", "Conime"];
+const MAX_HOTWORD_CHARS: usize = 32;
+
+/// Read the learned correction entries from `user_hotwords.bin` without
+/// requiring a dictionary lookup. Corrupt/missing files yield an empty list.
+pub fn read_entries_from_file<P: AsRef<Path>>(path: P) -> Vec<VoiceLearnerEntry> {
+    let Ok(bytes) = fs::read(path.as_ref()) else {
+        return Vec::new();
+    };
+    let Some((entries, _)) = VoiceCorrectionLearner::parse(&bytes) else {
+        return Vec::new();
+    };
+    let mut ordered: Vec<(String, LearnedEntry)> = entries.into_iter().collect();
+    ordered.sort_by(|(wa, ea), (wb, eb)| {
+        eb.weight
+            .cmp(&ea.weight)
+            .then_with(|| eb.last_seq.cmp(&ea.last_seq))
+            .then_with(|| wa.cmp(wb))
+    });
+    ordered
+        .into_iter()
+        .map(|(wrong, entry)| VoiceLearnerEntry {
+            wrong,
+            correct: entry.replacement,
+            weight: entry.weight,
+            last_seq: entry.last_seq,
+        })
+        .collect()
+}
+
+fn sanitize_hotword(word: &str) -> Option<String> {
+    let cleaned: String = word
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    if cleaned.is_empty() || cleaned.chars().count() > MAX_HOTWORD_CHARS {
+        return None;
+    }
+    if cleaned.contains(':') || cleaned.contains('\n') || cleaned.contains('\r') {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Build the newline-separated hotword list shared by Android and Windows:
+/// built-in technical terms first, followed by deduplicated learned words.
+pub fn build_hotwords_text<I>(extra_words: I) -> String
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut lines = Vec::new();
+    for candidate in BUILTIN_VOICE_HOTWORDS
+        .iter()
+        .map(|word| word.to_string())
+        .chain(extra_words.into_iter())
+    {
+        let Some(clean) = sanitize_hotword(&candidate) else {
+            continue;
+        };
+        if !seen.insert(clean.to_lowercase()) {
+            continue;
+        }
+        lines.push(clean);
+        if lines.len() >= 256 {
+            break;
+        }
+    }
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+/// Atomically write the regenerated hotword list (`.tmp` + rename).
+pub fn write_hotwords_file<P, I>(path: P, extra_words: I) -> bool
+where
+    P: AsRef<Path>,
+    I: IntoIterator<Item = String>,
+{
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let data = build_hotwords_text(extra_words);
+    let temp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("hotwords.txt")
+    ));
+    use std::io::Write;
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(data.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+        return false;
+    }
+    if fs::rename(&temp, path).is_err() {
+        let _ = fs::remove_file(&temp);
+        return false;
+    }
+    true
+}
+
 /// Normalize the three fuzzy pairs allowed by the correction rules:
 /// retroflex/flat initials, front/back nasal finals and lateral/nasal initials.
 fn normalize_fuzzy(zhuyin: &str) -> String {
@@ -816,5 +931,53 @@ mod tests {
         // First inserted has the oldest last_seq and weight 1.
         assert!(l.lookup_entry("aa0").is_none());
         assert!(l.lookup_entry("aa1").is_some());
+    }
+
+    #[test]
+    fn hotwords_text_includes_builtins_and_learned_words_deduplicated() {
+        let text = build_hotwords_text(vec![
+            "鸿蒙系统".to_string(),
+            "rust".to_string(),
+            "  Conime  ".to_string(),
+            "bad:score".to_string(),
+            "".to_string(),
+        ]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "TSF");
+        assert_eq!(lines[1], "Rust");
+        assert_eq!(lines[2], "Bopomofo");
+        assert_eq!(lines[3], "Conime");
+        assert_eq!(lines[4], "鸿蒙系统");
+        assert_eq!(lines.len(), 5);
+        assert!(!text.contains("bad:score"));
+    }
+
+    #[test]
+    fn hotwords_file_roundtrip_and_learned_entries_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "conime_voice_hotwords_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut l = learner();
+        l.record_pair("redmeng", "鸿蒙系统");
+        let bin = dir.join("user_hotwords.bin");
+        assert!(l.save_to_file(&bin));
+        let entries = read_entries_from_file(&bin);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].correct, "鸿蒙系统");
+        let hot = dir.join("hotwords.txt");
+        assert!(write_hotwords_file(
+            &hot,
+            entries.iter().map(|entry| entry.correct.clone())
+        ));
+        let content = fs::read_to_string(&hot).unwrap();
+        assert!(content.contains("鸿蒙系统"));
+        assert!(content.contains("TSF"));
+        assert!(!dir.join("hotwords.txt.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

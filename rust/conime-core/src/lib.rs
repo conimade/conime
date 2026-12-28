@@ -6,7 +6,10 @@ use std::sync::OnceLock;
 pub mod voice_clean;
 pub use voice_clean::{clean_voice_segment, clean_voice_text, merge_segment_overlap};
 pub mod voice_learn;
-pub use voice_learn::{VoiceCorrectionLearner, VoiceLearnerEntry, MAX_LEARNED_WORDS};
+pub use voice_learn::{
+    build_hotwords_text, read_entries_from_file, write_hotwords_file, VoiceCorrectionLearner,
+    VoiceLearnerEntry, BUILTIN_VOICE_HOTWORDS, MAX_LEARNED_WORDS,
+};
 
 pub const FORMAT_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 16;

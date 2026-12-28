@@ -9,11 +9,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use conime_core::{clean_voice_segment, merge_segment_overlap, Core};
+use conime_core::{
+    clean_voice_segment, merge_segment_overlap, read_entries_from_file, write_hotwords_file, Core,
+};
 use conime_voice_protocol::{
     Command, PipeEvent, PipeServer, ScriptMode, StartOptions, VoiceError, VoiceEvent, VoiceState,
     DEFAULT_PIPE_NAME,
@@ -208,12 +210,50 @@ impl Drop for VoiceDaemon {
 }
 
 struct RecognizerSet {
+    sherpa: PathBuf,
     online: OnlineRecognizer,
     offline: OfflineRecognizer,
+    offline_zh: OnceLock<Option<OfflineRecognizer>>,
+    offline_en: OnceLock<Option<OfflineRecognizer>>,
     vad: Option<Mutex<VoiceActivityDetector>>,
 }
 
-fn create_online_recognizer(sherpa: &Path) -> Option<OnlineRecognizer> {
+impl RecognizerSet {
+    /// Lazily create and cache the primary-language recognizer used only for
+    /// fallback re-decoding of unreliable short `auto` results.
+    fn fallback_offline(&self, language: &str) -> Option<&OfflineRecognizer> {
+        let cell = match language {
+            "zh" => &self.offline_zh,
+            "en" => &self.offline_en,
+            _ => return None,
+        };
+        cell.get_or_init(|| create_offline_recognizer_with_language(&self.sherpa, language))
+            .as_ref()
+    }
+}
+
+/// Path of the regenerated contextual-biasing hotword list in the process
+/// temp directory (the installed assets directory may be read-only).
+fn hotwords_file_path() -> PathBuf {
+    std::env::temp_dir().join(format!("conime_voice_hotwords_{}.txt", std::process::id()))
+}
+
+/// Regenerate `hotwords.txt` from learned corrections plus built-in technical
+/// terms and return its path for the streaming recognizer config.
+fn refresh_hotwords_file() -> Option<PathBuf> {
+    let learned = conime_config::voice_hotwords_file()
+        .map(read_entries_from_file)
+        .unwrap_or_default();
+    let words = learned.into_iter().map(|entry| entry.correct);
+    let path = hotwords_file_path();
+    if write_hotwords_file(&path, words) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn create_online_recognizer(sherpa: &Path, hotwords: Option<&Path>) -> Option<OnlineRecognizer> {
     let encoder = sherpa.join("encoder.int8.onnx");
     let decoder = sherpa.join("decoder.int8.onnx");
     let joiner = sherpa.join("joiner.int8.onnx");
@@ -229,12 +269,25 @@ fn create_online_recognizer(sherpa: &Path) -> Option<OnlineRecognizer> {
     online_config.model_config.num_threads = 2;
     online_config.model_config.provider = Some("cpu".into());
     online_config.model_config.model_type = Some("zipformer".into());
-    online_config.decoding_method = Some("greedy_search".into());
+    // Contextual biasing only works with modified_beam_search.
+    online_config.decoding_method = Some("modified_beam_search".into());
+    online_config.max_active_paths = 4;
     online_config.enable_endpoint = false;
+    if let Some(path) = hotwords {
+        online_config.hotwords_file = Some(path.to_string_lossy().into_owned());
+        online_config.hotwords_score = 2.0;
+    }
     OnlineRecognizer::create(&online_config)
 }
 
 fn create_offline_recognizer(sherpa: &Path) -> Option<OfflineRecognizer> {
+    create_offline_recognizer_with_language(sherpa, "auto")
+}
+
+fn create_offline_recognizer_with_language(
+    sherpa: &Path,
+    language: &str,
+) -> Option<OfflineRecognizer> {
     let sense = sherpa.join("sensevoice");
     let mut offline_config = OfflineRecognizerConfig::default();
     offline_config.model_config.sense_voice = OfflineSenseVoiceModelConfig {
@@ -244,7 +297,7 @@ fn create_offline_recognizer(sherpa: &Path) -> Option<OfflineRecognizer> {
                 .to_string_lossy()
                 .into_owned(),
         ),
-        language: Some("auto".into()),
+        language: Some(language.to_string()),
         use_itn: true,
     };
     offline_config.model_config.tokens =
@@ -265,9 +318,10 @@ fn load_recognizer_set(root: &Path, stats: &ModelStats) -> Option<Arc<Recognizer
         return None;
     }
     let sherpa = root.join("sherpa");
+    let hotwords = refresh_hotwords_file();
     let vad = create_vad(&sherpa).map(Mutex::new);
     let (online, offline) = std::thread::scope(|scope| {
-        let online = scope.spawn(|| create_online_recognizer(&sherpa));
+        let online = scope.spawn(|| create_online_recognizer(&sherpa, hotwords.as_deref()));
         let offline = scope.spawn(|| create_offline_recognizer(&sherpa));
         (
             online.join().ok().flatten(),
@@ -275,8 +329,11 @@ fn load_recognizer_set(root: &Path, stats: &ModelStats) -> Option<Arc<Recognizer
         )
     });
     let set = Arc::new(RecognizerSet {
+        sherpa: sherpa.clone(),
         online: online?,
         offline: offline?,
+        offline_zh: OnceLock::new(),
+        offline_en: OnceLock::new(),
         vad,
     });
     warm_up_models(&set);
@@ -603,6 +660,48 @@ fn language_accepted(lang: &str) -> bool {
         || value.starts_with("en-")
 }
 
+fn normalized_language(lang: &str) -> String {
+    language_tag(lang).to_ascii_lowercase()
+}
+
+/// Whether an `auto` SenseVoice result looks unreliable enough to retry once
+/// with the keyboard's primary language explicitly forced.
+fn needs_language_fallback(text: &str, lang: &str) -> bool {
+    if !language_accepted(lang) {
+        return true;
+    }
+    if text.contains('\u{FFFD}') {
+        return true;
+    }
+    let gated = supported_only(text);
+    if gated.is_empty() {
+        return true;
+    }
+    let tag = normalized_language(lang);
+    let auto_like = tag.is_empty() || tag == "auto" || tag == "unknown";
+    gated.chars().count() <= 1 && auto_like
+}
+
+fn language_hint(chinese: bool) -> &'static str {
+    if chinese {
+        "zh"
+    } else {
+        "en"
+    }
+}
+
+fn decode_offline(
+    recognizer: &OfflineRecognizer,
+    audio: &[f32],
+) -> Option<(String, String)> {
+    let stream = recognizer.create_stream();
+    stream.accept_waveform(VOICE_SAMPLE_RATE as i32, audio);
+    recognizer.decode(&stream);
+    stream
+        .get_result()
+        .map(|result| (result.text, result.lang))
+}
+
 fn strip_language_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -777,16 +876,23 @@ fn finalize_audio(
         }
         None => audio.to_vec(),
     };
-    let stream = models.offline.create_stream();
-    stream.accept_waveform(VOICE_SAMPLE_RATE as i32, &speech);
-    models.offline.decode(&stream);
-    let Some(result) = stream.get_result() else {
+    let Some(mut decoded) = decode_offline(&models.offline, &speech) else {
         return Err(VoiceError::Internal);
     };
-    if !language_accepted(&result.lang) {
+    if needs_language_fallback(&decoded.0, &decoded.1) {
+        let hint = language_hint(options.chinese);
+        if let Some(fallback) = models.fallback_offline(hint) {
+            if let Some(retry) = decode_offline(fallback, &speech) {
+                if !strip_language_tags(&retry.0).trim().is_empty() {
+                    decoded = retry;
+                }
+            }
+        }
+    }
+    if !language_accepted(&decoded.1) {
         return Ok(String::new());
     }
-    let supported = supported_only(&result.text);
+    let supported = supported_only(&decoded.0);
     if supported.is_empty() {
         return Ok(String::new());
     }
@@ -1676,6 +1782,28 @@ mod tests {
         for rejected in ["ja", "<|ja|>", "ko", "nospeech", "no_speech", "fr"] {
             assert!(!language_accepted(rejected), "{rejected}");
         }
+    }
+
+    #[test]
+    fn language_fallback_triggers_for_empty_rejected_or_single_auto_syllable() {
+        assert!(needs_language_fallback("", "zh"));
+        assert!(needs_language_fallback("こんにちは", "<|ja|>"));
+        assert!(needs_language_fallback("是", ""));
+        assert!(needs_language_fallback("a", "auto"));
+        assert!(needs_language_fallback("坏\u{FFFD}", "zh"));
+        assert!(!needs_language_fallback("是", "<|zh|>"));
+        assert!(!needs_language_fallback("hello", "<|en|>"));
+        assert!(!needs_language_fallback("你好世界", "zh"));
+    }
+
+    #[test]
+    fn hotwords_file_path_is_isolated_per_process() {
+        let path = hotwords_file_path();
+        assert!(path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .contains(&std::process::id().to_string()));
     }
 
     #[test]

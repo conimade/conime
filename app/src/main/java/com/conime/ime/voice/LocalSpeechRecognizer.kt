@@ -543,6 +543,12 @@ class LocalSpeechRecognizer(private val context: Context) {
             return try {
                 val base = modelBaseLocked(MODEL_DIR)
                 val assetManager = modelAssetManagerLocked()
+                val hotwords = try {
+                    VoiceHotwords.refresh(context)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Unable to prepare hotword list", t)
+                    null
+                }
                 val config = OnlineRecognizerConfig().apply {
                     featConfig = FeatureConfig().apply {
                         sampleRate = SAMPLE_RATE
@@ -560,10 +566,16 @@ class LocalSpeechRecognizer(private val context: Context) {
                         provider = "cpu"
                         modelType = "zipformer"
                     }
-                    decodingMethod = "greedy_search"
+                    // Contextual biasing requires modified_beam_search.
+                    decodingMethod = "modified_beam_search"
+                    maxActivePaths = 4
                     enableEndpoint = true
                     endpointConfig = EndpointConfig().apply {
                         rule1 = EndpointRule(false, PAUSE_SECONDS, 0f)
+                    }
+                    if (hotwords != null) {
+                        hotwordsFile = hotwords.absolutePath
+                        hotwordsScore = HOTWORDS_SCORE
                     }
                 }
                 OnlineRecognizer(assetManager, config).also {
@@ -978,7 +990,7 @@ class LocalSpeechRecognizer(private val context: Context) {
                 // VAD only gates speech presence; feed the complete chunk
                 // (including the 400 ms overlap prefix) to SenseVoice so weak
                 // onsets/tails at cut boundaries are not swallowed.
-                val refined = refine(pcm)
+                val refined = refine(pcm, chinese)
                 result = when {
                     refined == null -> fallback
                     !VoiceText.languageAccepted(refined.lang) -> ""
@@ -1067,27 +1079,53 @@ class LocalSpeechRecognizer(private val context: Context) {
     /**
      * Run the multilingual model over one utterance. The caller applies the
      * language gate: zh/yue/en are accepted (mixed speech may be tagged either).
+     *
+     * SenseVoice runs in `auto` mode first. If a short utterance comes back
+     * empty, garbled, tagged as rejected Japanese/Korean, or as an unconfident
+     * lone syllable, retry once with the keyboard's primary language forced
+     * (`zh` for Chinese keyboards, `en` for English keyboards).
      */
-    private fun refine(samples: FloatArray): Refined? {
+    private fun refine(samples: FloatArray, chinese: Boolean): Refined? {
         if (samples.size < SAMPLE_RATE / 3) return null
         val engine = ensureOffline() ?: return null
         val started = SystemClock.elapsedRealtime()
-        return try {
+        fun decodeWith(language: String): Refined? {
             val stream = engine.createStream()
-            try {
+            return try {
                 stream.acceptWaveform(samples, SAMPLE_RATE)
                 engine.decode(stream)
                 val result = engine.getResult(stream)
                 val text = result.text.trim()
                 Log.i(
                     TAG,
-                    "refine ${samples.size / (SAMPLE_RATE / 1000)}ms in " +
+                    "refine($language) ${samples.size / (SAMPLE_RATE / 1000)}ms in " +
                         "${SystemClock.elapsedRealtime() - started}ms " +
                         "lang=${result.lang} -> ${text.length} chars: $text"
                 )
                 Refined(text, result.lang)
             } finally {
                 stream.release()
+            }
+        }
+        return try {
+            val autoConfig = engine.config
+            val first = decodeWith("auto")
+            if (first != null && VoiceText.needsLanguageFallback(first.text, first.lang)) {
+                val hint = if (chinese) "zh" else "en"
+                val hinted = autoConfig.copy(
+                    modelConfig = autoConfig.modelConfig.copy(
+                        senseVoice = autoConfig.modelConfig.senseVoice.copy(language = hint)
+                    )
+                )
+                engine.setConfig(hinted)
+                try {
+                    val retry = decodeWith(hint)
+                    if (retry != null && retry.text.isNotEmpty()) retry else first
+                } finally {
+                    engine.setConfig(autoConfig)
+                }
+            } else {
+                first
             }
         } catch (t: Throwable) {
             Log.e(TAG, "SenseVoice refine failed", t)
@@ -1233,6 +1271,8 @@ class LocalSpeechRecognizer(private val context: Context) {
         private const val SPEECH_RMS_THRESHOLD = 0.0031622777f
         /** Backlog at which SenseVoice is skipped in favour of streaming text. */
         private const val BACKLOG_DEGRADE_THRESHOLD = 2
+        /** Contextual-biasing bonus injected into the streaming Zipformer. */
+        private const val HOTWORDS_SCORE = 2.0f
 
         private val MODEL_FILES = arrayOf(
             "sherpa/encoder.int8.onnx",
