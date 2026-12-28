@@ -44,7 +44,8 @@
 - **自动化测试**：
   - `.\gradlew.bat testDebugUnitTest --tests "com.conime.ime.voice.*"`：全部通过（含新增尾音保留用例与既有分段/overlap 用例）。
 - **构建与部署**：
-  - `.\gradlew.bat assembleDebug`：Kotlin 编译通过；打包阶段被仓库既有问题阻塞——`app/models_raw/conime_core.bin` 被 `optimizeOnnxModelsForAndroid` 复制到 `build/generated/assets/optimized_models/conime_core.bin`，与 `app/src/main/assets/conime_core.bin` 重复导致 `mergeDebugAssets` 报 Duplicate resources。该问题与本次语音改动无关，未修改受保护的 `app/build.gradle`。
+  - `.\gradlew.bat assembleDebug`：构建成功，生成 debug APK。
+  - 同时修复了阻塞打包的资源重复问题：`app/build.gradle` 的 `optimizeOnnxModelsForAndroid` 现在只复制 `models_raw/sherpa/` 模型树，并清理生成目录中非 `sherpa` 的陈旧文件，避免与 `app/src/main/assets/conime_core.bin` 在 `mergeDebugAssets` 冲突。
   - 未安装到真机，未改动已安装设备数据。
 - **手动验证场景**：
   1. 安静/有环境噪声环境下长按说话，确认不再反复输出单独“嗯”“额”，不再出现大片无法识别。

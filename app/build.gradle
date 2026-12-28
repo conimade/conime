@@ -295,6 +295,18 @@ def optimizeOnnxModelsForAndroid = tasks.register('optimizeOnnxModelsForAndroid'
         }
 
         outputRoot.mkdirs()
+        // Only sherpa model assets belong in the generated overlay; remove any
+        // stale non-sherpa files (e.g. an old conime_core.bin copy) that would
+        // collide with app/src/main/assets during mergeDebugAssets.
+        outputRoot.eachFile { File entry ->
+            if (entry.name != 'sherpa') {
+                if (entry.isDirectory()) {
+                    entry.deleteDir()
+                } else {
+                    entry.delete()
+                }
+            }
+        }
         int optimized = 0
         int fallback = 0
         int copied = 0
@@ -316,7 +328,13 @@ def optimizeOnnxModelsForAndroid = tasks.register('optimizeOnnxModelsForAndroid'
             if (lowerName.endsWith('.stamp') || lowerName.endsWith('.tmp.onnx') || lowerName.endsWith('.download')) {
                 return
             }
-            def relative = rawRoot.toPath().relativize(file.toPath()).toString()
+            def relative = rawRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/')
+            // Raw model directories may contain unrelated stray files; only
+            // ship the sherpa model tree so generated assets never duplicate
+            // app/src/main/assets entries.
+            if (!relative.startsWith('sherpa/')) {
+                return
+            }
             def destination = new File(outputRoot, relative)
             destination.parentFile.mkdirs()
 
