@@ -727,3 +727,8 @@ oCompress += ['bin', 'onnx']。
 - [x] 为音节表建立按字典序排序的 `syllable_order` 索引，查询时通过二分定位前缀起始并仅遍历命中的音节条目，再将命中条目按原始字典顺序排序以保持与旧实现完全一致的候选并列顺序；`scored_candidates` 与 `has_candidates` 均接入该索引。
 - [x] 新增单元测试验证字典序区间与旧版全量前缀扫描逐项等价，以及跨多次查询的 generation 复用不产生重复或串扰候选。
 - **验证记录**：`cargo test -p conime-core` 37 项通过；`cargo check --all` 通过（仅既有 `conime-win-tests` 无用 `mut` 警告）。
+
+## T-PERF-04: 首次无字形缓存的按需分页过滤
+- [x] `GlyphCache` 增加后台预热完成标志 `prewarmComplete`（`isPrewarmComplete()`）；`ZhuyinEngine` 拆分原始候选缓存与已过滤缓存，预热未完成时仅对候选条前 10 个候选同步做字形过滤、其余候选原样返回，预热完成后恢复全量过滤并缓存结果。
+- [x] `ZhuyinEngine.filterGlyphs(items, start, end)` 支持仅校验当前可见区间并按需移除无字形候选；`KeyboardHost` 在展开面板/翻页渲染时调用可见区间过滤器并同步回 `ConimeImeService` 的候选列表，保证候选栏与展开面板均不出现空框且点击索引一致。
+- **验证记录**：`.\gradlew.bat assembleDebug` 构建成功。

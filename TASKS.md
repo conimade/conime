@@ -12,13 +12,6 @@
 
 ### 第二阶段：Android 端首字响应与内存/绘制优化
 
-- [ ] **T-PERF-04：首次无字形缓存的按需分页过滤**
-  - **目标文件**：`app/src/main/java/com/conime/ime/input/ZhuyinEngine.kt`、`GlyphCache.kt`、`KeyboardHost.kt`
-  - **执行内容**：
-    1. 检查 `GlyphCache` 预热状态：若尚未预热完成，查询候选时仅同步过滤前 10 个展示在候选条的候选字，其余候选暂不过滤直接返回。
-    2. 当用户点击展开「全部候选」面板或翻页时，仅对当前可见页的候选子集执行同步字形检查并写入缓存。
-  - **验收标准**：清空应用数据后首次输入注音，首个按键最坏延迟从 `60+ ms` 降至 `5 ms` 以内，且候选栏与展开面板均不出现缺失字形的空框。
-
 - [ ] **T-PERF-05：学习记录防抖批量写入（Debounced Save）**
   - **目标文件**：`app/src/main/java/com/conime/ime/input/ZhuyinEngine.kt`、`EnglishEngine.kt`、`ConimeImeService.kt`
   - **执行内容**：

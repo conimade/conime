@@ -118,6 +118,12 @@ class ConimeImeService : InputMethodService(),
 
     override fun onCreateInputView(): View {
         host = KeyboardHost(this, this)
+        host.visibleGlyphFilter = { items, start, end ->
+            if (mode == Mode.ZHUYIN) zhuyinEngine.filterGlyphs(items, start, end) else null
+        }
+        host.onCandidatesFiltered = { updated ->
+            if (mode == Mode.ZHUYIN) candidates = updated
+        }
         updateKeyboard()
         refreshCandidateBar()
         return host

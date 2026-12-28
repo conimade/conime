@@ -78,6 +78,12 @@ class KeyboardHost(
     var voiceState: VoiceUiState = VoiceUiState.Idle
         private set
 
+    /** Optional glyph filter for a visible expanded-panel page [start, end). */
+    var visibleGlyphFilter: ((List<String>, Int, Int) -> List<String>?)? = null
+
+    /** Notifies the owner when a page filter replaced [candidates]. */
+    var onCandidatesFiltered: ((List<String>) -> Unit)? = null
+
     private val keyboard = KeyboardView(context)
     private val density = resources.displayMetrics.density
 
@@ -455,6 +461,13 @@ class KeyboardHost(
         val start = pageStarts.getOrElse(panelPage) { 0 }
         val columns = panelColumns(start, rows)
         val end = (start + rows * columns).coerceAtMost(candidates.size)
+        val filtered = visibleGlyphFilter?.invoke(candidates, start, end)
+        if (filtered != null && filtered != candidates) {
+            candidates = filtered
+            onCandidatesFiltered?.invoke(filtered)
+            renderPanel()
+            return
+        }
         panelGrid.setPage(candidates, start, end - start, columns)
         // A new page starts at its first row, even if the previous page was
         // scrolled down (the grid can overflow on short screens).

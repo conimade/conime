@@ -37,6 +37,8 @@ internal object GlyphCache {
 
     private val lock = Any()
     private val paint = ThreadLocal.withInitial { Paint() }
+    @Volatile
+    private var prewarmComplete = false
     private var initialized = false
     private var prewarmStarted = false
     private var file: File? = null
@@ -81,6 +83,7 @@ internal object GlyphCache {
                     if (processed and 0xFF == 0) Thread.yield()
                 }
                 flush()
+                prewarmComplete = true
             } catch (_: Throwable) {
                 // Best effort only; the synchronous fallback still works.
             }
@@ -89,6 +92,9 @@ internal object GlyphCache {
             start()
         }
     }
+
+    /** True once the background pass over every dictionary character has finished. */
+    fun isPrewarmComplete(): Boolean = prewarmComplete
 
     fun isSupported(codePoint: Int): Boolean {
         synchronized(lock) {

@@ -22,6 +22,7 @@ class ZhuyinEngine(
 ) {
     private var loaded = false
     private var nativeReady = false
+    private val rawCache = LinkedHashMap<String, List<String>>()
     private val cache = LinkedHashMap<String, List<String>>()
     private val learned = LinkedHashMap<String, MutableList<String>>()
     private val prefs = context.getSharedPreferences("zhuyin_learned_$assetName", Context.MODE_PRIVATE)
@@ -56,21 +57,83 @@ class ZhuyinEngine(
     fun candidates(buffer: String): List<String> {
         if (buffer.isEmpty()) return emptyList()
         ensureLoaded()
-        cache[buffer]?.let { return it }
         if (!nativeReady) return emptyList()
 
-        val points = NativeCore.candidates(buffer, scriptMode.displayTraditional)
-        val result = ArrayList<String>(points.size)
-        for (codePoint in points) {
-            // Skip anything the system font cannot draw, otherwise the panel
-            // ends up full of tofu boxes (common for Ext-B chars).
-            if (!hasGlyph(codePoint)) continue
-            result.add(String(Character.toChars(codePoint)))
+        // Before the background glyph prewarm finishes, only synchronously
+        // check the handful of candidates visible in the strip; the rest are
+        // checked lazily when the expanded panel or a later page shows them.
+        if (GlyphCache.isPrewarmComplete()) {
+            cache[buffer]?.let { return it }
+            val raw = rawCandidates(buffer)
+            val result = ArrayList<String>(raw.size)
+            for (text in raw) {
+                if (hasGlyphText(text)) result.add(text)
+            }
+            putLimited(cache, buffer, result)
+            return result
         }
 
-        if (cache.size > 64) cache.clear()
-        cache[buffer] = result
+        val raw = rawCandidates(buffer)
+        val result = ArrayList<String>(raw.size)
+        for (index in raw.indices) {
+            val text = raw[index]
+            // Skip anything the system font cannot draw, otherwise the panel
+            // ends up full of tofu boxes (common for Ext-B chars).
+            if (index < COLD_STRIP_LIMIT && !hasGlyphText(text)) continue
+            result.add(text)
+        }
         return result
+    }
+
+    private fun rawCandidates(buffer: String): List<String> {
+        rawCache[buffer]?.let { return it }
+        val points = NativeCore.candidates(buffer, scriptMode.displayTraditional)
+        val raw = ArrayList<String>(points.size)
+        for (codePoint in points) {
+            raw.add(String(Character.toChars(codePoint)))
+        }
+        putLimited(rawCache, buffer, raw)
+        return raw
+    }
+
+    /**
+     * Lazily filters a visible page [start, end) of [items] through the glyph
+     * cache. Returns null when every checked candidate has a glyph, otherwise
+     * the updated candidate list with unsupported entries removed.
+     */
+    fun filterGlyphs(items: List<String>, start: Int, end: Int): List<String>? {
+        if (!nativeReady) return null
+        val from = start.coerceIn(0, items.size)
+        val to = end.coerceIn(from, items.size)
+        if (from == to) return null
+        var result: ArrayList<String>? = null
+        for (index in items.indices) {
+            val text = items[index]
+            if (index in from until to && !hasGlyphText(text)) {
+                if (result == null) {
+                    result = ArrayList(items.size)
+                    for (kept in 0 until index) result.add(items[kept])
+                }
+                continue
+            }
+            result?.add(text)
+        }
+        return result
+    }
+
+    private fun <T> putLimited(target: LinkedHashMap<String, T>, key: String, value: T) {
+        if (target.size > 64) target.clear()
+        target[key] = value
+    }
+
+    private fun hasGlyphText(text: String): Boolean {
+        var index = 0
+        while (index < text.length) {
+            val codePoint = text.codePointAt(index)
+            if (!hasGlyph(codePoint)) return false
+            index += Character.charCount(codePoint)
+        }
+        return true
     }
 
     fun isPrefix(buffer: String): Boolean {
@@ -106,6 +169,11 @@ class ZhuyinEngine(
         }
         prefs.edit().putString("data", data).apply()
         if (nativeReady) NativeCore.learn(buffer, chosen.codePointAt(0))
+        clearCaches()
+    }
+
+    private fun clearCaches() {
+        rawCache.clear()
         cache.clear()
     }
 
@@ -114,13 +182,13 @@ class ZhuyinEngine(
         if (learningEnabled == enabled) return
         learningEnabled = enabled
         if (loaded && nativeReady) NativeCore.setLearningEnabled(enabled)
-        cache.clear()
+        clearCaches()
     }
 
     fun setScriptMode(mode: ScriptMode) {
         if (scriptMode == mode) return
         scriptMode = mode
-        cache.clear()
+        clearCaches()
     }
 
     /**
@@ -144,5 +212,6 @@ class ZhuyinEngine(
     companion object {
         private const val DIRECTION_S2T = 1
         private const val DIRECTION_T2S = 2
+        private const val COLD_STRIP_LIMIT = 10
     }
 }
