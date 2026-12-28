@@ -85,7 +85,7 @@
   5. 在 `onFinishInputView`（键盘收起）时调用 `flush` 并异步执行 `save_to_file`。
 - **验收标准**：`.\gradlew.bat assembleDebug` 编译通过，实机测试“语音上屏错字 → 退格删除 → 重打正确词 → 收起键盘重启 → 再次语音输入同音词”自动纠错生效。
 
-### [ ] T07: Windows TSF 端接入事件埋点与持久化 (`conime-tsf-impl`)
+### [x] T07: Windows TSF 端接入事件埋点与持久化 (`conime-tsf-impl`)
 - **目标**：在 Windows TSF 实现 DLL 中接入相同的纠错学习闭环。
 - **修改范围**：`rust/conime-tsf-impl/` 下的语音管道接收与按键处理模块
 - **具体要求**：

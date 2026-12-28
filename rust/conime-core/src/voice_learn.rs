@@ -84,9 +84,12 @@ impl VoiceCorrectionLearner {
         if text.is_empty() {
             return;
         }
-        if self.state != LearnState::Armed {
-            self.deleted_rev.clear();
-            self.retyped_buf.clear();
+        // Starting a new voice commit after a delete/retype session settles
+        // the pending correction before recording the new baseline.
+        if matches!(self.state, LearnState::Deleting | LearnState::ReTyping) {
+            self.settle();
+        } else if self.state != LearnState::Armed {
+            self.reset_state();
         }
         for ch in text.chars() {
             self.voice_tail.push(ch);
@@ -618,6 +621,18 @@ mod tests {
         l.flush();
         assert_eq!(l.lookup_entry("朱茵"), Some(("注音".to_string(), 2)));
         assert_eq!(l.apply_correction("打开朱茵输入法"), "打开注音输入法");
+    }
+
+    #[test]
+    fn new_voice_commit_settles_pending_retype() {
+        let mut l = learner();
+        l.on_voice_committed("打开朱茵输入法");
+        for _ in 0.."朱茵输入法".chars().count() {
+            l.on_backspace();
+        }
+        l.on_manual_commit("注音输入法");
+        l.on_voice_committed("下一个词");
+        assert_eq!(l.lookup_entry("朱茵"), Some(("注音".to_string(), 2)));
     }
 
     #[test]

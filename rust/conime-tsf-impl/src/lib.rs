@@ -55,6 +55,8 @@ const VK_CONTROL: u32 = 0x11;
 const VK_MENU: u32 = 0x12;
 const VK_CAPITAL: u32 = 0x14;
 const VK_ESCAPE: u32 = 0x1B;
+const VK_RETURN: u32 = 0x0D;
+const VK_SPACE: u32 = 0x20;
 const VK_PRIOR: u32 = 0x21;
 const VK_NEXT: u32 = 0x22;
 const VK_LEFT: u32 = 0x25;
@@ -65,7 +67,28 @@ const VK_LSHIFT: u32 = 0xA0;
 const VK_RSHIFT: u32 = 0xA1;
 const VK_LCONTROL: u32 = 0xA2;
 const VK_RMENU: u32 = 0xA5;
+const VK_OEM_1: u32 = 0xBA;
+const VK_OEM_PLUS: u32 = 0xBB;
+const VK_OEM_COMMA: u32 = 0xBC;
 const VK_OEM_MINUS: u32 = 0xBD;
+const VK_OEM_PERIOD: u32 = 0xBE;
+const VK_OEM_2: u32 = 0xBF;
+const VK_OEM_5: u32 = 0xDC;
+
+fn is_manual_boundary_key(vk: u32) -> bool {
+    matches!(
+        vk,
+        VK_SPACE
+            | VK_RETURN
+            | VK_OEM_1
+            | VK_OEM_PLUS
+            | VK_OEM_COMMA
+            | VK_OEM_MINUS
+            | VK_OEM_PERIOD
+            | VK_OEM_2
+            | VK_OEM_5
+    )
+}
 
 const VOICE_NOTICE_EMPTY: &str = "没有听清，请再说一次";
 const VOICE_NOTICE_UNAVAILABLE: &str = "语音输入不可用";
@@ -1485,6 +1508,8 @@ impl Inner {
             self.voice_segment_id = seq.wrapping_add(1);
             self.voice_partial.clear();
         }
+        let corrected = self.engine.apply_voice_correction(text);
+        let text = corrected.as_str();
         if !text.is_empty() && text != self.voice_last_committed {
             let units: Vec<u16> = text.encode_utf16().collect();
             if !self.context.is_null() && self.client_id != TF_CLIENTID_NULL {
@@ -1493,6 +1518,7 @@ impl Inner {
             self.voice_composition = false;
             self.voice_last_committed = text.to_string();
             self.voice_committed_chars += text.chars().count();
+            self.engine.on_voice_committed(text);
         } else {
             if self.voice_composition && !self.composition.is_null() {
                 self.request_edit(&[], &[], false);
@@ -1523,6 +1549,7 @@ impl Inner {
         self.voice_hotkey_held = false;
         self.voice_partial.clear();
         self.voice_stream_hint.clear();
+        let text = self.engine.apply_voice_correction(&text);
         // The daemon repeats the last committed segment in Final for legacy
         // single-segment compatibility; never insert it twice.
         if self.voice_committed_chars > 0
@@ -1560,6 +1587,9 @@ impl Inner {
             self.request_edit(&units, &[], false);
         } else if self.voice_composition && !self.composition.is_null() {
             self.request_edit(&[], &[], false);
+        }
+        if !text.is_empty() {
+            self.engine.on_voice_committed(&text);
         }
         self.voice_composition = false;
         self.voice_phase = VoicePhase::Idle;
@@ -1820,6 +1850,7 @@ impl Inner {
         self.keyboard.hide();
         self.keyboard.reset_highlights();
         self.window.set_join_edge(WindowJoinEdge::None);
+        self.flush_and_save_voice_learner();
         self.engine.shutdown();
         if let Some(mut client) = self.voice_client.take() {
             client.set_focus(false);
@@ -1876,6 +1907,11 @@ impl Inner {
         S_OK
     }
 
+    fn flush_and_save_voice_learner(&mut self) {
+        self.engine.flush_voice_learner();
+        let _ = self.engine.save_voice_learner();
+    }
+
     fn on_set_focus(&mut self, foreground: BOOL) -> HRESULT {
         self.voice_foreground = foreground != 0;
         if foreground == 0 {
@@ -1891,6 +1927,7 @@ impl Inner {
             self.window.hide();
             self.keyboard.hide();
             self.keyboard.reset_highlights();
+            self.flush_and_save_voice_learner();
         } else {
             self.engine.reload_script_mode();
             self.engine.reload_symbol_width();
@@ -2151,6 +2188,12 @@ impl Inner {
     ) {
         let grid_was_visible = before_state.visible;
         let previously_selected = before_state.selected;
+        if !outcome.commit_text.is_empty() {
+            let text = String::from_utf16_lossy(&outcome.commit_text);
+            if !text.is_empty() {
+                self.engine.on_manual_commit(&text);
+            }
+        }
 
         let is_typing_key = input.vk != VK_BACK
             && input.vk != VK_ESCAPE
@@ -2299,12 +2342,23 @@ impl Inner {
             focus_guard::clear_tested_key(&mut self.tested_key_eaten, vk_num);
             return S_OK;
         }
+        if vk_num == VK_BACK
+            && self.engine.buffer().is_empty()
+            && !self.engine.is_symbols_open()
+        {
+            self.engine.on_backspace();
+            focus_guard::clear_tested_key(&mut self.tested_key_eaten, vk_num);
+            return S_OK;
+        }
         if tested_seen && !tested_eaten {
             // OnTestKeyDown ran and passed this key through to the host, so
             // processing it here would double-insert the input. TSF-aware hosts
             // that call ITfKeystrokeMgr::KeyDown directly never invoke
             // OnTestKeyDown, in which case tested_seen is false and the key
             // is dispatched normally below.
+            if is_manual_boundary_key(vk_num) {
+                self.engine.on_manual_commit(" ");
+            }
             unsafe { *eaten = 0 };
             return S_OK;
         }
@@ -2352,6 +2406,9 @@ impl Inner {
             return S_OK;
         }
         if !self.engine.can_handle(&input) {
+            if !input.ctrl && !input.alt && is_manual_boundary_key(input.vk) {
+                self.engine.on_manual_commit(" ");
+            }
             return S_OK;
         }
 
@@ -2543,6 +2600,7 @@ impl Inner {
             self.sync_voice_focus();
             self.update_candidate_window();
             self.update_floating_bar();
+            self.flush_and_save_voice_learner();
         } else if !context.is_null() {
             unsafe { com_release(context) };
             self.sync_voice_focus();
@@ -2605,6 +2663,7 @@ impl Inner {
             }
             self.sync_voice_focus();
             self.update_candidate_window();
+            self.flush_and_save_voice_learner();
         }
         S_OK
     }
@@ -3047,6 +3106,7 @@ impl Inner {
             self.window.set_join_edge(WindowJoinEdge::None);
             self.window.cancel_pending_selection();
             self.window.hide();
+            let _ = self.engine.save_voice_learner();
             return;
         }
         let show_keyboard = config::load_show_virtual_keyboard();
@@ -3150,6 +3210,10 @@ impl Inner {
             return;
         }
         if !outcome.commit_text.is_empty() {
+            let text = String::from_utf16_lossy(&outcome.commit_text);
+            if !text.is_empty() {
+                self.engine.on_manual_commit(&text);
+            }
             self.keyboard.reset_highlights();
         }
         if !outcome.commit_text.is_empty() && before.visible && outcome.new_buffer.is_empty() {
