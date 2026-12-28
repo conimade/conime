@@ -8,6 +8,8 @@
 #[cfg(verus_keep_ghost)]
 pub mod verified;
 
+pub mod frame;
+
 use std::collections::HashMap;
 use std::io;
 use std::ptr;

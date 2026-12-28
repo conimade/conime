@@ -790,3 +790,8 @@ oCompress += ['bin', 'onnx']。
 - [x] 新增生产模块 `rust/conime-core/src/learning_rank.rs`：定义 `MAX_WEIGHT = 1000`、`bump_weight`（未达上限时饱和递增并钳制到上限，`weight >= MAX_WEIGHT` 时原样返回）与 `priority_key`（按权重优先、`last_seq` 破平），并让 `voice_learn::record_pair` 与 `enforce_capacity` 复用；补充单调性、饱和与优先级排序单测（`conime-core` 52 项全通过）。
 - [x] 新增 `rust/conime-core/src/verified/learning_rank.rs` 并注册到 `verified/mod.rs`：Verus 证明权重更新单调不减（`bump_weight_spec >= weight`）、封顶（`weight >= MAX_WEIGHT` 不变）、有界不回绕（`weight <= MAX_WEIGHT` 时结果 `<= MAX_WEIGHT`，且非零输入结果 `>= 1`）、未到上限时正增量严格递增，以及 `priority_key` 的字典序排序与更新后优先级不降低（`10 verified, 0 errors`）。
 - **验证记录**：`cargo test -p conime-core` 52 项全通过、`cargo check -p conime-core --tests` 无警告；`scripts\verify_formal.ps1 -Only verus` 通过（8 个 verified 文件）。
+
+## T-FV-09: 证明命名管道 IPC 帧头解析与序列化零崩溃
+- [x] 新增生产模块 `rust/conime-voice-protocol/src/frame.rs`：定义 6 字节帧头（magic `0xC7`、帧类型 `StreamingPreview` / `SegmentCommit` / `Control`、小端 u32 载荷长度上限 `MAX_PAYLOAD_LEN = 64 KiB`），实现 `decode_frame_header`（半包返回 `Incomplete`，坏 magic、未知类型与伪造超长返回 `InvalidFrame`，零分配且读取前均有长度检查）、`encode_frame_header`（超长返回 `None`）与 `frame_total_len`；补充往返、半包、非法帧头与粘包单测（`conime-voice-protocol` 10 项全通过）。
+- [x] 新增 `rust/conime-voice-protocol/src/verified/frame.rs` 并注册到 `verified/mod.rs`：Verus 证明解码器对任意字节序列无越界索引（`byte_at` 全定义、`decode_frame_header` 与规格一致，半包为 `Incomplete`、非法帧头为 `InvalidFrame`），序列化拒绝超长载荷，且每个被接受的长度编码后可解码回同一 `(kind, payload_len)`（`16 verified, 0 errors`）。
+- **验证记录**：`cargo test -p conime-voice-protocol` 10 项全通过、`cargo check -p conime-voice-protocol --tests` 无警告；`scripts\verify_formal.ps1 -Only verus` 通过（9 个 verified 文件）。
