@@ -56,8 +56,9 @@ import kotlin.math.sqrt
  * also keeps the most recent 300 ms in a ring buffer. When a hold starts that
  * pre-roll is prepended to the stream so the first syllable is not clipped;
  * after release the capture thread keeps recording for another 300 ms so the
- * tail is not clipped either. Before final recognition Silero VAD extracts
- * only real speech segments, so pure background noise cannot hallucinate.
+ * tail is not clipped either. Live Silero VAD drives natural-pause and 10 s
+ * sliding-window segmentation; SenseVoice's language/no-speech tag is the
+ * authoritative noise gate for each finalized chunk.
  */
 class LocalSpeechRecognizer(private val context: Context) {
 
@@ -84,13 +85,9 @@ class LocalSpeechRecognizer(private val context: Context) {
     @Volatile
     private var offline: OfflineRecognizer? = null
     @Volatile
-    private var vad: Vad? = null
-    @Volatile
     private var liveVad: Vad? = null
     @Volatile
     private var initFailed = false
-    @Volatile
-    private var vadFailed = false
     @Volatile
     private var liveVadFailed = false
     @Volatile
@@ -102,7 +99,6 @@ class LocalSpeechRecognizer(private val context: Context) {
     private var modelRootResolved = false
     private var modelRoot: File? = null
     private val initLock = Any()
-    private val vadLock = Any()
     private val liveVadLock = Any()
 
     @Volatile
@@ -130,7 +126,7 @@ class LocalSpeechRecognizer(private val context: Context) {
     /** Start loading models in the background so the first hold is quick. */
     fun prepare() {
         if (closed || initFailed || preparing) return
-        if (online != null && offline != null && (vad != null || vadFailed)) return
+        if (online != null && offline != null && (liveVad != null || liveVadFailed)) return
         preparing = true
         Thread({
             // Keep preload/warm-up responsive while staying below audio threads.
@@ -139,7 +135,6 @@ class LocalSpeechRecognizer(private val context: Context) {
                 if (!closed) {
                     ensureOnline()
                     ensureOffline()
-                    ensureVad()
                     ensureLiveVad()
                     warmUpModelsLocked()
                 }
@@ -317,21 +312,14 @@ class LocalSpeechRecognizer(private val context: Context) {
                 // Native release is best effort.
             }
             try {
-                vad?.release()
-            } catch (_: Throwable) {
-                // Native release is best effort.
-            }
-            try {
                 liveVad?.release()
             } catch (_: Throwable) {
                 // Native release is best effort.
             }
             online = null
             offline = null
-            vad = null
             liveVad = null
             initFailed = false
-            vadFailed = false
             liveVadFailed = false
             preparing = false
             warmedUp = false
@@ -490,7 +478,6 @@ class LocalSpeechRecognizer(private val context: Context) {
         val engine = ensureOnline() ?: return null
         if (!warmedUp) {
             ensureOffline()
-            ensureVad()
             ensureLiveVad()
             warmUpModelsLocked()
         }
@@ -522,8 +509,8 @@ class LocalSpeechRecognizer(private val context: Context) {
                     sample.release()
                 }
             }
-            vad?.let { engine ->
-                synchronized(vadLock) {
+            liveVad?.let { engine ->
+                synchronized(liveVadLock) {
                     engine.reset()
                     engine.clear()
                     // Silero VAD expects fixed windows; forward only complete
@@ -649,43 +636,10 @@ class LocalSpeechRecognizer(private val context: Context) {
         }
     }
 
-    private fun ensureVad(): Vad? {
-        vad?.let { return it }
-        synchronized(initLock) {
-            vad?.let { return it }
-            if (closed || vadFailed) return null
-            return try {
-                val base = modelBaseLocked(MODEL_DIR)
-                val assetManager = modelAssetManagerLocked()
-                val config = VadModelConfig().apply {
-                    sileroVadModelConfig = SileroVadModelConfig().apply {
-                        model = "$base/silero_vad.onnx"
-                        threshold = 0.5f
-                        minSilenceDuration = 0.5f
-                        minSpeechDuration = 0.2f
-                        windowSize = VAD_WINDOW_SIZE
-                    }
-                    sampleRate = SAMPLE_RATE
-                    numThreads = 1
-                    provider = "cpu"
-                    debug = false
-                }
-                Vad(assetManager, config).also {
-                    vad = it
-                    Log.i(TAG, "Silero VAD ready")
-                }
-            } catch (t: Throwable) {
-                vadFailed = true
-                Log.e(TAG, "Unable to load Silero VAD model", t)
-                null
-            }
-        }
-    }
-
     /**
-     * Dedicated Silero VAD instance used for live segmentation on the audio
-     * loop. Kept separate from [vad] (which [extractSpeech] resets per chunk)
-     * so the streaming state is never clobbered by offline refinement.
+     * Silero VAD used for live segmentation on the audio loop. Native
+     * sherpa-onnx rejects zero min silence/speech durations, so keep a small
+     * positive floor (100 ms) and let [AudioSegmenter] apply the 700 ms pause.
      */
     private fun ensureLiveVad(): Vad? {
         liveVad?.let { return it }
@@ -699,10 +653,8 @@ class LocalSpeechRecognizer(private val context: Context) {
                     sileroVadModelConfig = SileroVadModelConfig().apply {
                         model = "$base/silero_vad.onnx"
                         threshold = 0.5f
-                        // Per-window speech state only; the 700 ms pause rule is
-                        // handled by AudioSegmenter, so no extra VAD hangover.
-                        minSilenceDuration = 0f
-                        minSpeechDuration = 0f
+                        minSilenceDuration = 0.1f
+                        minSpeechDuration = 0.1f
                         windowSize = VAD_WINDOW_SIZE
                     }
                     sampleRate = SAMPLE_RATE
@@ -765,6 +717,10 @@ class LocalSpeechRecognizer(private val context: Context) {
         session.refineExecutor = refineExecutor
         val segmenter = AudioSegmenter()
         val liveVadEngine = ensureLiveVad()
+        var vadOk = liveVadEngine != null
+        val vadWindow = FloatArray(VAD_WINDOW_SIZE)
+        var vadFill = 0
+        var lastSpeechProb = 0f
         if (liveVadEngine != null) {
             synchronized(liveVadLock) {
                 try {
@@ -772,6 +728,7 @@ class LocalSpeechRecognizer(private val context: Context) {
                     liveVadEngine.clear()
                 } catch (t: Throwable) {
                     Log.w(TAG, "Unable to reset live VAD", t)
+                    vadOk = false
                 }
             }
         }
@@ -866,21 +823,44 @@ class LocalSpeechRecognizer(private val context: Context) {
                             }
                         }
 
-                        // Channel B: VAD pause / 3 s sliding-window segmenter.
+                        // Channel B: VAD pause / 10 s sliding-window segmenter.
                         // Prefer real Silero VAD: a fixed energy threshold treats
                         // room noise as speech (no pauses, chopped garbage that
                         // SenseVoice cannot recognise) and drops weak trailing
                         // syllables. Energy is only a fallback when VAD is absent.
-                        val probability = if (liveVadEngine != null) {
-                            synchronized(liveVadLock) {
-                                try {
-                                    liveVadEngine.acceptWaveform(samples)
-                                    if (liveVadEngine.isSpeechDetected()) 1f else 0f
-                                } catch (t: Throwable) {
-                                    Log.w(TAG, "Live VAD failed", t)
-                                    0f
+                        val probability = if (vadOk && liveVadEngine != null) {
+                            var offset = 0
+                            while (offset < samples.size) {
+                                val take = minOf(
+                                    VAD_WINDOW_SIZE - vadFill, samples.size - offset
+                                )
+                                System.arraycopy(
+                                    samples, offset, vadWindow, vadFill, take
+                                )
+                                vadFill += take
+                                offset += take
+                                if (vadFill == VAD_WINDOW_SIZE) {
+                                    // Silero VAD expects exact 512-sample windows.
+                                    val window = vadWindow.copyOf()
+                                    vadFill = 0
+                                    synchronized(liveVadLock) {
+                                        try {
+                                            liveVadEngine.acceptWaveform(window)
+                                            lastSpeechProb =
+                                                if (liveVadEngine.isSpeechDetected()) {
+                                                    1f
+                                                } else {
+                                                    0f
+                                                }
+                                        } catch (t: Throwable) {
+                                            Log.w(TAG, "Live VAD failed", t)
+                                            vadOk = false
+                                            lastSpeechProb = 0f
+                                        }
+                                    }
                                 }
                             }
+                            lastSpeechProb
                         } else {
                             if (AudioSegmenter.frameRms(samples) >= SPEECH_RMS_THRESHOLD) {
                                 1f
@@ -1110,56 +1090,6 @@ class LocalSpeechRecognizer(private val context: Context) {
     private class Refined(val text: String, val lang: String)
 
     /**
-     * Run Silero VAD over one utterance and concatenate its speech segments.
-     * Returns null when the VAD engine itself is unavailable; an empty array
-     * means the utterance contained no valid speech.
-     */
-    private fun extractSpeech(samples: FloatArray): FloatArray? {
-        if (samples.isEmpty()) return FloatArray(0)
-        val engine = ensureVad() ?: return null
-        synchronized(vadLock) {
-            return try {
-                engine.reset()
-                engine.clear()
-                // Feed fixed 512-sample windows; the detector keeps its state.
-                var offset = 0
-                while (offset < samples.size) {
-                    val end = minOf(offset + VAD_WINDOW_SIZE, samples.size)
-                    engine.acceptWaveform(samples.copyOfRange(offset, end))
-                    offset = end
-                }
-                engine.flush()
-                val parts = ArrayList<FloatArray>()
-                var total = 0
-                while (!engine.empty()) {
-                    val part = engine.front().samples
-                    if (part.isNotEmpty()) {
-                        parts.add(part)
-                        total += part.size
-                    }
-                    engine.pop()
-                }
-                engine.clear()
-                engine.reset()
-                if (total == 0) {
-                    FloatArray(0)
-                } else {
-                    val out = FloatArray(total)
-                    var offset = 0
-                    for (part in parts) {
-                        System.arraycopy(part, 0, out, offset, part.size)
-                        offset += part.size
-                    }
-                    out
-                }
-            } catch (t: Throwable) {
-                Log.e(TAG, "Silero VAD failed", t)
-                null
-            }
-        }
-    }
-
-    /**
      * Run the multilingual model over one utterance. The caller applies the
      * language gate: zh/yue/en are accepted (mixed speech may be tagged either).
      *
@@ -1169,13 +1099,18 @@ class LocalSpeechRecognizer(private val context: Context) {
      * (`zh` for Chinese keyboards, `en` for English keyboards).
      */
     private fun refine(samples: FloatArray, chinese: Boolean): Refined? {
-        if (samples.size < SAMPLE_RATE / 3) return null
+        if (samples.isEmpty()) return null
         val engine = ensureOffline() ?: return null
+        // Short release tails (<300 ms) are padded with silence instead of
+        // being skipped: SenseVoice handles them, while skipping would drop
+        // the final syllable whenever streaming preview had not caught up.
+        val minSamples = SAMPLE_RATE * 3 / 10
+        val pcm = if (samples.size < minSamples) samples.copyOf(minSamples) else samples
         val started = SystemClock.elapsedRealtime()
         fun decodeWith(language: String): Refined? {
             val stream = engine.createStream()
             return try {
-                stream.acceptWaveform(samples, SAMPLE_RATE)
+                stream.acceptWaveform(pcm, SAMPLE_RATE)
                 engine.decode(stream)
                 val result = engine.getResult(stream)
                 val text = result.text.trim()

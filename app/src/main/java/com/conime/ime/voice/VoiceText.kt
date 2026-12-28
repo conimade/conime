@@ -23,7 +23,7 @@ internal object VoiceText {
 
     /**
      * Clean one finalized voice segment. Natural pause cuts keep sentence
-     * punctuation; 3 s forced cuts strip trailing terminal punctuation.
+     * punctuation; forced duration cuts strip trailing terminal punctuation.
      */
     fun filterSegment(text: String, chinese: Boolean, isForcedCut: Boolean): String {
         val gated = supportedOnly(text)
@@ -33,7 +33,7 @@ internal object VoiceText {
 
     /**
      * Remove a duplicated boundary prefix when a forced cut replayed the last
-     * 400 ms of audio at the start of the next segment.
+     * 150 ms of audio at the start of the next segment.
      */
     fun mergeOverlap(prevTail: String, currText: String): String {
         if (prevTail.isEmpty() || currText.isEmpty()) return currText

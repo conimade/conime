@@ -7,8 +7,8 @@ import kotlin.math.sqrt
  *
  * Samples are mono 16 kHz f32 PCM. A segment is flushed on a natural VAD pause
  * (700 ms) or, for continuous speech, at the lowest-energy 20 ms valley inside
- * the 2.7–3.0 s window. Reaching the 3.0 s hard limit also flushes and keeps
- * the last 400 ms as overlap for the next segment so no syllable is clipped.
+ * the 9.0–10.5 s window. Reaching the 10.5 s hard limit also flushes and keeps
+ * the last 150 ms as overlap for the next segment so no syllable is clipped.
  * Natural pause cuts are silent boundaries and carry no overlap.
  *
  * Pure Kotlin (no Android dependencies) so it can be covered by local JVM
@@ -22,7 +22,7 @@ class AudioSegmenter(
         /** Natural pause detected by VAD. */
         VAD_PAUSE,
 
-        /** Continuous speech reached the 3 s window / 3.0 s hard limit. */
+        /** Continuous speech reached the 10 s window / 10.5 s hard limit. */
         MAX_DURATION,
 
         /** The user released the hold-to-talk key and the tail was flushed. */
@@ -204,7 +204,7 @@ class AudioSegmenter(
     }
 
     /**
-     * Flush a forced cut and keep the last 400 ms before the cut as the prefix
+     * Flush a forced cut and keep the last 150 ms before the cut as the prefix
      * of the next segment so a syllable straddling the boundary stays intact.
      */
     private fun flushForcedCut(cutIndex: Int, reason: FlushReason): AudioChunk {
@@ -221,33 +221,31 @@ class AudioSegmenter(
     }
 
     /**
-     * Flush whatever is buffered because the user released the key. Trailing
-     * silence after an already flushed pause is discarded rather than sent to
-     * the recognizer as a meaningless final segment.
+     * Flush whatever is buffered because the user released the key.
+     *
+     * The complete pending tail is returned (including post-roll and weak
+     * final syllables the VAD never flagged as voiced) so releasing the key
+     * cannot clip the last word. Only trailing audio that carries no new
+     * energy beyond the replayed overlap / after a flushed pause is dropped,
+     * preventing pure overlap or trailing silence from being committed again
+     * as a spurious duplicate final segment.
      */
     fun flushSessionStop(): AudioChunk? {
-        if (pendingLength == 0 || (!hasSpeech && lastVoiceEnd == 0)) {
+        if (pendingLength == 0) {
             resetPending()
             return null
         }
         val overlap = overlapPrefixSamples.coerceAtMost(pendingLength)
-        // No voiced audio beyond the replayed overlap: pure overlap + silence
-        // must not be committed again as a spurious final segment.
-        if (lastVoiceEnd <= overlap && overlap > 0) {
+        val newAudioStart = overlap
+        val hasNewAudio = pendingLength > newAudioStart &&
+            frameRms(pendingPcm, newAudioStart, pendingLength) >= TAIL_SILENCE_RMS_THRESHOLD
+        if (!hasNewAudio) {
             resetPending()
             return null
         }
-        // On key release keep the entire buffered tail (including post-roll
-        // and any weak final syllables the VAD did not flag as voiced).
-        val end = pendingLength
-        val pcm = copyRange(0, end)
-        val onlyOverlap = end <= overlap
+        val pcm = copyRange(0, pendingLength)
         resetPending()
-        return if (pcm.isEmpty() || onlyOverlap) {
-            null
-        } else {
-            makeChunk(pcm, FlushReason.SESSION_STOP)
-        }
+        return makeChunk(pcm, FlushReason.SESSION_STOP)
     }
 
     fun reset() {
@@ -302,14 +300,16 @@ class AudioSegmenter(
         const val VOICE_SAMPLE_RATE = 16_000
         const val FRAME_MS = 20
         const val VAD_PAUSE_MS = 700
-        const val SOFT_CUT_START_MS = 2_700
-        const val HARD_CUT_MS = 3_000
-        const val OVERLAP_MS = 400
-        const val OVERLAP_SAMPLES = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000 // 6400
+        const val SOFT_CUT_START_MS = 9_000
+        const val HARD_CUT_MS = 10_500
+        const val OVERLAP_MS = 150
+        const val OVERLAP_SAMPLES = VOICE_SAMPLE_RATE * OVERLAP_MS / 1000 // 2400
         const val TAIL_HANGOVER_MS = 400
-        const val MAX_SEGMENT_SAMPLES = VOICE_SAMPLE_RATE * 3 // 48_000
+        const val MAX_SEGMENT_SAMPLES = VOICE_SAMPLE_RATE * 10 // 160_000
         const val DEFAULT_MAX_SESSION_MS = 180_000L
         const val SILENCE_RMS_THRESHOLD = 0.02f
+        /** Very low -60 dBFS floor used only to drop pure-silence release tails. */
+        const val TAIL_SILENCE_RMS_THRESHOLD = 0.001f
         const val VAD_SPEECH_THRESHOLD = 0.5f
 
         /** Short-time RMS of [frame] samples. */

@@ -57,6 +57,31 @@
 - `.\gradlew.bat testDebugUnitTest --tests "com.conime.ime.voice.*" assembleDebug`：全部通过，APK 构建成功。
 - `adb install -r app\build\outputs\apk\debug\app-debug.apk`：真机覆盖安装成功（未清除应用数据）。
 
+## 追加修复（二）：偶发吞尾、尾部重叠与崩溃加固
+
+### 根因补充
+1. **松键尾段仍可能被丢弃**：
+   - `AudioSegmenter.flushSessionStop` 仍要求 `hasSpeech`（或 `lastVoiceEnd > overlap`）才输出尾段。若最后一句轻声/短句全程未被 Silero VAD 标记为 voiced，或强切后新说的弱尾音未被标记，`hasSpeech`/`lastVoiceEnd` 条件会直接返回 `null`，整段尾音被吞。
+   - `LocalSpeechRecognizer.refine` 对 `<333 ms` 的短尾段直接返回 `null`，若流式预览尚未追上（180 ms 节流）也会导致最后音节缺失。
+2. **尾部大量重叠**：
+   - 旧版每 3 秒强制切分并重放 400 ms 音频，`mergeSegmentOverlap` 最多只能去掉 1–4 字；400 ms 快语速可包含更多音节，且重放片段被 SenseVoice 重新识别后容易整段重复上屏。
+   - 已按任务规范恢复为 9.0–10.5 秒滑窗、150 ms overlap，重放音频大幅缩短。
+3. **崩溃退出风险**：
+   - 历史 `exit-info` 中 `EXIT_SELF status=255` 来自 `modeling_unit` 为空的热词解析原生 `exit(-1)`（已由 `29255b3` 修复）。
+   - `sherpa-onnx` 原生 VAD 配置 `minSilenceDuration/minSpeechDuration = 0f` 属于非法/边界配置，改为 0.1 s；离线 VAD 实例已移除，只保留一个带锁的实时 VAD 实例，避免并发 release/推理风险。
+   - `ConimeImeService.commitVoiceText` 直接调用 `ic?.commitText` 未捕获异常，输入框在 SenseVoice 定稿期间失焦/销毁时可能抛异常导致输入法进程崩溃，已加 try/catch 保护。
+
+### 修复（二）
+- `AudioSegmenter.flushSessionStop`：仅在“超出 overlap 的新音频”为纯静音（RMS < -60 dBFS）时丢弃；其余情况无论 VAD 是否标记 voiced 都保留完整尾段（含 overlap、post-roll 与弱读字），并继续由强制切分后的 overlap 文本去重避免重复上屏。
+- `LocalSpeechRecognizer.refine`：短于 300 ms 的尾段用静音补齐到 300 ms 后送入 SenseVoice，不再直接跳过。
+- `LocalSpeechRecognizer.ensureLiveVad`：`minSilenceDuration = 0.1f`、`minSpeechDuration = 0.1f`，并改为按 512 采样点完整窗口喂入 Silero VAD。
+- `ConimeImeService.commitVoiceText`：捕获 `commitText` 异常，避免定稿期间输入框失焦导致崩溃。
+- 新增单测：`sessionStopKeepsWeakTailEvenWhenVadNeverDetectedSpeech`、`sessionStopKeepsWeakTailAfterForcedCut`，覆盖全程弱读与强切后弱尾音保留；既有 `overlapOnlyTailAfterForcedCutIsDiscarded` 继续验证纯 overlap+静音不重复提交。
+
+### 验证（二）
+- `.\gradlew.bat testDebugUnitTest --tests "com.conime.ime.voice.*" assembleDebug`：全部通过，APK 构建成功。
+- `adb install -r app\build\outputs\apk\debug\app-debug.apk`：真机覆盖安装成功（未清除应用数据）。
+
 ## 本机验证
 - **自动化测试**：
   - `.\gradlew.bat testDebugUnitTest --tests "com.conime.ime.voice.*"`：全部通过（含新增尾音保留用例与既有分段/overlap 用例）。

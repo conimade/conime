@@ -896,7 +896,12 @@ class ConimeImeService : InputMethodService(),
     private fun commitVoiceText(text: String) {
         voiceComposing = false
         voiceComposingSegmentId = -1
-        ic?.commitText(text, 1)
+        try {
+            ic?.commitText(text, 1)
+        } catch (_: Exception) {
+            // The target field/connection may disappear while SenseVoice is
+            // still finalizing a segment; never crash the IME over it.
+        }
         if (mode == Mode.ENGLISH) {
             ic?.commitText(" ", 1)
             if (!privateField) {
