@@ -26,12 +26,6 @@
 
 ## 第四阶段：双端异步状态机 Quint 模型检测（`formal/`）
 
-- [ ] **T-FV-11：建立 Android 端语音分段流水线与焦点切换 Quint 模型（`formal/android_voice_ime.qnt`）**
-  - **目标**：建模 `VoiceInputController` 状态（`Idle`, `Listening`, `Finalizing`, `Canceled`）、`session_id`、300ms 预卷/尾音、700ms VAD 停顿、3 秒强制切分队列与 `InputConnection` 提交动作。
-  - **Quint 验证不变式**：
-    1. `NoCrossSessionCommit`：一旦 `session_id` 变更（焦点切换或收起键盘），迟到的 SenseVoice 后台定稿绝不执行 `commitText`。
-    2. `NoStuckFinalizing`：任意组合的松开按键、取消或超时事件后，系统必能回到 `Idle` 状态（无死锁）。
-
 - [ ] **T-FV-12：建立 Windows 端 `conime_tray` 与 TSF 命名管道状态同步 Quint 模型（`formal/windows_tsf_voice.qnt`）**
   - **目标**：建模 `conime_tray.exe`（右 Alt 按住/松开、VAD/3s 滑窗）与 `conime_tsf_impl.dll`（`ITfComposition` 生命周期、失焦自动取消、管道断连）的跨进程交互。
   - **Quint 验证不变式**：

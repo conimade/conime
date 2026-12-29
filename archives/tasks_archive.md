@@ -800,3 +800,8 @@ oCompress += ['bin', 'onnx']。
 - [x] 新增生产模块 `rust/conime-config/src/settings_norm.rs`：抽离 `clamp_range`、`clamp_badge_index`（经纬角标 `1..=8`）与 `parse_key_value`（忽略尾随 `\r`、空行、`#`/`;` 注释、无 `=` 行与空键，永不 panic），让 `lib.rs` 的 `clamp_*` 函数与 `read_settings_snapshot` 复用；补充钳制边界、截断与乱码解析单测（`conime-config` 3 项全通过）。
 - [x] 新增 `rust/conime-config/src/verified/settings_norm.rs` 并注册到 `verified/mod.rs`：Verus 证明 `clamp_range` 在 `min <= max` 时结果落在 `min..=max` 且幂等；字节行解析模型对任意截断/乱码字节序列无越界索引，仅返回 `Skipped`/`Invalid` 或键非空的 `Entry`；`normalize_settings` 将任意原始配置（越界整数、未知简繁/快捷键码、负数尺寸）规范到合法值域：候选字大小 `14..=30`、角标 `1..=8`、动画时长与抛物线高度在界内且 `min <= max`、缩放百分比 `100..=400`、打字速度影响 `0..=100`、简繁与快捷键白名单、角标颜色掩码 24 位（`41 verified, 0 errors`）。
 - **验证记录**：`cargo test -p conime-config` 3 项全通过、`cargo check -p conime-config --tests` 无警告；`scripts\verify_formal.ps1 -Only verus` 通过（10 个 verified 文件）。
+
+## T-FV-11: 建立 Android 端语音分段流水线与焦点切换 Quint 模型（`formal/android_voice_ime.qnt`）
+- [x] 新增 `formal/android_voice_ime.qnt`：建模 `VoiceInputController` 四态（`Idle` / `Listening` / `Finalizing` / `Canceled`）、`session_id`、有界分段队列（容量 3，对应 700 ms VAD 停顿与 3 秒强制切分入队）、串行 SenseVoice 定稿回调、`release`/`tick` 看门狗、`cancel_focus_lost` 焦点切换取消与 `commitText` 提交动作，以及延迟旧会话结果 `late_result` 丢弃路径；`start` 与 `cancel_focus_lost` 递增 `session_id` 使在途结果失效。
+- [x] 验证不变式 `NoCrossSessionCommit`（每次提交的来源会话与当前会话一致，旧会话迟到结果只计入 `late_drops` 不改写提交状态）与 `NoStuckFinalizing`（`Finalizing` 始终持有正数且有界的看门狗预算，释放 + `tick`、取消、队列排空均可回到 `Idle`），并附时序活性性质 `NoStuckFinalizingLiveness`（`always(eventually(state == IDLE))`）。
+- **验证记录**：`quint verify --max-steps=10 formal/android_voice_ime.qnt` 通过（`NoError`，`No violation found`）。
