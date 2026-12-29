@@ -26,10 +26,6 @@
 
 ## 第四阶段：双端异步状态机 Quint 模型检测（`formal/`）
 
-- [ ] **T-FV-13：建立 Windows TSF 实现 DLL 热重载（Hot-Reload）安全 Quint 模型（`formal/windows_hot_reload.qnt`）**
-  - **目标**：建模稳定壳 `conime_tsf.dll` 在收到配置变更广播时卸载旧 `conime_tsf_impl_<hash>.dll` 并加载新版本的并发时序。
-  - **Quint 验证不变式**：证明在正在输入注音或语音定稿过程中触发热重载，不会出现状态机双重激活或组件引用悬空。
-
 ---
 
 ## 第五阶段：Kotlin 强类型状态机重构与边界模糊测试（Hardening & Fuzzing）

@@ -810,3 +810,8 @@ oCompress += ['bin', 'onnx']。
 - [x] 新增 `formal/windows_tsf_voice.qnt`：建模 `conime_tray`（右 Alt/右 Ctrl/F2/F3 按住/松开、700 ms VAD 与 3 秒滑窗分段后发出 `Partial` / `SegmentCommit` / `Final`）与 `conime_tsf_impl.dll`（`ITfComposition` 预览与分段定稿、旧 `segment_id` 预览丢弃、重复 `Final` 去重、失焦与管道断连自动取消、迟到事件忽略）的跨进程交互。
 - [x] 验证不变式 `CleanCompositionOnFocusLost`（宿主失焦或管道断开后 `composition_active` 为假且活动分段与预览分段归零，恢复前迟到事件不会重建组合文本）与 `MonotonicCommittedCount`（`committed_chars == peak_committed_chars` 保证累计字数单调不减，`total_commits == committed_seqs.size()` 保证每个分段序号至多提交一次，重复提交被丢弃并计数）。
 - **验证记录**：`quint verify --max-steps=8 formal/windows_tsf_voice.qnt` 通过（`NoError`，`No violation found`）。
+
+## T-FV-13: 建立 Windows TSF 实现 DLL 热重载（Hot-Reload）安全 Quint 模型（`formal/windows_hot_reload.qnt`）
+- [x] 新增 `formal/windows_hot_reload.qnt`：建模稳定壳 `conime_tsf.dll` 的 `active_gen` / `active_count` / `dll_loaded` / `retired`、配置广播 `config_broadcast`、空闲时原子接替的 `maybe_reload`、同版本 `reload_noop`、加载失败保持旧实现的 `reload_failed`，以及 `cleanup_old`（旧 DLL `can_unload == S_OK` 后释放），并建模 `start_composing`/`start_voice_finalizing` 编辑态。
+- [x] 验证不变式 `NoDualActivation`（活动实现数量始终 `<= 1`，活动实现必为已加载且未退休的版本）、`SafeDuringEditing`（注音输入或语音定稿期间实现代号冻结为编辑开始时代号，广播不能中途切换或卸载）与 `NoDanglingReference`（已退休模块与活动实现不重合且保持加载直到 `cleanup_old`，不会出现组件引用悬空）。
+- **验证记录**：`quint verify --max-steps=10 formal/windows_hot_reload.qnt` 通过（`NoError`，`No violation found`）。
