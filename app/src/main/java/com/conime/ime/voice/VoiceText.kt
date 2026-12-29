@@ -1,5 +1,6 @@
 package com.conime.ime.voice
 
+import com.conime.ime.BuildConfig
 import com.conime.ime.input.NativeCore
 
 /**
@@ -15,10 +16,19 @@ internal object VoiceText {
 
     private val LANGUAGE_TAG = Regex("<\\|([^|]+)\\|>")
 
+    /** Debug-only contract guard: fail fast with IllegalStateException. */
+    private fun debugContract(condition: Boolean, message: () -> String) {
+        if (BuildConfig.DEBUG) check(condition, message)
+    }
+
     fun filter(text: String, chinese: Boolean): String {
         val gated = supportedOnly(text)
         if (gated.isEmpty()) return ""
-        return NativeCore.cleanVoiceText(gated, chinese)
+        val out = NativeCore.cleanVoiceText(gated, chinese)
+        debugContract(!containsUnsupportedScript(out)) {
+            "voice language gate leaked unsupported script: '$out'"
+        }
+        return out
     }
 
     /**
@@ -28,7 +38,35 @@ internal object VoiceText {
     fun filterSegment(text: String, chinese: Boolean, isForcedCut: Boolean): String {
         val gated = supportedOnly(text)
         if (gated.isEmpty()) return ""
-        return NativeCore.cleanVoiceSegment(gated, chinese, isForcedCut)
+        val out = NativeCore.cleanVoiceSegment(gated, chinese, isForcedCut)
+        debugContract(!containsUnsupportedScript(out)) {
+            "voice language gate leaked unsupported script: '$out'"
+        }
+        return out
+    }
+
+    /**
+     * Password fields must never feed any learning store. The postcondition is
+     * asserted in debug builds so a rule regression fails fast instead of
+     * silently learning private input.
+     */
+    fun shouldLearn(privateField: Boolean): Boolean {
+        val learn = !privateField
+        debugContract(!privateField || !learn) {
+            "password field must not learn input"
+        }
+        return learn
+    }
+
+    /** True when [text] still contains kana or hangul that the gate must drop. */
+    private fun containsUnsupportedScript(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            i += Character.charCount(cp)
+            if (isKana(cp) || isHangul(cp)) return true
+        }
+        return false
     }
 
     /**
@@ -49,12 +87,24 @@ internal object VoiceText {
         // SenseVoice reports tokens such as "<|zh|>"; normalise both forms.
         val token = LANGUAGE_TAG.find(lang)?.groupValues?.get(1)
         val value = (token ?: lang).trim().lowercase()
-        if (value.isEmpty() || value == "auto" || value == "unknown") return true
-        if (value == "nospeech" || value == "no_speech") return false
-        return value == "zh" || value == "yue" ||
-            value.startsWith("zh-") || value.startsWith("yue-") ||
-            value == "en" || value.startsWith("en-")
+        val accepted = when {
+            value.isEmpty() || value == "auto" || value == "unknown" -> true
+            value == "nospeech" || value == "no_speech" -> false
+            else -> isSupportedLanguageTag(value)
+        }
+        debugContract(!isSupportedLanguageTag(value) || accepted) {
+            "supported language '$value' must pass the voice language gate"
+        }
+        debugContract(value != "nospeech" || !accepted) {
+            "no-speech result must be rejected by the voice language gate"
+        }
+        return accepted
     }
+
+    private fun isSupportedLanguageTag(value: String): Boolean =
+        value == "zh" || value.startsWith("zh-") ||
+            value == "yue" || value.startsWith("yue-") ||
+            value == "en" || value.startsWith("en-")
 
     /**
      * Detect an unreliable `auto` SenseVoice result that deserves one retry

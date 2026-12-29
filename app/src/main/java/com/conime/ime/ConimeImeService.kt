@@ -28,6 +28,7 @@ import com.conime.ime.keyboard.KeyboardHost
 import com.conime.ime.keyboard.LongPressAction
 import com.conime.ime.keyboard.VoiceUiState
 import com.conime.ime.voice.VoiceInputController
+import com.conime.ime.voice.VoiceText
 
 class ConimeImeService : InputMethodService(),
     KeyboardHost.Listener,
@@ -190,6 +191,7 @@ class ConimeImeService : InputMethodService(),
         if (englishDelegate.isInitialized()) english.flushAndShutdown()
         voice?.destroy()
         voice = null
+        NativeCore.destroy()
         super.onDestroy()
     }
 
@@ -349,7 +351,7 @@ class ConimeImeService : InputMethodService(),
             Mode.ZHUYIN -> {
                 val output = zhuyinEngine.toOutput(text)
                 ic?.commitText(output, 1)
-                if (!privateField) zhuyinEngine.learn(zhuyinBuffer, text)
+                if (VoiceText.shouldLearn(privateField)) zhuyinEngine.learn(zhuyinBuffer, text)
                 recordManualCommit(output)
                 zhuyinBuffer = ""
                 refreshCandidateBar()
@@ -357,7 +359,7 @@ class ConimeImeService : InputMethodService(),
             Mode.ENGLISH -> {
                 val cased = english.matchCase(text, englishWord)
                 ic?.commitText(cased, 1)
-                if (!privateField) english.learn(cased)
+                if (VoiceText.shouldLearn(privateField)) english.learn(cased)
                 recordManualCommit(cased)
                 ic?.commitText(" ", 1)
                 recordManualCommit(" ")
@@ -487,7 +489,7 @@ class ConimeImeService : InputMethodService(),
         if (word.isNotEmpty()) {
             if (commitTyped) {
                 ic?.commitText(word, 1)
-                if (!privateField) english.learn(word)
+                if (VoiceText.shouldLearn(privateField)) english.learn(word)
                 recordManualCommit(word)
             } else {
                 ic?.finishComposingText()
@@ -904,7 +906,7 @@ class ConimeImeService : InputMethodService(),
         }
         if (mode == Mode.ENGLISH) {
             ic?.commitText(" ", 1)
-            if (!privateField) {
+            if (VoiceText.shouldLearn(privateField)) {
                 text.split(Regex("\\s+")).forEach { english.learn(it) }
             }
         }
@@ -1002,7 +1004,7 @@ class ConimeImeService : InputMethodService(),
         // text and leaves the cursor at its end; the local composing flag is
         // cleared so the next segment's partial starts a fresh range.
         commitVoiceText(finalText)
-        if (!privateField) NativeCore.onVoiceCommitted(finalText)
+        if (VoiceText.shouldLearn(privateField)) NativeCore.onVoiceCommitted(finalText)
         voiceCommittedChars += finalText.codePointCount(0, finalText.length)
         if (keepNewerPreview) restoreVoicePreview(previewId, previewText)
         showVoiceListening()

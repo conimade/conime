@@ -30,10 +30,6 @@
 
 ## 第五阶段：Kotlin 强类型状态机重构与边界模糊测试（Hardening & Fuzzing）
 
-- [ ] **T-FV-15：为 Android `VoiceText.kt` 与 `NativeCore.kt` 添加 Kotlin 契约与生命周期防线**
-  - **目标**：在 `NativeCore.kt` 中使用原子状态与 `check(!closed)` 阻断销毁后的 JNI 调用；在 `VoiceText.kt` 中为语言门禁（丢弃非当前键盘语言结果）与密码框零学习规则添加后置契约断言。
-  - **验收标准**：调试构建下触发非法状态转移立即抛出明确 `IllegalStateException` 而非 Native Crash。
-
 - [ ] **T-FV-16：为 `rust/conime-jni` 句柄管理添加并发销毁安全性防护与 `proptest` 测试**
   - **目标**：确保 JNI 侧引擎句柄使用安全的引用计数/槽位表管理，并在 `rust/conime-core` 中引入 `proptest` 针对 CJK 扩展区汉字、超长注音串（>256 字符）与随机损坏字节流进行属性模糊测试。
   - **验收标准**：`cargo test` 运行 10,000 次随机生成属性用例全通过，零 Panic。

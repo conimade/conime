@@ -2,8 +2,12 @@ package com.conime.ime.input
 
 import android.content.Context
 import android.os.ParcelFileDescriptor
+import com.conime.ime.BuildConfig
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Thin JNI bridge to the native zhuyin core.
@@ -18,18 +22,51 @@ internal object NativeCore {
     private const val ASSET = "conime_core.bin"
     private const val USER_HOTWORDS_FILE = "user_hotwords.bin"
 
-    @Volatile
-    private var handle = 0L
+    private val handle = AtomicLong(0L)
 
     // Keep the mapping reachable for as long as the native core uses it.
     @Volatile
     private var mapping: ByteBuffer? = null
 
-    @Volatile
-    private var state = STATE_UNLOADED
+    private val state = AtomicInteger(STATE_UNLOADED)
+    private val closed = AtomicBoolean(false)
 
     @Volatile
     private var libraryLoaded = false
+
+    /**
+     * Guard against use-after-destroy JNI calls. Debug builds fail fast with
+     * an [IllegalStateException] instead of letting native code touch a freed
+     * handle; release builds return the safe default (0 / empty) instead.
+     */
+    private fun isClosed(): Boolean {
+        if (!closed.get()) return false
+        if (BuildConfig.DEBUG) {
+            check(false) { "NativeCore used after destroy(); JNI call blocked" }
+        }
+        return true
+    }
+
+    private fun currentHandle(): Long {
+        if (isClosed()) return 0L
+        return handle.get()
+    }
+
+    /** Release the native core and block all later JNI calls until ensure() reloads it. */
+    @Synchronized
+    fun destroy() {
+        val current = handle.getAndSet(0L)
+        mapping = null
+        state.set(STATE_UNLOADED)
+        closed.set(true)
+        if (current != 0L) {
+            try {
+                nativeDestroy(current)
+            } catch (_: Throwable) {
+                // Shutdown must never crash the IME process.
+            }
+        }
+    }
 
     @Synchronized
     private fun loadLibrary(): Boolean {
@@ -45,8 +82,15 @@ internal object NativeCore {
 
     @Synchronized
     fun ensure(context: Context): Boolean {
-        if (state != STATE_UNLOADED) return state == STATE_READY
-        state = STATE_FAILED
+        if (closed.get()) {
+            // A recreated IME service may reuse this process after destroy().
+            closed.set(false)
+            state.set(STATE_UNLOADED)
+            handle.set(0L)
+            mapping = null
+        }
+        if (state.get() != STATE_UNLOADED) return state.get() == STATE_READY
+        state.set(STATE_FAILED)
         try {
             if (!loadLibrary()) return false
             val descriptor = context.assets.openFd(ASSET)
@@ -68,100 +112,100 @@ internal object NativeCore {
             val created = nativeCreate(buffer, hotwordsPath)
             if (created == 0L) return false
             mapping = buffer
-            handle = created
-            state = STATE_READY
+            handle.set(created)
+            state.set(STATE_READY)
             nativeLoadVoiceLearner(created, hotwordsPath)
         } catch (_: Throwable) {
             // A missing or unreadable core must never crash the IME.
         }
-        return state == STATE_READY
+        return state.get() == STATE_READY
     }
 
     @Synchronized
     fun candidates(prefix: String, traditional: Boolean): IntArray {
-        val current = handle
+        val current = currentHandle()
         if (current == 0L) return EMPTY
         return nativeCandidates(current, prefix, traditional) ?: EMPTY
     }
 
     @Synchronized
     fun allCandidates(): IntArray {
-        val current = handle
+        val current = currentHandle()
         if (current == 0L) return EMPTY
         return nativeAllCandidates(current) ?: EMPTY
     }
 
     @Synchronized
     fun isPrefix(prefix: String): Boolean {
-        val current = handle
+        val current = currentHandle()
         return current != 0L && nativeIsPrefix(current, prefix)
     }
 
     @Synchronized
     fun toOutput(text: String, direction: Int): String {
-        val current = handle
+        val current = currentHandle()
         if (current == 0L) return text
         return nativeToOutput(current, text, direction)
     }
 
     @Synchronized
     fun english(prefix: String, limit: Int): Array<String> {
-        val current = handle
+        val current = currentHandle()
         if (current == 0L) return emptyArray()
         return nativeEnglish(current, prefix, limit) ?: emptyArray()
     }
 
     @Synchronized
     fun setLearned(key: String, chars: String) {
-        val current = handle
+        val current = currentHandle()
         if (current != 0L) nativeSetLearned(current, key, chars)
     }
 
     @Synchronized
     fun clearLearned() {
-        val current = handle
+        val current = currentHandle()
         if (current != 0L) nativeClearLearned(current)
     }
 
     @Synchronized
     fun learn(buffer: String, codePoint: Int) {
-        val current = handle
+        val current = currentHandle()
         if (current != 0L) nativeLearn(current, buffer, codePoint)
     }
 
     @Synchronized
     fun setLearningEnabled(enabled: Boolean) {
-        val current = handle
+        val current = currentHandle()
         if (current != 0L) nativeSetLearningEnabled(current, enabled)
     }
 
     @Synchronized
     fun onVoiceCommitted(text: String) {
-        val current = handle
+        val current = currentHandle()
         if (current != 0L && text.isNotEmpty()) nativeVoiceCommitted(current, text)
     }
 
     @Synchronized
     fun onBackspace() {
-        val current = handle
+        val current = currentHandle()
         if (current != 0L) nativeVoiceBackspace(current)
     }
 
     @Synchronized
     fun onManualCommit(text: String) {
-        val current = handle
+        val current = currentHandle()
         if (current != 0L && text.isNotEmpty()) nativeVoiceManualCommit(current, text)
     }
 
     @Synchronized
     fun flushVoiceLearner() {
-        val current = handle
+        val current = currentHandle()
         if (current != 0L) nativeVoiceFlush(current)
     }
 
     @Synchronized
     fun saveVoiceLearner(): Boolean {
-        val current = handle
+        val current = currentHandle()
         if (current == 0L) return false
         return nativeVoiceSave(current)
     }
@@ -176,7 +220,7 @@ internal object NativeCore {
 
     @Synchronized
     fun clearVoiceLearner(): Boolean {
-        val current = handle
+        val current = currentHandle()
         if (current == 0L) return false
         return nativeVoiceClear(current)
     }
@@ -191,7 +235,7 @@ internal object NativeCore {
     /** Page through learned corrections newest-first; an empty page means the end. */
     @Synchronized
     fun voiceLearnerEntries(offset: Int, limit: Int): List<VoiceLearnerEntry> {
-        val current = handle
+        val current = currentHandle()
         if (current == 0L || offset < 0 || limit <= 0) return emptyList()
         val raw = try {
             nativeVoiceEntries(current, offset, limit)
@@ -211,7 +255,7 @@ internal object NativeCore {
     /** Delete one learned pair, clear it from memory and persist atomically. */
     @Synchronized
     fun removeVoiceLearnerEntry(wrong: String): Boolean {
-        val current = handle
+        val current = currentHandle()
         if (current == 0L || wrong.isEmpty()) return false
         val removed = try {
             nativeVoiceRemoveEntry(current, wrong)
@@ -225,7 +269,7 @@ internal object NativeCore {
     /** Apply learned tone-tolerant homophone corrections before final output. */
     @Synchronized
     fun correctVoiceText(text: String): String {
-        val current = handle
+        val current = currentHandle()
         if (current == 0L || text.isEmpty()) return text
         return try {
             nativeCorrectVoiceText(current, text) ?: text
@@ -237,7 +281,7 @@ internal object NativeCore {
     /** Clean dictation text; works even when the dictionary failed to load. */
     @Synchronized
     fun cleanVoiceText(text: String, chinese: Boolean): String {
-        if (text.isEmpty() || !loadLibrary()) return text
+        if (isClosed() || text.isEmpty() || !loadLibrary()) return text
         return try {
             nativeCleanVoiceText(text, chinese) ?: text
         } catch (_: Throwable) {
@@ -248,9 +292,9 @@ internal object NativeCore {
     /** Clean one committed voice segment; forced cuts drop trailing sentence punctuation. */
     @Synchronized
     fun cleanVoiceSegment(text: String, chinese: Boolean, isForcedCut: Boolean): String {
-        if (text.isEmpty() || !loadLibrary()) return text
+        if (isClosed() || text.isEmpty() || !loadLibrary()) return text
         return try {
-            val current = handle
+            val current = currentHandle()
             if (current != 0L) {
                 nativeCleanVoiceSegmentLearned(current, text, chinese, isForcedCut) ?: text
             } else {
@@ -293,7 +337,7 @@ internal object NativeCore {
 
     /** Remove a duplicated prefix caused by the 400 ms forced-cut audio overlap. */
     fun mergeSegmentOverlap(prevTail: String, currText: String): String {
-        if (prevTail.isEmpty() || currText.isEmpty() || !loadLibrary()) return currText
+        if (isClosed() || prevTail.isEmpty() || currText.isEmpty() || !loadLibrary()) return currText
         return try {
             nativeMergeSegmentOverlap(prevTail, currText) ?: currText
         } catch (_: Throwable) {
