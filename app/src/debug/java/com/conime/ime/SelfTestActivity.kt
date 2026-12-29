@@ -212,28 +212,28 @@ class SelfTestActivity : Activity() {
         }
 
         checks++
-        if (AudioSegmenter.MAX_SEGMENT_SAMPLES != 48_000) {
+        if (AudioSegmenter.MAX_SEGMENT_SAMPLES != 160_000) {
             fail("voice max segment samples=${AudioSegmenter.MAX_SEGMENT_SAMPLES}")
         }
         checks++
-        if (AudioSegmenter.OVERLAP_SAMPLES != 6_400 || AudioSegmenter.VAD_PAUSE_MS != 700 ||
-            AudioSegmenter.SOFT_CUT_START_MS != 2_700 || AudioSegmenter.HARD_CUT_MS != 3_000
+        if (AudioSegmenter.OVERLAP_SAMPLES != 2_400 || AudioSegmenter.VAD_PAUSE_MS != 700 ||
+            AudioSegmenter.SOFT_CUT_START_MS != 9_000 || AudioSegmenter.HARD_CUT_MS != 10_500
         ) {
             fail("voice segmenter constants mismatch")
         }
 
-        // Energy valley detection inside the 2.7–3.0 s search window.
-        val valleyPcm = sine(rate * 3)
-        val valleyStart = rate * 285 / 100
+        // Energy valley detection inside the 9.0–10.5 s search window.
+        val valleyPcm = sine(rate * 11)
+        val valleyStart = rate * 985 / 100
         val valleyLen = rate * 100 / 1000
         for (i in valleyStart until valleyStart + valleyLen) valleyPcm[i] = 0f
-        val valley = AudioSegmenter.findEnergyValley(valleyPcm, rate, 2_700, 3_000)
+        val valley = AudioSegmenter.findEnergyValley(valleyPcm, rate, 9_000, 10_500)
         checks++
         if (valley < valleyStart || valley >= valleyStart + valleyLen) {
             fail("voice energy valley=$valley expected $valleyStart..${valleyStart + valleyLen}")
         }
 
-        // Hard cut at 3.0 s keeps exactly 400 ms overlap.
+        // Hard cut at 10.5 s keeps exactly 150 ms overlap.
         val hard = AudioSegmenter()
         val speechFrame = sine(frameLen)
         var hardChunk: AudioSegmenter.AudioChunk? = null
@@ -243,8 +243,8 @@ class SelfTestActivity : Activity() {
         checks++
         val hc = hardChunk
         if (hc == null || hc.reason != AudioSegmenter.FlushReason.MAX_DURATION ||
-            !hc.isForcedCut || hard.pendingLengthSamples != 6_400 ||
-            hc.pcm.size != 48_000
+            !hc.isForcedCut || hard.pendingLengthSamples != 2_400 ||
+            hc.pcm.size != 168_000
         ) {
             fail("voice hard cut reason/overlap mismatch")
         }
@@ -263,7 +263,7 @@ class SelfTestActivity : Activity() {
             fail("voice natural pause flush mismatch")
         }
 
-        // A 25 s continuous stream yields eight 3 s cuts plus a ~1.4 s tail.
+        // A 25 s continuous stream yields two 10.5 s cuts plus a ~4.15 s tail.
         val stream = AudioSegmenter()
         val chunks = ArrayList<AudioSegmenter.AudioChunk>()
         repeat(25_000 / AudioSegmenter.FRAME_MS) {
@@ -271,16 +271,16 @@ class SelfTestActivity : Activity() {
         }
         stream.flushSessionStop()?.let { chunks.add(it) }
         checks++
-        if (chunks.size != 9) fail("voice 25s chunks=${chunks.size}")
+        if (chunks.size != 3) fail("voice 25s chunks=${chunks.size}")
         checks++
         if (chunks.isNotEmpty() && (chunks[0].reason != AudioSegmenter.FlushReason.MAX_DURATION ||
-                chunks[0].durationMs !in 3_000..3_060)
+                chunks[0].durationMs !in 10_500..10_560)
         ) {
             fail("voice 25s first chunk=${chunks[0].durationMs}ms")
         }
         checks++
         if (chunks.isNotEmpty() && (chunks.last().reason != AudioSegmenter.FlushReason.SESSION_STOP ||
-                chunks.last().durationMs !in 1_350..1_450)
+                chunks.last().durationMs !in 4_100..4_200)
         ) {
             fail("voice 25s last chunk=${chunks.last().durationMs}ms")
         }
