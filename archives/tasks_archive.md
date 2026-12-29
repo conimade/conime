@@ -838,3 +838,8 @@ oCompress += ['bin', 'onnx']。
 - [x] 真机 `BenchmarkActivity`：`engine.cold ms=2.079 first=7`；四模式候选平均 0.159 / 0.131 / 0.128 / 0.140 ms，最坏 0.500 / 0.368 / 0.371 / 0.370 ms；`engine.toOutput 20000x=52.822ms`；PSS 91,303 KB；候选栏 200 次 1.130 ms；键盘重排+绘制 200 次 156.265 ms；展开候选面板 100 次 398.974 ms。与既有基准持平，无显著退化。
 - [x] `windows\build.ps1 -Test` 通过：`engine_tests: all checks passed`、`com_smoke: all checks passed`，Windows DLL/测试可执行文件构建成功；`conime-core` 单元测试 52 项 + proptest 10,000 用例全通过。
 - [x] Android 语音单元测试 `.\gradlew.bat :app:testDebugUnitTest --tests "com.conime.ime.voice.*"` 通过（`BUILD SUCCESSFUL`）。
+
+## T-FV-18: 更新 `AGENTS.md` 与 `README.md` 形式化验证维护规范
+- [x] `AGENTS.md` 新增「7.1 形式化验证维护硬约束」：改动 `rust/*/src/verified/**/*.rs` 必须同步更新纯 Rust 生产镜像并通过 `scripts\verify_formal.ps1 -Only verus`；改动 Android/Windows 语音状态机必须同步更新 `formal/*.qnt` 并通过 `-Only quint`；`conime-core` 纯逻辑改动须通过含 10,000 例 proptest 的 `cargo test -p conime-core`；`VoiceText`/`NativeCore` 调试契约断言不可弱化；并列出目录职责、验证命令与双端回归门禁。
+- [x] `README.md` 新增「形式化验证与维护规范」章节：表格记录 Verus 证明模型、Quint 状态机模型、proptest 属性测试与调试契约断言的位置及维护约束，给出 Windows/macOS/Linux 统一验证命令与单文件 `quint verify` 命令；同时把架构说明中过时的“3 秒滑窗 / 400 ms Overlap”更正为实际的“10 秒滑窗 / 150 ms Overlap”。
+- **验证记录**：文档改动，已核对命令与仓库现有 `scripts/verify_formal.ps1`、`scripts/verify_formal.sh`、各 `verified/` 与 `formal/` 文件一致；无代码改动。
