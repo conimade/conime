@@ -30,10 +30,6 @@
 
 ## 第五阶段：Kotlin 强类型状态机重构与边界模糊测试（Hardening & Fuzzing）
 
-- [ ] **T-FV-16：为 `rust/conime-jni` 句柄管理添加并发销毁安全性防护与 `proptest` 测试**
-  - **目标**：确保 JNI 侧引擎句柄使用安全的引用计数/槽位表管理，并在 `rust/conime-core` 中引入 `proptest` 针对 CJK 扩展区汉字、超长注音串（>256 字符）与随机损坏字节流进行属性模糊测试。
-  - **验收标准**：`cargo test` 运行 10,000 次随机生成属性用例全通过，零 Panic。
-
 - [ ] **T-FV-17：全量回归验证（Android 差分测试 + Windows 测试套件）**
   - **目标**：运行 Android `SelfTestActivity` 全部 74,394 项差分测试与 `BenchmarkActivity` 性能基准，运行 Windows `windows\build.ps1 -Test`（`engine_tests` + `com_smoke`）。
   - **验收标准**：差分测试 0 差异；冷启动与四模式候选耗时无显著退化；双端构建与测试 100% 通过。

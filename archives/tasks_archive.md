@@ -826,3 +826,8 @@ oCompress += ['bin', 'onnx']。
 - [x] `VoiceText.kt`：新增 `debugContract`、`shouldLearn(privateField)`（密码框返回 `false` 并断言“密码框不学习”）与 `containsUnsupportedScript`，在 `filter`/`filterSegment` 后置断言输出不含假名/谚文，在 `languageAccepted` 中拆分 `isSupportedLanguageTag` 并断言支持语言必通过、`nospeech` 必被拒绝；`ConimeImeService` 中全部 `english.learn`、`zhuyinEngine.learn` 与 `NativeCore.onVoiceCommitted` 学习入口改用 `VoiceText.shouldLearn(privateField)`。
 - [x] 新增 `VoiceTextContractTest.kt`：覆盖密码框零学习、语言门禁接受/拒绝与语气词检测。
 - **验证记录**：`.\gradlew.bat :app:testDebugUnitTest --tests "com.conime.ime.voice.*"` 通过（`BUILD SUCCESSFUL`）。
+
+## T-FV-16: 为 `rust/conime-jni` 句柄管理添加并发销毁安全性防护与 `proptest` 测试
+- [x] 重构 `rust/conime-jni/src/lib.rs`：以 `Mutex<HashMap<jlong, Arc<Mutex<NativeHandle>>>>` 槽位表替换裸 `Box` 指针句柄；`insert_handle` 用 `AtomicI64` 分配递增句柄 id，`take_handle` 在 `nativeDestroy` 时原子移除槽位，`with_handle` 先克隆 `Arc` 再释放槽位表锁后加锁执行，保证并发销毁时在途调用持有引用直到完成，绝不访问已释放内存；空/未知句柄返回安全默认值。
+- [x] `rust/conime-core` 引入 `proptest = "1"` 开发依赖并新增 `tests/proptest_fuzz.rs`，共 10,000 个生成用例：6,000 例 CJK 扩展区（0x3400/0x4E00/0x20000/0x30000 区）文本进入 `clean_voice_text`/`clean_voice_segment`/`merge_segment_overlap`/`trim_tones`；2,000 例 >256 字符超长注音串进入 `trim_tones`、`compare_key_prefix`/`search_prefix_range` 与语音清洗；2,000 例随机/损坏字节流（含合法 v2 头部种子）进入 `bin_bounds` 与 `Core::new` 及候选/转换/英文查询路径，全部零 Panic。
+- **验证记录**：`cargo test -p conime-core` 52 项单元测试 + 3 项 proptest（10,000 用例）全通过；`cargo check -p conime-jni` 通过无警告。

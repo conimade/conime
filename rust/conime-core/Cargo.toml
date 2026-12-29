@@ -13,6 +13,9 @@ verus_keep_ghost = ["dep:vstd"]
 [dependencies]
 vstd = { version = "=0.0.0-2026-12-27-0304", optional = true }
 
+[dev-dependencies]
+proptest = "1"
+
 [package.metadata.verus]
 verify = true
 
