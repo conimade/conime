@@ -111,6 +111,21 @@
 - **Android 构建验证**：`.\gradlew.bat assembleDebug` (或 `assembleRelease`)
 - **全局构建（推荐）**：`.\build.cmd` (带相应参数，如 `.\build.cmd 1` 仅构建 Windows，`.\build.cmd 2` 仅构建 Android)
 
+### 7.1 形式化验证维护硬约束（Formal Verification Gate）
+
+以下为不可绕过的强制开发约束：
+
+1. **修改 `verified/` 必须同步通过 Verus 证明**：任何改动 `rust/*/src/verified/**/*.rs` 的提交，必须同步更新对应的纯 Rust 生产镜像模块，并运行 `scripts\verify_formal.ps1 -Only verus`（macOS/Linux：`./scripts/verify_formal.sh --only verus`）确认全部证明文件通过；证明模型与生产镜像语义不一致时禁止提交。
+2. **修改语音状态机必须同步更新 Quint 模型**：改动 Android 语音状态机（`VoiceInputController` 的 `VoiceState`/`VoiceEvent`/`VoiceEffect`/`reduce`、`AudioSegmenter` 分段流水线）或 Windows 语音/热重载状态机（TSF 分段提交、Tray 管道会话生命周期、实现 DLL 热重载）时，必须同步修改 `formal/*.qnt` 中的状态转移与不变式，并运行 `scripts\verify_formal.ps1 -Only quint`（或 `quint verify --max-steps=10 formal/android_voice_ime.qnt`、`formal/windows_tsf_voice.qnt`、`formal/windows_hot_reload.qnt`）全部通过。
+3. **纯逻辑改动必须有属性测试兜底**：修改 `conime-core` 文本清洗、注音查找、排序、容器解析等纯逻辑时，必须运行 `cargo test -p conime-core`；`tests/proptest_fuzz.rs` 覆盖 CJK 扩展区汉字、超长注音串（>256 字符）与随机损坏字节流，共 10,000 个生成用例，必须保持零 Panic 全通过。
+4. **调试契约断言不可弱化**：`VoiceText.debugContract`、`VoiceText.shouldLearn`（密码框零学习）、`NativeCore` 销毁后 JNI 调用拦截等 `BuildConfig.DEBUG` 契约断言不得为了绕过测试而删除或放宽。
+5. **目录职责与命令**：
+   - `formal/*.qnt`：Quint 状态机模型与不变式（Android 语音输入、Windows TSF 语音同步、Windows 热重载）。
+   - `rust/conime-core/src/verified/`、`rust/conime-voice-protocol/src/verified/`、`rust/conime-config/src/verified/`：Verus 证明模型，通过 `verus_keep_ghost` 特性与生产构建隔离。
+   - `scripts/verify_formal.ps1` / `scripts/verify_formal.sh`：统一验证入口，支持 `-Only verus|quint` 与 `-Strict`（工具缺失时视为失败）。
+   - 生产镜像模块（如 `learning_rank.rs`、`overlap_merge.rs`、`bin_bounds.rs`、`bopomofo_search.rs`、`script_filter.rs`、`conime-voice-protocol/src/frame.rs`、`conime-config/src/settings_norm.rs`）必须与 `verified/` 语义一致并由 `cargo test` 覆盖。
+   - 完整回归门禁：按影响面运行 `cargo test -p conime-core`、`.\gradlew.bat :app:testDebugUnitTest --tests "com.conime.ime.voice.*"`、`windows\build.ps1 -Test`，并在连接设备时运行真机 `SelfTestActivity`（74,394 项差分测试须 0 差异）与 `BenchmarkActivity`。
+
 ---
 
 ## 8. 版本发布与文档同步规范（Conime 特有）

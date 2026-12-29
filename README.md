@@ -114,7 +114,7 @@
 
 - 注音候选、英文联想、简繁过滤与转换都在 Rust native 核心（`rust/conime-core` + JNI 桥 `rust/conime-jni`）中完成；字典从 APK 内的 `conime_core.bin` 直接 mmap，冷启动不再解析文本或构建 Kotlin HashMap。
 - Windows 版与 Android 共用 `rust/conime-core`，其余 TSF 稳定壳、可热重载实现 DLL、设置界面、托盘与测试位于同一 Rust workspace（`rust/conime-com` / `conime-config` / `conime-engine` / `conime-ui` / `conime-tsf-impl` / `conime-tsf` / `conime-settings` / `conime-tray` / `conime-voice` / `conime-voice-protocol` / `conime-win-tests`）；旧 C++ 源码已全部移除。
-- v1.2.5 新增双端本地离线语音输入：Android 端加入 Silero VAD 与前后各 300 ms 环形缓冲；Windows 端由 `conime-tray` 运行全局低级键盘钩子与语音守护进程，通过命名管道与 TSF 通信，在宿主组合文本中流式预览并提交定稿，状态胶囊实时跟随输入光标。双端进一步采用「VAD 自然停顿（700 ms）+ 3 秒滑窗分段定稿」异步流水线：流式预览与串行 SenseVoice 定稿解耦，强制切分保留 400 ms Overlap 并去句末标点，Windows 通过 `SegmentCommit` 帧、Android 通过 `onSegmentCommit` 在中途分批正式上屏，胶囊/浮层显示累计已上屏字数。
+- v1.2.5 新增双端本地离线语音输入：Android 端加入 Silero VAD 与前后各 300 ms 环形缓冲；Windows 端由 `conime-tray` 运行全局低级键盘钩子与语音守护进程，通过命名管道与 TSF 通信，在宿主组合文本中流式预览并提交定稿，状态胶囊实时跟随输入光标。双端进一步采用「VAD 自然停顿（700 ms）+ 10 秒滑窗分段定稿」异步流水线：流式预览与串行 SenseVoice 定稿解耦，强制切分保留 150 ms Overlap 并去句末标点，Windows 通过 `SegmentCommit` 帧、Android 通过 `onSegmentCommit` 在中途分批正式上屏，胶囊/浮层显示累计已上屏字数。
 - 系统字形检查结果保存在本机 `files/glyph_cache_v2.bin`，首次使用后由低优先级后台线程预热；之后按键到候选不再受 `Paint.hasGlyph` 影响，同时仍会隐藏设备字体缺少字形的候选。
 - 键盘、候选条与展开候选面板都由单个自定义 View 直接 Canvas 绘制，移除了每键 `KeyView` 子 View 以及每次输入重建的候选 `TextView`。
 
@@ -142,6 +142,31 @@ v1.2.5 性能优化专项（T-PERF-01–08）完成二进制字典英文有序�
 adb shell am start -n com.conime.ime/.SelfTestActivity   # adb logcat -s ConimeSelfTest:*
 adb shell am start -n com.conime.ime/.BenchmarkActivity  # adb logcat -s ConimeBench:I
 ```
+
+## 形式化验证与维护规范
+
+核心纯逻辑与双端异步状态机采用 Verus + Quint 形式化验证；修改以下任一区域时必须先运行对应验证并通过，再提交代码。
+
+| 区域 | 目录 / 文件 | 维护约束 |
+| --- | --- | --- |
+| Verus 证明模型 | `rust/conime-core/src/verified/`、`rust/conime-voice-protocol/src/verified/`、`rust/conime-config/src/verified/` | 改动 `verified/` 必须同步更新纯 Rust 生产镜像，并确认 Verus 全部通过；证明隔离在 `verus_keep_ghost` 特性内 |
+| Quint 状态机模型 | `formal/android_voice_ime.qnt`、`formal/windows_tsf_voice.qnt`、`formal/windows_hot_reload.qnt` | 改动语音分段/输入状态机、TSF 分段提交、Tray 管道会话或 DLL 热重载时，必须同步更新模型与不变式并重新验证 |
+| 属性测试 | `rust/conime-core/tests/proptest_fuzz.rs` | 10,000 个生成用例覆盖 CJK 扩展区汉字、>256 字符超长注音串与随机损坏字节流，必须零 Panic |
+| 调试契约断言 | `VoiceText.debugContract`、`VoiceText.shouldLearn`、`NativeCore` 关闭拦截 | 仅 `BuildConfig.DEBUG` 生效，用于验证密码框零学习、语言门禁与销毁后 JNI 拦截，不得删除或弱化 |
+
+统一验证命令：
+
+```powershell
+.\scripts\verify_formal.ps1 -Only verus    # 全部 rust/*/src/verified/*.rs Verus 证明
+.\scripts\verify_formal.ps1 -Only quint    # 全部 formal/*.qnt Quint 模型检查
+.\scripts\verify_formal.ps1 -Strict        # 工具缺失视为失败的完整检查
+quint verify --max-steps=10 formal/android_voice_ime.qnt
+quint verify --max-steps=10 formal/windows_tsf_voice.qnt
+quint verify --max-steps=10 formal/windows_hot_reload.qnt
+cargo test -p conime-core                   # 单元测试 + 10,000 例 proptest 属性测试
+```
+
+macOS / Linux 使用 `./scripts/verify_formal.sh`（参数 `--only verus|quint`、`--strict`）。目录职责与详细工具安装说明见 [formal/README.md](formal/README.md)。
 
 ## 安装与启用
 
