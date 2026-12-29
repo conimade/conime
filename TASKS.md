@@ -21,9 +21,6 @@
 
 ## 第三阶段：Windows 独占核心 crate Verus 证明（`conime-voice-protocol` & `conime-config`）
 
-- [ ] **T-FV-10：证明 `settings.ini` 镜像配置解析器的安全降级不变式**
-  - **目标**：在 `rust/conime-config` 中抽离键值解析与数值范围钳制（Clamp，如候选字大小 `14..=30`、经纬角标 `1..=8`）函数。
-  - **Verus 证明性质**：证明无论配置文件被截断、包含乱码或越界数值，输出的配置结构体始终满足所有 UI 渲染与 TSF 状态机的合法值域不变式。
 
 ---
 

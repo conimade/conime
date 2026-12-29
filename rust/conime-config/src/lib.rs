@@ -3,6 +3,8 @@
 #[cfg(verus_keep_ghost)]
 pub mod verified;
 
+pub mod settings_norm;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{self, File};
@@ -201,28 +203,28 @@ pub fn eq_str_ignore_case(left: &str, right: &str) -> bool {
 }
 
 pub fn clamp_candidate_font_size(size: i32) -> i32 {
-    size.clamp(MIN_CANDIDATE_FONT_SIZE, MAX_CANDIDATE_FONT_SIZE)
+    settings_norm::clamp_range(size, MIN_CANDIDATE_FONT_SIZE, MAX_CANDIDATE_FONT_SIZE)
 }
 pub fn clamp_fill_duration_ms(value: i32) -> i32 {
-    value.clamp(0, MAX_FILL_DURATION_MS)
+    settings_norm::clamp_range(value, 0, MAX_FILL_DURATION_MS)
 }
 pub fn clamp_commit_delay_ms(value: i32) -> i32 {
-    value.clamp(0, MAX_COMMIT_DELAY_MS)
+    settings_norm::clamp_range(value, 0, MAX_COMMIT_DELAY_MS)
 }
 pub fn clamp_scale_duration_ms(value: i32) -> i32 {
-    value.clamp(0, MAX_SCALE_DURATION_MS)
+    settings_norm::clamp_range(value, 0, MAX_SCALE_DURATION_MS)
 }
 pub fn clamp_scale_percent(value: i32) -> i32 {
-    value.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT)
+    settings_norm::clamp_range(value, MIN_SCALE_PERCENT, MAX_SCALE_PERCENT)
 }
 pub fn clamp_parabola_height(value: i32) -> i32 {
-    value.clamp(0, MAX_PARABOLA_HEIGHT)
+    settings_norm::clamp_range(value, 0, MAX_PARABOLA_HEIGHT)
 }
 pub fn clamp_flight_duration_ms(value: i32) -> i32 {
-    value.clamp(MIN_FLIGHT_DURATION_MS, MAX_FLIGHT_DURATION_MS)
+    settings_norm::clamp_range(value, MIN_FLIGHT_DURATION_MS, MAX_FLIGHT_DURATION_MS)
 }
 pub fn clamp_typing_speed_influence(value: i32) -> i32 {
-    value.clamp(0, MAX_TYPING_SPEED_INFLUENCE)
+    settings_norm::clamp_range(value, 0, MAX_TYPING_SPEED_INFLUENCE)
 }
 
 pub fn normalize_animation_settings(settings: &mut AnimationSettings) {
@@ -410,15 +412,8 @@ fn read_settings_snapshot() -> Option<SettingsSnapshot> {
     let text = fs::read_to_string(path).ok()?;
     let mut values = HashMap::new();
     for line in text.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            let key = key.trim();
-            if !key.is_empty() {
-                values.insert(key.to_string(), value.trim().to_string());
-            }
+        if let Some((key, value)) = settings_norm::parse_key_value(line) {
+            values.insert(key, value);
         }
     }
     if values.is_empty() {

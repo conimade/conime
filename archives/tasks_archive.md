@@ -795,3 +795,8 @@ oCompress += ['bin', 'onnx']。
 - [x] 新增生产模块 `rust/conime-voice-protocol/src/frame.rs`：定义 6 字节帧头（magic `0xC7`、帧类型 `StreamingPreview` / `SegmentCommit` / `Control`、小端 u32 载荷长度上限 `MAX_PAYLOAD_LEN = 64 KiB`），实现 `decode_frame_header`（半包返回 `Incomplete`，坏 magic、未知类型与伪造超长返回 `InvalidFrame`，零分配且读取前均有长度检查）、`encode_frame_header`（超长返回 `None`）与 `frame_total_len`；补充往返、半包、非法帧头与粘包单测（`conime-voice-protocol` 10 项全通过）。
 - [x] 新增 `rust/conime-voice-protocol/src/verified/frame.rs` 并注册到 `verified/mod.rs`：Verus 证明解码器对任意字节序列无越界索引（`byte_at` 全定义、`decode_frame_header` 与规格一致，半包为 `Incomplete`、非法帧头为 `InvalidFrame`），序列化拒绝超长载荷，且每个被接受的长度编码后可解码回同一 `(kind, payload_len)`（`16 verified, 0 errors`）。
 - **验证记录**：`cargo test -p conime-voice-protocol` 10 项全通过、`cargo check -p conime-voice-protocol --tests` 无警告；`scripts\verify_formal.ps1 -Only verus` 通过（9 个 verified 文件）。
+
+## T-FV-10: 证明 `settings.ini` 镜像配置解析器的安全降级不变式
+- [x] 新增生产模块 `rust/conime-config/src/settings_norm.rs`：抽离 `clamp_range`、`clamp_badge_index`（经纬角标 `1..=8`）与 `parse_key_value`（忽略尾随 `\r`、空行、`#`/`;` 注释、无 `=` 行与空键，永不 panic），让 `lib.rs` 的 `clamp_*` 函数与 `read_settings_snapshot` 复用；补充钳制边界、截断与乱码解析单测（`conime-config` 3 项全通过）。
+- [x] 新增 `rust/conime-config/src/verified/settings_norm.rs` 并注册到 `verified/mod.rs`：Verus 证明 `clamp_range` 在 `min <= max` 时结果落在 `min..=max` 且幂等；字节行解析模型对任意截断/乱码字节序列无越界索引，仅返回 `Skipped`/`Invalid` 或键非空的 `Entry`；`normalize_settings` 将任意原始配置（越界整数、未知简繁/快捷键码、负数尺寸）规范到合法值域：候选字大小 `14..=30`、角标 `1..=8`、动画时长与抛物线高度在界内且 `min <= max`、缩放百分比 `100..=400`、打字速度影响 `0..=100`、简繁与快捷键白名单、角标颜色掩码 24 位（`41 verified, 0 errors`）。
+- **验证记录**：`cargo test -p conime-config` 3 项全通过、`cargo check -p conime-config --tests` 无警告；`scripts\verify_formal.ps1 -Only verus` 通过（10 个 verified 文件）。
