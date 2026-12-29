@@ -30,10 +30,6 @@
 
 ## 第五阶段：Kotlin 强类型状态机重构与边界模糊测试（Hardening & Fuzzing）
 
-- [ ] **T-FV-17：全量回归验证（Android 差分测试 + Windows 测试套件）**
-  - **目标**：运行 Android `SelfTestActivity` 全部 74,394 项差分测试与 `BenchmarkActivity` 性能基准，运行 Windows `windows\build.ps1 -Test`（`engine_tests` + `com_smoke`）。
-  - **验收标准**：差分测试 0 差异；冷启动与四模式候选耗时无显著退化；双端构建与测试 100% 通过。
-
 - [ ] **T-FV-18：更新 `AGENTS.md` 与 `README.md` 形式化验证维护规范**
   - **目标**：在 `AGENTS.md` 中写入“修改 `verified/` 模块必须同步通过 Verus 证明、修改语音状态机必须同步更新 `formal/*.qnt`”的硬性开发约束。
   - **验收标准**：文档清晰记录验证命令与目录职责，形成长期工程闭环。
