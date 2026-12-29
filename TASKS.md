@@ -26,12 +26,6 @@
 
 ## 第四阶段：双端异步状态机 Quint 模型检测（`formal/`）
 
-- [ ] **T-FV-12：建立 Windows 端 `conime_tray` 与 TSF 命名管道状态同步 Quint 模型（`formal/windows_tsf_voice.qnt`）**
-  - **目标**：建模 `conime_tray.exe`（右 Alt 按住/松开、VAD/3s 滑窗）与 `conime_tsf_impl.dll`（`ITfComposition` 生命周期、失焦自动取消、管道断连）的跨进程交互。
-  - **Quint 验证不变式**：
-    1. `CleanCompositionOnFocusLost`：宿主窗口失焦或管道断开后，TSF 组合文本状态必归零，不留残留未提交预览。
-    2. `MonotonicCommittedCount`：分段提交（`SegmentCommit`）累计字数单调递增且不重复提交。
-
 - [ ] **T-FV-13：建立 Windows TSF 实现 DLL 热重载（Hot-Reload）安全 Quint 模型（`formal/windows_hot_reload.qnt`）**
   - **目标**：建模稳定壳 `conime_tsf.dll` 在收到配置变更广播时卸载旧 `conime_tsf_impl_<hash>.dll` 并加载新版本的并发时序。
   - **Quint 验证不变式**：证明在正在输入注音或语音定稿过程中触发热重载，不会出现状态机双重激活或组件引用悬空。

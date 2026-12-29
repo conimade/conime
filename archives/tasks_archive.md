@@ -805,3 +805,8 @@ oCompress += ['bin', 'onnx']。
 - [x] 新增 `formal/android_voice_ime.qnt`：建模 `VoiceInputController` 四态（`Idle` / `Listening` / `Finalizing` / `Canceled`）、`session_id`、有界分段队列（容量 3，对应 700 ms VAD 停顿与 3 秒强制切分入队）、串行 SenseVoice 定稿回调、`release`/`tick` 看门狗、`cancel_focus_lost` 焦点切换取消与 `commitText` 提交动作，以及延迟旧会话结果 `late_result` 丢弃路径；`start` 与 `cancel_focus_lost` 递增 `session_id` 使在途结果失效。
 - [x] 验证不变式 `NoCrossSessionCommit`（每次提交的来源会话与当前会话一致，旧会话迟到结果只计入 `late_drops` 不改写提交状态）与 `NoStuckFinalizing`（`Finalizing` 始终持有正数且有界的看门狗预算，释放 + `tick`、取消、队列排空均可回到 `Idle`），并附时序活性性质 `NoStuckFinalizingLiveness`（`always(eventually(state == IDLE))`）。
 - **验证记录**：`quint verify --max-steps=10 formal/android_voice_ime.qnt` 通过（`NoError`，`No violation found`）。
+
+## T-FV-12: 建立 Windows 端 `conime_tray` 与 TSF 命名管道状态同步 Quint 模型（`formal/windows_tsf_voice.qnt`）
+- [x] 新增 `formal/windows_tsf_voice.qnt`：建模 `conime_tray`（右 Alt/右 Ctrl/F2/F3 按住/松开、700 ms VAD 与 3 秒滑窗分段后发出 `Partial` / `SegmentCommit` / `Final`）与 `conime_tsf_impl.dll`（`ITfComposition` 预览与分段定稿、旧 `segment_id` 预览丢弃、重复 `Final` 去重、失焦与管道断连自动取消、迟到事件忽略）的跨进程交互。
+- [x] 验证不变式 `CleanCompositionOnFocusLost`（宿主失焦或管道断开后 `composition_active` 为假且活动分段与预览分段归零，恢复前迟到事件不会重建组合文本）与 `MonotonicCommittedCount`（`committed_chars == peak_committed_chars` 保证累计字数单调不减，`total_commits == committed_seqs.size()` 保证每个分段序号至多提交一次，重复提交被丢弃并计数）。
+- **验证记录**：`quint verify --max-steps=8 formal/windows_tsf_voice.qnt` 通过（`NoError`，`No violation found`）。
