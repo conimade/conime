@@ -30,10 +30,6 @@
 
 ## 第五阶段：Kotlin 强类型状态机重构与边界模糊测试（Hardening & Fuzzing）
 
-- [ ] **T-FV-14：将 Android `VoiceInputController.kt` 重构为 `sealed interface` 强类型状态机**
-  - **目标**：依据 `T-FV-11` 通过验证的 Quint 模型，用 Kotlin `sealed interface VoiceState` 与纯函数 `reduce(state, event)` 替换分散的布尔标志位，严格绑定 `sessionId` 令牌校验。
-  - **验收标准**：代码状态转移与 `formal/android_voice_ime.qnt` 一一对应；真机测试长按空格说话期间快速切换输入框，零串框上屏。
-
 - [ ] **T-FV-15：为 Android `VoiceText.kt` 与 `NativeCore.kt` 添加 Kotlin 契约与生命周期防线**
   - **目标**：在 `NativeCore.kt` 中使用原子状态与 `check(!closed)` 阻断销毁后的 JNI 调用；在 `VoiceText.kt` 中为语言门禁（丢弃非当前键盘语言结果）与密码框零学习规则添加后置契约断言。
   - **验收标准**：调试构建下触发非法状态转移立即抛出明确 `IllegalStateException` 而非 Native Crash。
